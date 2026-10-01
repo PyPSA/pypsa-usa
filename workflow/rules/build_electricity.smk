@@ -102,6 +102,7 @@ rule build_cost_data:
     params:
         aeo=config_provider("costs", "aeo"),
         pudl_path=config_provider("pudl_path"),
+        onwind_atb_class=config_provider("costs", "atb", "onwind_class", default=None),
     input:
         efs_tech_costs="repo_data/costs/EFS_Technology_Data.xlsx",
         efs_icev_costs="repo_data/costs/efs_icev_costs.csv",

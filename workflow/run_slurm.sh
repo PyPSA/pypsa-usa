@@ -1,8 +1,13 @@
 # SLURM specifications made in default.cluster.yaml & the individual rules
-
 # export GRB_LICENSE_FILE=/share/software/user/restricted/gurobi/11.0.2/licenses/gurobi.lic⁠
 # snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email}  -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" --cluster-config config/260128_config/config.cluster.yaml --jobs 20 --latency-wait 60 --rerun-incomplete --configfile config/260128_config/config.egs_conus_z134_nz2050_perfect.yaml
 
+# 134 node network, egs_conus_z134_nz2050_q12_260908
+snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \
+    --cluster-config config/260908_config/config.cluster.yaml \
+    --jobs 40 --latency-wait 60 --rerun-incomplete \
+    --configfile config/260908_config/config.egs_conus_z134_nz2050_rtc_260908.yaml \
+    --set-resources add_electricity:mem_mb=200000 
 
 # snakemake resources/egs_conus_z134_nz2050_perfect/usa/profile_solar.nc \
 #   --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \
@@ -19,11 +24,27 @@
 #     --set-resources add_electricity:mem_mb=200000
 
 # 134 node network, egs_conus_z134_nz2050 Started June 9 2026 (myopic-fixes branch)
-snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \
-    --cluster-config config/260609_config/config.cluster.yaml \
-    --jobs 40 --latency-wait 60 --rerun-incomplete \
-    --configfile config/260609_config/config.egs_conus_z134_nz2050_260609.yaml \
-    --set-resources add_electricity:mem_mb=200000
+# snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \
+#     --cluster-config config/260609_config/config.cluster.yaml \
+#     --jobs 40 --latency-wait 60 --rerun-incomplete \
+#     --configfile config/260609_config/config.egs_conus_z134_nz2050_260609.yaml \
+#     --set-resources add_electricity:mem_mb=200000
+
+# 134 node network, egs_conus_z134_godeeep_nz2050_wind_tech4 (GODEEEP + ATB Class10/Tech4 costs)
+# snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \
+#     --cluster-config config/260609_config/config.cluster.yaml \
+#     --jobs 40 --latency-wait 60 --rerun-incomplete \
+#     --configfile config/260609_config/config.egs_conus_z134_godeeep_nz2050_wind_tech4_260609.yaml \
+#     --set-resources add_electricity:mem_mb=200000
+
+# 134 node network, egs_conus_z134_nz2050_wind_125m (atlite at 125m hub height, matches GODEEEP)
+# snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \
+#     --cluster-config config/260609_config/config.cluster.yaml \
+#     --jobs 40 --latency-wait 60 --rerun-incomplete \
+#     --configfile config/260609_config/config.egs_conus_z134_nz2050_wind_125m_260609.yaml \
+#     --set-resources add_electricity:mem_mb=200000
+
+
 
 # 134 node network, egs_conus_z134_nz2050 Started April 26 2026 (Includes quality 1 2)
 # snakemake --cluster "sbatch -A {cluster.account} --mail-type ALL --mail-user {cluster.email} -p {cluster.partition} -o {cluster.output} -e {cluster.error} -c {threads} --mem {resources.mem_mb} --time {cluster.walltime}" \

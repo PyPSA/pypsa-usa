@@ -283,15 +283,26 @@ def apply_forced_retirements(n, planning_horizon, config):
 
 
 def apply_zero_emission_retirements(n, planning_horizon, config):
-    """Zero non-extendable emitting generators in zero-CO2 planning horizons.
+    """Zero emitting generators in zero-CO2 planning horizons.
 
     apply_forced_retirements() covers carriers listed in the TCT CSV (CCGT, OCGT,
     coal, oil).  Carriers like waste and conventional geothermal are NOT in that
     CSV but can have p_min_pu > 0 (must-run ratings from ADS data).  When a
     national CO2 limit of 0 is active, any positive must-run dispatch from those
-    carriers makes the model immediately infeasible, which Gurobi catches in
-    presolve.  This function zeroes all remaining non-extendable emitting generators
-    so the CO2=0 constraint is satisfiable.
+    carriers makes the model infeasible.
+
+    This function handles two generator categories:
+
+    1. Non-extendable emitting generators (frozen by freeze_prior_periods): zero their
+       p_nom entirely so the CO2=0 constraint is satisfiable.
+
+    2. Retirable (p_nom_extendable=True) emitting generators from prior periods: these
+       are "existing" vintage assets that freeze_prior_periods made retirable so the
+       optimizer can economically retire them.  With p_min_pu > 0, however, they create
+       a degenerate feasible set — the only feasible solution is p_nom=0, p=0 — which
+       prevents Gurobi's barrier method from finding a strictly interior starting point,
+       causing it to report infeasible_or_unbounded after falling back to simplex.
+       We force-retire them pre-solve (p_nom=0, non-extendable) to remove this degeneracy.
     """
     try:
         co2_lims = pd.read_csv(config["electricity"]["regional_Co2_limits"])
@@ -306,33 +317,57 @@ def apply_zero_emission_retirements(n, planning_horizon, config):
     if not emitting:
         return
 
-    gen_mask = (
+    def _zero_gens(gens):
+        n.generators.loc[gens, ["p_nom", "p_nom_min", "p_nom_max"]] = 0.0
+        n.generators.loc[gens, "p_nom_extendable"] = False
+        n.generators.loc[gens, "p_min_pu"] = 0.0
+        n.generators.loc[gens, "ramp_limit_down"] = np.nan
+        n.generators.loc[gens, "ramp_limit_up"] = np.nan
+        for attr in ("ramp_limit_down", "ramp_limit_up"):
+            if attr in n.generators_t:
+                cols = gens.intersection(n.generators_t[attr].columns)
+                if not cols.empty:
+                    n.generators_t[attr].drop(columns=cols, inplace=True)
+        if "committable" in n.generators.columns:
+            n.generators.loc[gens, "committable"] = False
+
+    # --- non-extendable emitting generators ---
+    nonext_mask = (
         n.generators["carrier"].isin(emitting)
         & ~n.generators["p_nom_extendable"]
         & (n.generators["p_nom"] > 0)
     )
-    gens = n.generators.index[gen_mask]
-    if gens.empty:
-        return
+    nonext_gens = n.generators.index[nonext_mask]
+    if not nonext_gens.empty:
+        total_mw = n.generators.loc[nonext_gens, "p_nom"].sum()
+        carriers_found = n.generators.loc[nonext_gens, "carrier"].unique().tolist()
+        logger.info(
+            f"Zero-emission retirement: zeroing {len(nonext_gens)} non-extendable emitting "
+            f"{carriers_found} generator(s) ({total_mw:.1f} MW total) for planning horizon "
+            f"{planning_horizon} (CO2 limit = 0)",
+        )
+        _zero_gens(nonext_gens)
 
-    total_mw = n.generators.loc[gens, "p_nom"].sum()
-    carriers_found = n.generators.loc[gens, "carrier"].unique().tolist()
-    logger.info(
-        f"Zero-emission retirement: zeroing {len(gens)} non-extendable emitting "
-        f"{carriers_found} generator(s) ({total_mw:.1f} MW total) for planning horizon "
-        f"{planning_horizon} (CO2 limit = 0)",
+    # --- retirable (extendable) emitting generators ---
+    # These are "existing" vintage assets made retirable by freeze_prior_periods.
+    # Force-retire them to avoid a degenerate LP where the only feasible point is
+    # p_nom=0, preventing Gurobi's barrier from initialising.
+    retirable_mask = (
+        n.generators["carrier"].isin(emitting)
+        & n.generators["p_nom_extendable"]
+        & (n.generators["p_nom"] > 0)
+        & (n.generators["build_year"] < planning_horizon)
     )
-    n.generators.loc[gens, ["p_nom", "p_nom_min", "p_nom_max"]] = 0.0
-    n.generators.loc[gens, "p_min_pu"] = 0.0
-    n.generators.loc[gens, "ramp_limit_down"] = np.nan
-    n.generators.loc[gens, "ramp_limit_up"] = np.nan
-    for attr in ("ramp_limit_down", "ramp_limit_up"):
-        if attr in n.generators_t:
-            cols = gens.intersection(n.generators_t[attr].columns)
-            if not cols.empty:
-                n.generators_t[attr].drop(columns=cols, inplace=True)
-    if "committable" in n.generators.columns:
-        n.generators.loc[gens, "committable"] = False
+    retirable_gens = n.generators.index[retirable_mask]
+    if not retirable_gens.empty:
+        total_mw = n.generators.loc[retirable_gens, "p_nom"].sum()
+        carriers_found = n.generators.loc[retirable_gens, "carrier"].unique().tolist()
+        logger.info(
+            f"Zero-emission retirement: force-retiring {len(retirable_gens)} retirable emitting "
+            f"{carriers_found} generator(s) ({total_mw:.1f} MW total) for planning horizon "
+            f"{planning_horizon} (CO2 limit = 0)",
+        )
+        _zero_gens(retirable_gens)
 
 
 def _process_reeds_data(filepath, carriers, value_col):

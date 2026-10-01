@@ -318,8 +318,53 @@ def run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs):
             f"Solving status '{status}' with termination condition '{condition}'",
         )
     if "infeasible" in condition:
-        n.model.print_infeasibilities()
-        _log_gurobi_iis(n)
+        # Try DualReductions=0 to distinguish infeasible from unbounded.
+        # The default solve may report "infeasible_or_unbounded" without
+        # further detail; re-solving with DualReductions=0 forces Gurobi to
+        # commit to one or the other so we can log the right diagnostics.
+        grb_model = getattr(getattr(n, "model", None), "solver_model", None)
+        if grb_model is not None:
+            try:
+                grb_model.setParam("DualReductions", 0)
+                grb_model.optimize()
+                grb_status = grb_model.status
+                if grb_status == 3:  # GRB.INFEASIBLE
+                    logger.warning("Model confirmed INFEASIBLE via DualReductions=0 diagnostic")
+                    try:
+                        n.model.print_infeasibilities()
+                    except Exception as exc:
+                        logger.warning(f"print_infeasibilities() failed: {exc}")
+                    _log_gurobi_iis(n)
+                elif grb_status == 5:  # GRB.UNBOUNDED
+                    logger.warning("Model confirmed UNBOUNDED via DualReductions=0 diagnostic")
+                    try:
+                        grb_model.setParam("InfUnbdInfo", 1)
+                        grb_model.optimize()
+                        ray = {v.varName: v.UnbdRay for v in grb_model.getVars() if abs(v.UnbdRay) > 1e-6}
+                        top = sorted(ray.items(), key=lambda kv: abs(kv[1]), reverse=True)[:20]
+                        logger.warning(f"Unbounded ray (top 20 vars): {top}")
+                    except Exception as ray_exc:
+                        logger.warning(f"Unbounded ray extraction failed: {ray_exc}")
+                else:
+                    logger.warning(f"DualReductions=0 diagnostic: Gurobi status={grb_status}")
+                    try:
+                        n.model.print_infeasibilities()
+                    except Exception as exc:
+                        logger.warning(f"print_infeasibilities() failed: {exc}")
+                    _log_gurobi_iis(n)
+            except Exception as exc:
+                logger.warning(f"DualReductions=0 diagnostic failed: {exc}")
+                try:
+                    n.model.print_infeasibilities()
+                except Exception as pif_exc:
+                    logger.warning(f"print_infeasibilities() failed: {pif_exc}")
+                _log_gurobi_iis(n)
+        else:
+            try:
+                n.model.print_infeasibilities()
+            except Exception as exc:
+                logger.warning(f"print_infeasibilities() failed: {exc}")
+            _log_gurobi_iis(n)
         raise RuntimeError("Solving status 'infeasible'")
 
 
@@ -422,6 +467,13 @@ def freeze_prior_periods(n: pypsa.Network, prior_period: int):
         existing = c.df.index.str.contains("existing", case=False, na=False)
         not_renewable = ~c.df["carrier"].isin(renewable_carriers)
         retirable = prior & existing & not_renewable
+
+        # Record this period's solved capacity in its own column. Later periods overwrite
+        # p_nom_opt on the same row (economic retirement, forced/zero-emission retirement),
+        # so without this the final network only holds end-of-horizon capacity and
+        # per-period statistics (capacity, capex) for earlier periods are wrong.
+        # plot_statistics.py swaps these in per period when present.
+        c.df[f"{attr}_opt_{prior_period}"] = c.df[attr + "_opt"].clip(lower=0)
 
         # lock in the optimized capacity from the prior period as the starting point
         # for the next period — without this, p_nom still holds the pre-solve value

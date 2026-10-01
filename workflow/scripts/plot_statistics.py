@@ -30,6 +30,8 @@ Emission charts for:
 
 import logging
 import math
+import re
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -1299,6 +1301,72 @@ def plot_seasonal_generation(
     plt.close()
 
 
+PER_PERIOD_CAPACITY_COMPONENTS = ["Generator", "Link", "StorageUnit", "Store"]
+
+
+def _nominal_opt_attr(c):
+    return "e_nom_opt" if c == "Store" else "p_nom_opt"
+
+
+def get_per_period_capacity_columns(n):
+    """
+    Return {period: {component: column}} for the per-period capacity columns
+    (p_nom_opt_{period} / e_nom_opt_{period}) written by freeze_prior_periods in
+    myopic solves. Empty if the network was solved without them.
+    """
+    columns = {}
+    for c in PER_PERIOD_CAPACITY_COMPONENTS:
+        pattern = re.compile(rf"{_nominal_opt_attr(c)}_(\d{{4}})")
+        for col in n.df(c).columns:
+            match = pattern.fullmatch(col)
+            if match:
+                columns.setdefault(int(match.group(1)), {})[c] = col
+    return columns
+
+
+@contextmanager
+def per_period_capacity(n, columns):
+    """Temporarily set p_nom_opt / e_nom_opt to the capacities saved for one period."""
+    originals = {}
+    for c, col in columns.items():
+        attr = _nominal_opt_attr(c)
+        df = n.df(c)
+        originals[c] = df[attr].copy()
+        # rows without a saved value keep their final-network capacity
+        df[attr] = df[col].fillna(df[attr])
+    try:
+        yield
+    finally:
+        for c, values in originals.items():
+            n.df(c)[_nominal_opt_attr(c)] = values
+
+
+def apply_per_period_capacity(n, stats, per_period_columns, groupby=None, decimals=2):
+    """
+    Replace capacity-dependent statistics (Optimal Capacity, Capital Expenditure,
+    Capacity Factor, Curtailment) with values computed from each period's saved
+    capacity. In myopic runs later periods overwrite p_nom_opt on the same rows
+    (economic and forced retirements), so statistics computed from the final
+    network misstate capacity and capex for earlier periods.
+    """
+    for period, columns in sorted(per_period_columns.items()):
+        with per_period_capacity(n, columns):
+            period_stats = {
+                "Optimal Capacity": n.statistics.optimal_capacity(groupby=groupby),
+                "Capital Expenditure": n.statistics.capex(groupby=groupby),
+                "Capacity Factor": n.statistics.capacity_factor(groupby=groupby),
+                "Curtailment": compute_corrected_curtailment(n, groupby=groupby),
+            }
+        for name, df in period_stats.items():
+            key = (name, period)
+            if key not in stats.columns or not isinstance(df, pd.DataFrame) or period not in df.columns:
+                continue
+            values = df[period].round(decimals)
+            stats = stats.reindex(stats.index.union(values.index))
+            stats[key] = values.reindex(stats.index)
+    return stats
+
+
 def compute_corrected_curtailment(n, groupby=None):
     """
     Compute curtailment for multi-period networks using only active generators
@@ -1415,13 +1483,30 @@ if __name__ == "__main__":
             gen_idx_disagg = corrected_curt_disagg.index.intersection(stats_disagg["Curtailment"].index)
             stats_disagg.loc[gen_idx_disagg, "Curtailment"] = corrected_curt_disagg.loc[gen_idx_disagg]
 
-        # In myopic mode, solve_network saves a _period_{year}.nc for each planning horizon
-        # immediately after each solve (before prepare_brownfield or apply_forced_retirements
-        # modifies p_nom). Load these to replace Installed Capacity and Optimal Capacity with
-        # correct per-period values. Falls back to single-network stats if no period files exist.
+        # In myopic mode, solve_network records each period's solved capacity in
+        # p_nom_opt_{period} / e_nom_opt_{period} columns. Use them to recompute
+        # capacity-dependent statistics per period. Networks solved without these
+        # columns fall through to the legacy _period_{year}.nc files, and otherwise
+        # keep the final-network values.
+        per_period_columns = get_per_period_capacity_columns(n)
         network_path = Path(snakemake.input.network)
         period_files = sorted(network_path.parent.glob(f"{network_path.stem}_period_*.nc"))
-        if period_files and isinstance(stats_summary.columns, pd.MultiIndex):
+        if per_period_columns and isinstance(stats_summary.columns, pd.MultiIndex):
+            logger.info(f"Applying per-period capacities for periods {sorted(per_period_columns)}")
+            stats_summary = apply_per_period_capacity(n, stats_summary, per_period_columns, decimals=2)
+            stats_disagg = apply_per_period_capacity(
+                n,
+                stats_disagg,
+                per_period_columns,
+                groupby=groupers.get_name_bus_and_carrier,
+                decimals=3,
+            )
+        elif not period_files and snakemake.config.get("foresight") == "myopic":
+            logger.warning(
+                "No per-period capacity data found in this myopic network; capacity and capex "
+                "for earlier periods reflect end-of-horizon capacity.",
+            )
+        if not per_period_columns and period_files and isinstance(stats_summary.columns, pd.MultiIndex):
 
             def _has_col(df, name):
                 return name in df.columns.get_level_values(0)
