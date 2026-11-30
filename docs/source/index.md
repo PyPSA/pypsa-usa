@@ -7,6 +7,8 @@
 
 PyPSA-USA is an open-source energy system dataset and modeling tool designed for expansion planning and operational simulations across the United States.
 
+For a detailed description of the model, its methodology, and capabilities, please refer to our peer-reviewed publication in [Environmental Research Letters](https://doi.org/10.1088/1748-9326/aea586).
+
 % update to be a url
 ![PyPSA-USA_Network](_static/PyPSA-USA_network.png)
 
@@ -19,8 +21,14 @@ You can create and export a data model to use in your own homebrewed optimizatio
 PyPSA-USA builds on and leverages the work of [PyPSA-EUR](https://pypsa-eur.readthedocs.io/en/latest/index.html) developed by TU Berlin. PyPSA-USA is actively developed by the [INES Research Group](https://ines.stanford.edu) at [Stanford University](https://www.stanford.edu/) and the [ΔE+ Research Group](https://www.sfu.ca/see/research/delta-e.html) at [Simon Fraser University](https://www.sfu.ca/).
 
 ```{note}
-If you would like to discuss collaboration, model development, or using the model, please reach out to Kamran Tehranchi (**ktehranchi@stanford.edu**), Dr. Trevor Barnes (**trevor_barnes@sfu.ca**), or Professor Inês Azevedo (**iazevedo@stanford.edu**).
+If you would like to discuss collaboration, model development, or using the model, please reach out to Kamran Tehranchi (**ktehranchi@stanford.edu**), Dr. Trevor Barnes (**trevor_barnes@sfu.ca**), and Professor Inês Azevedo (**iazevedo@stanford.edu**).
 ```
+
+## Citing PyPSA-USA
+
+The recommended citation for research using PyPSA-USA is our peer-reviewed publication in [Environmental Research Letters](https://doi.org/10.1088/1748-9326/aea586).
+
+For additional publications using PyPSA-USA, see the [Publications](publications.md) page.
 
 ```{toctree}
 :caption: 'Getting Started:'
