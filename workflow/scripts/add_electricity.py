@@ -751,7 +751,7 @@ def attach_renewable_capacities_to_atlite(
         mapped_values = generators_tech.sub_assignment.map(
             build_year_avg.build_year,
         ).dropna()
-        n.generators.loc[mapped_values.index, "build_year"] = mapped_values.astype(int)
+        n.generators.loc[mapped_values.index, "build_year"] = mapped_values.round().astype(int)
 
 
 def attach_conventional_generators(

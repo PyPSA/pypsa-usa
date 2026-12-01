@@ -320,6 +320,12 @@ def clustering_for_n_clusters(
         "rec_trading_zone": "first",
         "original_reeds_zone": "first",
     }
+    # pypsa stores an averaged build_year as int, truncating (a cluster of 2030 units
+    # averages to 2029.9999999999998 and becomes 2029): cluster a float copy and round it
+    year_strategy = generator_strategies.get("build_year")
+    if year_strategy is not None:
+        n.generators["build_year_float"] = n.generators.build_year.astype(float)
+        generator_strategies["build_year_float"] = year_strategy
     clustering = get_clustering_from_busmap(
         n,
         busmap,
@@ -333,6 +339,10 @@ def clustering_for_n_clusters(
         one_port_strategies=one_port_strategies,
         scale_link_capital_costs=False,
     )
+    if year_strategy is not None:
+        n.generators.drop(columns="build_year_float", inplace=True)
+        clustered = clustering.n.generators
+        clustered["build_year"] = clustered.pop("build_year_float").round().astype(int)
 
     return clustering
 
