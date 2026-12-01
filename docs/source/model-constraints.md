@@ -102,18 +102,20 @@ for each zone {math}`Z`, horizon {math}`y` and carrier group {math}`C`, let
     &\ \hspace{1cm} d_{r,t} = \text{Exogenous load in state } r \text{ at snapshot } t \\
     &\ \hspace{1cm} \gamma_{r,y} = \text{Required generation share for state } r \text{ in horizon } y \\
     &\ s.t. \\
-    &\ \hspace{1cm} \sum_{g \in G_{Z',C}} \sum_{t \in T_y} p_{g,t} \;\geq\; \sum_{r \in Z'} \gamma_{r,y} \sum_{t \in T_y} d_{r,t}
+    &\ \hspace{1cm} \sum_{g \in G_{Z',C}} \sum_{t \in T_y} w_t \, p_{g,t} \;\geq\; \sum_{r \in Z'} \gamma_{r,y} \sum_{t \in T_y} w_t \, d_{r,t}
 \end{align*}
 
-Neither side carries snapshot weightings, so the constraint is a share of energy only
-under uniform weightings. A zone/horizon/carrier group with no eligible generator is skipped
-with a warning. In electricity-only studies the right-hand side is computed from the
-exogenous load time series. In sector-coupled studies final electricity demand is
+Both sides carry the snapshot weighting {math}`w_t` (`snapshot_weightings.generators`), so
+the constraint is a share of energy (MWh) at any temporal resolution, including the
+unequal segment lengths of `nSEG`. A zone/horizon/carrier group with no eligible generator
+is skipped with a warning. In electricity-only studies the right-hand side is computed
+from the exogenous load time series. In sector-coupled studies final electricity demand is
 endogenous, so the requirement is instead applied against power-sector supply, pooled over
 the zone: eligible generation (generators plus links feeding AC buses, weighted by their
 static efficiency) must exceed {math}`\sum_{r \in Z'} \gamma_{r,y}` times the supply from
 carriers listed under `conventional_carriers`, `renewable_carriers` and
-`extendable_carriers: Generator` in each state (`add_RPS_constraints_sector`).
+`extendable_carriers: Generator` in each state (`add_RPS_constraints_sector`), with both
+sides weighted by {math}`w_t` in the same way.
 
 Data sources and coverage are described on the {ref}`policies page <data-policies>`.
 
