@@ -26,7 +26,23 @@ If you would like to discuss collaboration, model development, or using the mode
 
 ## Citing PyPSA-USA
 
-The recommended citation for research using PyPSA-USA is our peer-reviewed publication in [Environmental Research Letters](https://doi.org/10.1088/1748-9326/aea586).
+The recommended citation for research using PyPSA-USA is our peer-reviewed publication in [Environmental Research Letters](https://doi.org/10.1088/1748-9326/aea586):
+
+> Tehranchi, K., Barnes, T., Frysztacki, M., & Azevedo, I. M. L. (2026). Costs and benefits of transmission investments in the United States under different policy scenarios. *Environmental Research Letters*, 21(19), 194039. [https://doi.org/10.1088/1748-9326/aea586](https://doi.org/10.1088/1748-9326/aea586)
+
+```bibtex
+@article{tehranchi_2026,
+    doi = {10.1088/1748-9326/aea586},
+    url = {https://iopscience.iop.org/article/10.1088/1748-9326/aea586},
+    author = {Tehranchi, Kamran and Barnes, Trevor and Frysztacki, Martha and Azevedo, In{\^e}s M. L.},
+    title = {Costs and benefits of transmission investments in the United States under different policy scenarios},
+    year = {2026},
+    volume = {21},
+    number = {19},
+    pages = {194039},
+    journal = {Environmental Research Letters}
+}
+```
 
 For additional publications using PyPSA-USA, see the [Publications](publications.md) page.
 

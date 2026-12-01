@@ -42,4 +42,8 @@ The project is licensed under MIT License.
 
 # Citation
 
-See the CITATION.cff and github citation button on the right to generate your citation.
+If you use PyPSA-USA in your research, please cite our peer-reviewed publication in Environmental Research Letters:
+
+> Tehranchi, K., Barnes, T., Frysztacki, M., & Azevedo, I. M. L. (2026). Costs and benefits of transmission investments in the United States under different policy scenarios. *Environmental Research Letters*, 21(19), 194039. https://doi.org/10.1088/1748-9326/aea586
+
+The BibTeX entry is on the [Citing PyPSA-USA](https://pypsa-usa.readthedocs.io/en/latest/#citing-pypsa-usa) section of the docs, and the "Cite this repository" button on GitHub (from `CITATION.cff`) generates it too. Other publications using PyPSA-USA are on the [Publications](https://pypsa-usa.readthedocs.io/en/latest/publications.html) page.
