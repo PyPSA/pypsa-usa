@@ -1161,13 +1161,17 @@ def flowgates_for_extra_components(wildcards):
 rule build_bus_temperature:
     params:
         snapshots=config["snapshots"],
+        # the weather year need not be the snapshot year (2012 weather on 2019
+        # snapshots, for example); the first one is used, as for the renewables
+        weather_year=config["renewable_weather_years"][0],
     input:
         regions_onshore=GEOSPATIAL
         + "{interconnect}/regions_onshore_s{simpl}_{clusters}.geojson",
-        cutout=lambda wildcards: expand(
-            "cutouts/" + CDIR + "usa_era5_" + "{renewable_weather_year}" + ".nc",
-            renewable_weather_year=config["renewable_weather_years"],
-        ),
+        cutout="cutouts/"
+        + CDIR
+        + "usa_era5_"
+        + str(config["renewable_weather_years"][0])
+        + ".nc",
     output:
         temperature=TEMPERATURE + "{interconnect}/temp_air_bus_s{simpl}_c{clusters}.nc",
     log:

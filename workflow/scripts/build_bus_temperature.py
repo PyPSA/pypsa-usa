@@ -10,13 +10,35 @@ needs no population layout.
 
 import logging
 
+import atlite
 import geopandas as gpd
 import numpy as np
-from _helpers import configure_logging, get_snapshots, stamp_weather_calendar
-from build_temperature_profiles import load_cutout
+import pandas as pd
+from _helpers import (
+    configure_logging,
+    get_snapshots,
+    label_with_snapshots,
+    stamp_weather_calendar,
+    weather_year_hours,
+)
 from scipy.sparse import csr_matrix, diags
 
 logger = logging.getLogger(__name__)
+
+
+def weather_hours(sns: pd.DatetimeIndex, weather_year: int) -> pd.DatetimeIndex:
+    """
+    Return the cutout hours of ``weather_year`` that the model snapshots ``sns`` read.
+
+    The snapshots move to the weather year (a run may lay 2012 weather onto 2019
+    snapshots) and then follow :func:`_helpers.weather_year_hours`, so hour ``i``
+    of the model year reads hour ``i`` of the weather year, as the renewable
+    profiles and the demand do.
+    """
+    sns = pd.DatetimeIndex(sns)
+    shift = weather_year - sns[0].year
+    moved = pd.DatetimeIndex([ts.replace(year=ts.year + shift) for ts in sns])
+    return weather_year_hours(moved)
 
 
 def area_weights(indicator) -> csr_matrix:
@@ -45,7 +67,11 @@ if __name__ == "__main__":
         )
     configure_logging(snakemake)
 
-    cutout = load_cutout(snakemake.input.cutout, time=get_snapshots(snakemake.params.snapshots))
+    sns = get_snapshots(snakemake.params.snapshots)
+    hours = weather_hours(sns, int(snakemake.params.weather_year))
+    cutout = atlite.Cutout(snakemake.input.cutout)
+    # select on the true weather-year timestamps, label with the snapshots afterwards
+    cutout.data = cutout.data.sel(time=hours)
     regions = gpd.read_file(snakemake.input.regions_onshore).set_index("name").buffer(0)
 
     temperature = cutout.temperature(
@@ -53,6 +79,7 @@ if __name__ == "__main__":
         index=regions.index,
         show_progress=False,
     )
+    temperature = label_with_snapshots(temperature, sns)
     # ambient_derate rejects a temperature profile that does not say which rule
     # laid the weather year onto the snapshots
     stamp_weather_calendar(temperature).to_netcdf(snakemake.output.temperature)

@@ -33,7 +33,8 @@ units take an hourly, temperature-dependent derate, as [ReEDS](https://github.co
 does (`reeds/input_processing/outage_rates.py`): `p_max_pu(t) = 1 - FOR(T(t))`, where `FOR` is
 the forced outage rate of the unit's prime mover at the air temperature `T` of its bus, the
 area-weighted mean over the bus region (`build_bus_temperature`, from the atlite cutout of the
-weather year). The curves
+first `renewable_weather_years`, laid onto the snapshots by position even when the snapshot
+year differs). The curves
 are those of [Murphy et al. (2019)](https://doi.org/10.1016/j.apenergy.2019.113513), tabulated
 from -15 to 35 °C in 5 °C steps (`workflow/repo_data/plants/outage_forced_temperature_murphy2019.csv`,
 copied unchanged from ReEDS `inputs/plant_characteristics/`): they are interpolated linearly,

@@ -11,7 +11,7 @@ import xarray as xr
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
-from _helpers import stamp_weather_calendar
+from _helpers import get_snapshots, label_with_snapshots, stamp_weather_calendar
 from add_electricity import apply_seasonal_capacity_derates, seasonal_derate_exempt_carriers
 from ambient_derate import (
     align_to_snapshots,
@@ -21,7 +21,7 @@ from ambient_derate import (
     load_bus_temperature,
     load_outage_curves,
 )
-from build_bus_temperature import area_weights
+from build_bus_temperature import area_weights, weather_hours
 from constants import AMBIENT_DERATE_MAX_FORCED_OUTAGE, AMBIENT_DERATE_PRIME_MOVER
 from scipy.sparse import csr_matrix
 
@@ -324,6 +324,40 @@ def test_area_weights_average_the_cells_of_each_region_by_their_area():
 def test_area_weights_reject_a_region_outside_the_cutout():
     with pytest.raises(ValueError, match="do not overlap"):
         area_weights(csr_matrix(np.array([[1.0, 0.0], [0.0, 0.0]])))
+
+
+def test_weather_hours_read_the_weather_year_when_it_differs_from_the_snapshots():
+    # 2012 weather on 2019 snapshots: hour i of 2019 reads hour i of the leap year 2012
+    sns = get_snapshots({"start": "2019-01-01", "end": "2020-01-01", "inclusive": "left"})
+    hours = weather_hours(sns, 2012)
+    assert len(hours) == len(sns) == 8760
+    assert (hours.year == 2012).all()
+    assert hours[0] == pd.Timestamp("2012-01-01 00:00")
+    assert hours[sns.get_loc(pd.Timestamp("2019-03-01 00:00"))] == pd.Timestamp("2012-02-29 00:00")
+    assert hours[-1] == pd.Timestamp("2012-12-30 23:00")
+
+
+def test_weather_hours_of_the_snapshot_year_are_the_snapshots():
+    sns = get_snapshots({"start": "2019-01-01", "end": "2020-01-01", "inclusive": "left"})
+    pd.testing.assert_index_equal(weather_hours(sns, 2019), sns)
+
+
+def test_temperature_of_another_weather_year_is_labelled_with_the_snapshots():
+    """The selection and relabelling of build_bus_temperature, on a 2012 cutout and 2019 snapshots."""
+    cutout_time = pd.date_range("2012-01-01", "2012-12-31 23:00", freq="h")
+    temperature = xr.DataArray(
+        np.arange(len(cutout_time), dtype=float),
+        coords={"time": cutout_time},
+        dims="time",
+    )
+    sns = get_snapshots({"start": "2019-01-01", "end": "2020-01-01", "inclusive": "left"})
+    with pytest.raises(KeyError):
+        temperature.sel(time=sns)  # what the rule did before
+
+    labelled = label_with_snapshots(temperature.sel(time=weather_hours(sns, 2012)), sns)
+    pd.testing.assert_index_equal(labelled.indexes["time"], sns, check_names=False)
+    # 1 March 2019 reads 29 February 2012
+    assert labelled.sel(time="2019-03-01 00:00").item() == cutout_time.get_loc(pd.Timestamp("2012-02-29"))
 
 
 def test_load_bus_temperature_reads_the_build_bus_temperature_output(tmp_path):
