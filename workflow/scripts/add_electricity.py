@@ -1233,33 +1233,19 @@ def attach_battery_storage(
 DEFAULT_PHS_HOURS = 24.0
 
 
-def load_existing_phs_hours(cap_existing_psh: str, plant_counties: str) -> pd.Series:
-    """Storage duration [h] of each existing pumped hydro plant, by EIA plant id.
-
-    ``cap_existing_psh`` is ReEDS' existing fleet by county (``r``, operational
-    capacity [MW], max energy [MWh]); ``plant_counties`` maps each EIA plant to its
-    ReEDS county. A plant takes its county's ``max_energy_MWh /
-    operational_capacity_MW``, as ReEDS does with ``GSw_HydroPSHDurData``.
-    """
-    fleet = pd.read_csv(cap_existing_psh).groupby("r")[["operational_capacity_MW", "max_energy_MWh"]].sum()
-    county_hours = fleet.max_energy_MWh / fleet.operational_capacity_MW
-    plants = pd.read_csv(plant_counties)
-    missing = sorted(set(plants.r) - set(county_hours.index))
-    if missing:
-        raise ValueError(f"{plant_counties} names counties absent from {cap_existing_psh}: {missing}")
-    return plants.set_index("plant_id_eia").r.map(county_hours).rename("hours")
-
-
 def attach_phs_storage(
     n: pypsa.Network,
     plants: pd.DataFrame,
-    phs_hours: pd.Series | None = None,
+    cap_existing_psh: str | None = None,
+    plant_counties: str | None = None,
 ):
     """Attach existing pumped hydro storage from EIA prime mover PS units.
 
-    ``phs_hours`` gives the discharge duration [h] by EIA plant id (see
-    :func:`load_existing_phs_hours`); plants without one take
-    :data:`DEFAULT_PHS_HOURS`.
+    ``cap_existing_psh`` is ReEDS' existing fleet by county (``r``, operational
+    capacity [MW], max energy [MWh]) and ``plant_counties`` maps each EIA plant to
+    its ReEDS county. A plant discharges for its county's ``max_energy_MWh /
+    operational_capacity_MW`` hours, as ReEDS does with ``GSw_HydroPSHDurData``;
+    plants without one take :data:`DEFAULT_PHS_HOURS`.
     """
     efficiency_dispatch = 0.894427191
     plants_filt = plants.query(
@@ -1270,7 +1256,11 @@ def attach_phs_storage(
         logger.info("No PHS storage units found in powerplants.csv.")
         return
 
-    hours = plants_filt.plant_id_eia.map(phs_hours if phs_hours is not None else {})
+    hours = pd.Series(np.nan, index=plants_filt.index)
+    if cap_existing_psh is not None:
+        fleet = pd.read_csv(cap_existing_psh).groupby("r")[["operational_capacity_MW", "max_energy_MWh"]].sum()
+        county = pd.read_csv(plant_counties).set_index("plant_id_eia").r
+        hours = plants_filt.plant_id_eia.map(county).map(fleet.max_energy_MWh / fleet.operational_capacity_MW)
     if hours.isna().any():
         missing = plants_filt[hours.isna()].groupby("plant_name_eia").p_nom.sum()
         logger.warning(
@@ -2327,7 +2317,8 @@ def main(snakemake):
     attach_phs_storage(
         n,
         plants,
-        load_existing_phs_hours(snakemake.input.cap_existing_psh, snakemake.input.existing_psh_counties),
+        snakemake.input.cap_existing_psh,
+        snakemake.input.existing_psh_counties,
     )
 
     interconnection_carriers = attach_wind_and_solar(
