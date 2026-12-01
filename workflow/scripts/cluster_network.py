@@ -28,6 +28,7 @@ from constants import (
     REEDS_NERC_INTERCONNECT_MAPPER,
     REV_SUFFIX,
     STATES_INTERCONNECT_MAPPER,
+    STORAGE_UNIT_VINTAGE_STRATEGIES,
 )
 from pypsa.clustering.spatial import (
     busmap_by_greedy_modularity,
@@ -282,6 +283,19 @@ def generator_aggregation_strategies(aggregation_strategies: dict | None) -> dic
     return {**GENERATOR_CAPEX_STRATEGIES, **configured}
 
 
+def one_port_aggregation_strategies(aggregation_strategies: dict | None) -> dict:
+    """One-port strategies for clustering, keyed by component, with StorageUnit vintage defaults.
+
+    pypsa gives an aggregated one-port ``build_year`` 0 and ``lifetime`` inf, so a
+    merged StorageUnit would never retire. It takes the capacity-weighted mean of
+    both instead, as generators do. A user strategy
+    (``one_ports: {StorageUnit: {attr: strategy}}``) still wins.
+    """
+    configured = (aggregation_strategies or {}).get("one_ports") or {}
+    storage_units = {**STORAGE_UNIT_VINTAGE_STRATEGIES, **(configured.get("StorageUnit") or {})}
+    return {**configured, "StorageUnit": storage_units}
+
+
 def clustering_for_n_clusters(
     n,
     n_clusters,
@@ -311,7 +325,7 @@ def clustering_for_n_clusters(
     # merged parallel lines take its capacity-weighted mean, as pypsa does for
     # capital_cost / length. A user strategy for the column still wins.
     line_strategies = {**LINE_CAPEX_STRATEGIES, **aggregation_strategies.get("lines", dict())}
-    one_port_strategies = aggregation_strategies.get("one_ports", dict())
+    one_port_strategies = one_port_aggregation_strategies(aggregation_strategies)
     generator_strategies = generator_aggregation_strategies(aggregation_strategies)
     bus_strategies = {
         "Pd": "sum",
@@ -320,6 +334,14 @@ def clustering_for_n_clusters(
         "rec_trading_zone": "first",
         "original_reeds_zone": "first",
     }
+    # pypsa stores an averaged build_year as int, truncating (a cluster of 2030 units
+    # averages to 2029.9999999999998 and becomes 2029): cluster a float copy and round it
+    year_strategies = {"Generator": generator_strategies, "StorageUnit": one_port_strategies["StorageUnit"]}
+    year_strategies = {c: s for c, s in year_strategies.items() if s.get("build_year") is not None}
+    for c, strategies in year_strategies.items():
+        static = n.components[c].static
+        static["build_year_float"] = static.build_year.astype(float)
+        strategies["build_year_float"] = strategies["build_year"]
     clustering = get_clustering_from_busmap(
         n,
         busmap,
@@ -333,6 +355,10 @@ def clustering_for_n_clusters(
         one_port_strategies=one_port_strategies,
         scale_link_capital_costs=False,
     )
+    for c in year_strategies:
+        n.components[c].static.drop(columns="build_year_float", inplace=True)
+        clustered = clustering.n.components[c].static
+        clustered["build_year"] = clustered.pop("build_year_float").round().astype(int)
 
     return clustering
 
