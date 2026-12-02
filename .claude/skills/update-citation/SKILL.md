@@ -59,17 +59,7 @@ For each candidate, from their profile name:
 
 Look for an ORCID for each new entry, and for each existing entry that has no `orcid`. An ORCID iD has the form `0000-0000-0000-000X` (the last character may be `X`); always write it as the URL `https://orcid.org/<id>`.
 
-1. **From the GitHub profile.** GitHub has no ORCID field, but people link it from their profile. Search `gh api users/<login> --jq '.blog, .bio'` and `gh api users/<login>/social_accounts --jq '.[].url'` for `orcid.org/<id>`. A match is the person's own claim: use it, marked "from GitHub profile".
-2. **From the ORCID registry, as a suggestion only.** For named contributors with no profile ORCID, query the public API (no key needed):
-
-   ```bash
-   curl -s -G -H "Accept: application/json" "https://pub.orcid.org/v3.0/expanded-search/" \
-     --data-urlencode "q=given-names:<given> AND family-name:<family>" --data-urlencode rows=20
-   ```
-
-   The query fields are `given-names` and `family-name` (singular; `family-names` returns an error). The search tokenizes names, so `Daniels-Koch` also matches people named "Daniels" or "Koch": keep only results whose `given-names` and `family-names` equal the contributor's, ignoring case and accents. Each result gives `orcid-id`, the names and `institution-name`.
-
-   Show the remaining candidates (at most 3 per person, with their institutions) for the user to choose from; one exact match is still only a suggestion, since many people share a name. Never write a registry result into the file unless the user picks it in step 5. Skip this for alias-only entries, and say so if more than 3 candidates remain.
+Take it from the GitHub profile only. GitHub has no ORCID field, but people link it from their profile. Search `gh api users/<login> --jq '.blog, .bio'` and `gh api users/<login>/social_accounts --jq '.[].url'` for `orcid.org/<id>`. A match is the person's own claim: use it, marked "from GitHub profile". Do not search the ORCID registry or elsewhere by name: shared names make a wrong match too likely. With no profile link, leave `orcid` out; the user can add it by hand.
 
 Do not add `affiliation` or `email` unless the user provides them. Match the file's existing style: list items at column 0, quoted values, field order `family-names`, `given-names`, then `orcid` / `alias`:
 
@@ -87,7 +77,7 @@ Show:
 - How many contributors are already listed.
 - Aliases to add to existing entries.
 - New entries exactly as they will be written, with name splits to check marked.
-- ORCIDs found on GitHub profiles, and ORCID registry candidates for the user to pick from (or reject).
+- ORCIDs found on GitHub profiles.
 - Co-authors with no login, and commits whose author has no GitHub account.
 
 Wait for an explicit yes, and apply any corrections (fixing a name, dropping someone).
@@ -98,7 +88,7 @@ Wait for an explicit yes, and apply any corrections (fixing a name, dropping som
 2. Edit `CITATION.cff` as text so comments and formatting survive. Add the approved aliases and ORCIDs to existing entries (`orcid` goes before `alias`), and append new entries at the end of the top-level `authors:` list (the list is ordered by contribution, not alphabetically).
 3. Validate: `uvx cffconvert --validate`, or at least `python -c "import yaml; yaml.safe_load(open('CITATION.cff'))"`.
 4. Run `uv run pre-commit run --files CITATION.cff` and include any hook fixes.
-5. Commit `docs: add new contributors to CITATION.cff`, push the branch, and open the PR with `gh pr create --repo PyPSA/pypsa-usa --base develop`. In the body, list each person added (`@login`, and the PRs they contributed), each alias and ORCID added (and where each ORCID came from), and any names still to check. Write "No change in produced values." End the body with the attribution footer from the `pr` skill.
+5. Commit `docs: add new contributors to CITATION.cff`, push the branch, and open the PR with `gh pr create --repo PyPSA/pypsa-usa --base develop`. In the body, list each person added (`@login`, and the PRs they contributed), each alias and ORCID added, and any names still to check. Write "No change in produced values." End the body with the attribution footer from the `pr` skill.
 
 This is a metadata-only change: do not run the test suite or wait on CI.
 
@@ -109,6 +99,6 @@ Give the PR link and how many people and aliases were added. Remind the user to 
 ## Rules
 
 - Never push to `develop` or `master` directly; always use a PR into `develop`.
-- Never add an author, alias or ORCID the user has not approved in step 5. Never pick an ORCID registry candidate on the user's behalf.
+- Never add an author, alias or ORCID the user has not approved in step 5.
 - Never remove or reorder existing authors, and never edit their fields other than adding a missing `alias` or `orcid`.
 - Never touch `preferred-citation:`.
