@@ -1,0 +1,97 @@
+---
+name: update-citation
+description: Find contributors missing from CITATION.cff and open a PR into develop adding them. Use when the user types /update-citation or asks to add new contributors to the citation file.
+disable-model-invocation: true
+---
+
+# /update-citation: add new contributors to CITATION.cff
+
+Finds people who have contributed to PyPSA-USA but are not yet in `CITATION.cff`, and opens a PR into `develop` adding them. Run it, and merge its PR, before `/release`, so the release carries the updated citation file.
+
+Invoking `/update-citation` is permission to push the branch and open the PR once the user approves the entries in step 5.
+
+## Arguments
+
+`/update-citation [--since <tag>|--all]`
+
+- No argument: contributions since the latest release tag, `git describe --tags --abbrev=0 origin/master`.
+- `--since <tag>`: a different starting tag.
+- `--all`: the full history.
+
+## Step 1: Preflight
+
+- `git status --porcelain` is empty.
+- `git fetch origin develop master --tags`.
+- `gh auth status` succeeds.
+- Look for an open citation PR: `gh pr list --repo PyPSA/pypsa-usa --state open --head citation/ --json number,url`. If there is one, show it and ask whether to update it or stop.
+
+## Step 2: Collect contributors
+
+Contributions land on `develop`; `master` only receives release merges. Collect GitHub logins from:
+
+- PRs merged into `develop` in the range: `gh pr list --repo PyPSA/pypsa-usa --state merged --base develop --search "merged:>=<start tag date>" --json number,author,url --limit 500` (drop the date filter for `--all`). Keep each login's PR numbers for the PR body.
+- Direct commits on `develop` with no PR: `git log <start tag>..origin/develop --no-merges --format=%H`, resolving the login with `gh api repos/PyPSA/pypsa-usa/commits/<sha> --jq .author.login`.
+- `Co-authored-by:` trailers in the same commits. A trailer gives only a name and email, so list these for the user as "co-authors, no login" and add one only if the user supplies the login.
+
+Leave out bots and AI tools: logins ending in `[bot]`, `dependabot`, `pre-commit-ci`, `github-actions`, `renovate`, and trailers with a `noreply@anthropic.com` (or similar AI-assistant) email.
+
+## Step 3: Match against CITATION.cff
+
+Only the top-level `authors:` list counts. Never touch `preferred-citation:`; that is the paper's author list.
+
+For each contributor:
+
+1. **Alias match.** If their login equals an entry's `alias` (ignore case and a leading `@`), they are listed.
+2. **Name match.** Otherwise get their profile name with `gh api users/<login> --jq .name`. If it matches an entry's `given-names` + `family-names` (ignoring case and accents), they are listed but have no alias: propose adding `alias: "<login>"` to that entry.
+3. **No match.** They are a candidate to add.
+
+If there are no candidates and no aliases to add, say so in one line and stop.
+
+## Step 4: Build the new entries
+
+For each candidate, from their profile name:
+
+- Two words: first is `given-names`, second is `family-names`.
+- More words: all but the last are `given-names`, the last is `family-names`. If a surname particle is present (van, von, de, da, del, della, di, la, le, bin, ibn), start `family-names` at it. Mark these for the user to check.
+- Empty, one word, or a handle: add the entry with `alias` only and mark it.
+
+Do not add `affiliation`, `orcid` or `email` unless the user provides them. Match the file's existing style: list items at column 0, quoted values, field order `family-names`, `given-names`, then `orcid` / `alias`:
+
+```yaml
+- family-names: "Smith"
+  given-names: "Jane"
+  alias: "janesmith"
+```
+
+## Step 5: Show the plan and wait for approval
+
+Show:
+
+- The range checked.
+- How many contributors are already listed.
+- Aliases to add to existing entries.
+- New entries exactly as they will be written, with name splits to check marked.
+- Co-authors with no login, and commits whose author has no GitHub account.
+
+Wait for an explicit yes, and apply any corrections (fixing a name, dropping someone).
+
+## Step 6: Make the changes and open the PR
+
+1. Branch `citation/add-contributors-YYYY-MM-DD` from `origin/develop`.
+2. Edit `CITATION.cff` as text so comments and formatting survive. Add the aliases to their entries, and append new entries at the end of the top-level `authors:` list (the list is ordered by contribution, not alphabetically).
+3. Validate: `uvx cffconvert --validate`, or at least `python -c "import yaml; yaml.safe_load(open('CITATION.cff'))"`.
+4. Run `uv run pre-commit run --files CITATION.cff` and include any hook fixes.
+5. Commit `docs: add new contributors to CITATION.cff`, push the branch, and open the PR with `gh pr create --repo PyPSA/pypsa-usa --base develop`. In the body, list each person added (`@login`, and the PRs they contributed), each alias added, and any names still to check. Write "No change in produced values." End the body with the attribution footer from the `pr` skill.
+
+This is a metadata-only change: do not run the test suite or wait on CI.
+
+## Step 7: Report back
+
+Give the PR link and how many people and aliases were added. Remind the user to merge it before running `/release`.
+
+## Rules
+
+- Never push to `develop` or `master` directly; always use a PR into `develop`.
+- Never add an author or alias the user has not approved in step 5.
+- Never remove or reorder existing authors, and never edit their fields other than adding `alias`.
+- Never touch `preferred-citation:`.
