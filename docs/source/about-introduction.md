@@ -25,7 +25,7 @@ Berlin. PyPSA-USA is actively developed by the
 ```{note}
 If you would like to discuss collaboration, model development, or using the model,
 please reach out to Kamran Tehranchi (**ktehranchi@stanford.edu**),
-Dr. Trevor Barnes (**trevor_barnes@sfu.ca**), or Professor Inês Azevedo
+Trevor Barnes (**trevor.barnes@ucl.ac.uk**), or Professor Inês Azevedo
 (**iazevedo@stanford.edu**).
 ```
 
