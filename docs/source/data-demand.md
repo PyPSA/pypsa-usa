@@ -1,31 +1,211 @@
 (data-demand)=
 # Electricity Demand
 
-PyPSA-USA offers access to both exogenously defined historical and future forecasted electrical demand data. Every profile is moved onto the model's UTC snapshots, which carry no daylight-saving transition (see [Temporal structure](./model-components.md#temporal-structure)); the native clock of each source is given below.
+PyPSA-USA reads hourly electricity demand from historical records or from forecasts.
+`electricity: demand: profile:` selects the source. Every profile is moved onto the model's
+UTC snapshots, which carry no daylight-saving transition (see
+[Temporal structure](./model-components.md#temporal-structure)), and is then spread across
+the network buses (see [Demand Disaggregation](#demand-disaggregation)).
+
+## Demand sources
+
+**Historical demand**
+
+```{list-table}
+:header-rows: 1
+:stub-columns: 1
+
+* - `profile`
+  - Source
+  - Footprint
+  - Reported by
+  - Years
+* - [`eia`](#eia-930-profile-eia)
+  - EIA-930 metered demand
+  - Contiguous US
+  - Balancing area
+  - July 2018 to June 2024
+```
+
+**Forecast demand**
+
+```{list-table}
+:header-rows: 1
+:stub-columns: 1
+
+* - `profile`
+  - Source
+  - Footprint
+  - Reported by
+  - Years
+  - Scenarios
+* - [`efs`](#nrel-efs-profile-efs) (default)
+  - NREL Electrification Futures Study (2018)
+  - Contiguous US
+  - State
+  - 2018, 2020, 2024, 2030, 2040, 2050
+  - 9
+* - [`eer`](#eer-profile-eer)
+  - Evolved Energy Research 2025
+  - Contiguous US
+  - State
+  - 2021, then every 5 years from 2025 to 2050
+  - 3
+* - [`servm`](#cpuc-servm-profile-servm)
+  - CPUC SERVM hourly load, 2026 IRP cycle
+  - California
+  - Six load regions
+  - 2026, 2028, 2030, 2032, 2035, 2037, 2040, 2042, 2045
+  - 1
+```
 
 ## Historical Demand
 
-Historical demand data is imported from the EIA930 via the [GridEmissions](https://github.com/jdechalendar/gridemissions) tool, covering the years 2018-2023. This data is defined at the balancing area region level. Its timestamps are already UTC and are used as is, as are those of the state-level FERC 714 demand read from PUDL with `profile: ferc` (`datetime_utc`).
+### EIA-930 (`profile: eia`)
+
+Historical demand is the hourly demand each balancing authority reports to the EIA on Form
+EIA-930, taken from the cleaned archive of the
+[GridEmissions](https://github.com/jdechalendar/gridemissions) project.
+
+- **Coverage.** The contiguous US, by balancing area. The archive runs from July 2018 to June
+  2024. `profile: eia` takes the year of `snapshots: start:` as the demand year and accepts
+  2018 to 2023; of these, 2018 has no data before July.
+- **Basis.** Metered demand at the balancing-area level, so it includes the losses between
+  the meter and the end use. The forecast sources below are built up from end uses and do not.
+- **Weather.** The weather of the demand year. Load and renewable profiles share their weather
+  only if that year is also the one in `renewable_weather_years`; a mismatch logs a warning.
+- **Future planning horizons.** The historical profile is scaled by the national growth in
+  electricity between the demand year and the planning horizon in the reference case of the
+  EIA Annual Energy Outlook 2023. The hourly shape does not change.
+- **Clock.** Timestamps are already UTC and are used as is.
 
 ## Forecasted Demand
 
-Forecasted demand is sourced from the NREL Electrification Futures Study (EFS), providing hourly demand forecasts for the years 2030, 2040, and 2050. The EFS data includes forecasts for varying levels and speeds of electrification across sectorally specified residential, commercial, and industrial end-uses. The non-sector coupled setting in pypsa-usa aggregates these demands to one load per node.
+Three forecast sources are available. The figure compares the annual energy and the
+coincident peak of the contiguous-US total for the two national ones, EFS and EER. Each series is read with the reader `build_demand.py` uses, moved
+to UTC, and summed over states before the peak hour is taken, so the peak is the coincident
+national peak, not the sum of state peaks. SERVM is left out because it covers California
+only.
 
-The EFS also provides electrification cases, with reference, medium, and high electrification cases, with slow, moderate, and rapid speeds. These scenarios can be controlled via the configuration `demand: scenario: efs_case: / efs_speed:`.
+:::{figure} _static/generated/demand_sources_national.png
+:width: 100%
+Annual electricity demand (top) and coincident peak (bottom) of the contiguous US. Left: the
+nine NREL EFS scenarios, with colour for the electrification level and line type for the speed
+of technology advancement. Right: the three EER scenarios, drawn for weather year 2019, with a band
+for the range over all 15 weather years.
+:::
 
-EFS hours are in local standard time and are moved forward by each state's UTC offset. EFS lays every year on one synthetic calendar whose January 1 is a Saturday; the electricity profile keeps that calendar, so its weekends do not follow those of the weather year (`renewable_weather_years`). A state takes the single timezone listed in `STATE_2_TIMEZONE`, so a state that spans two timezones (Tennessee, Kentucky, Indiana, Florida, Idaho, Oregon, the Dakotas, ...) is up to an hour off in its minority part.
+National totals in 2050 (EER values for weather year 2019):
 
-A third source, selected with `profile: eer`, provides state-level hourly demand scenarios from
-the EER dataset (retrieved automatically from Zenodo). Three scenario files are available via
-the `demand: scenario: eer_file:` setting: `demand_EER2025_100by2050`,
-`demand_EER2025_Baseline_AEO2023`, and `demand_EER2025_IRAlow`. EER profiles are defined for
-the model years 2021, 2025, 2030, 2035, 2040, 2045, and 2050, and each profile is indexed to a
-historical weather year, so `renewable_weather_years` must contain exactly one year from
-2007-2013 or 2016-2023. EER timestamps are fixed CST (UTC−6, no daylight saving) and are
-rolled forward 6 hours.
+| Source | Scenario | Annual demand (TWh) | Coincident peak (GW) |
+| --- | --- | --- | --- |
+| EFS | Reference electrification, slow | 4,841 | 873 |
+| EFS | Reference electrification, moderate | 4,788 | 852 |
+| EFS | Reference electrification, rapid | 4,760 | 843 |
+| EFS | Medium electrification, slow | 6,028 | 1,184 |
+| EFS | Medium electrification, moderate | 5,799 | 1,103 |
+| EFS | Medium electrification, rapid | 5,655 | 1,061 |
+| EFS | High electrification, slow | 7,062 | 1,396 |
+| EFS | High electrification, moderate | 6,699 | 1,279 |
+| EFS | High electrification, rapid | 6,462 | 1,215 |
+| EER | `Baseline_AEO2023` | 5,519 | 900 |
+| EER | `IRAlow` | 6,481 | 1,014 |
+| EER | `100by2050` | 8,073 | 1,266 |
+
+For comparison, EIA-930 demand was between 3,887 TWh (2020) and 4,143 TWh (2022) over
+2019-2023, with a coincident peak between 698 GW and 744 GW. The projections start below
+that: EER gives 3,856 TWh for 2021 (weather year 2019) against 4,010 TWh metered, about 4%
+less. The EER scenarios also reach a given energy with a lower peak than EFS: `100by2050` has
+about 20% more energy in 2050 than the EFS high, moderate case and about the same peak. Within
+EFS, slower technology advancement means more demand: end-use equipment is less efficient, so
+the same electrification needs more electricity.
+
+The weather year matters more as electrification grows. For `IRAlow` in 2035 the peak ranges
+from 812 GW (weather years 2013 and 2020) to 856 GW (2022). For `100by2050` in 2050 it ranges
+from 1,194 GW to 1,344 GW, a 13% spread, while the annual energy varies by 3%. A single
+weather year therefore understates or overstates the peak the system has to meet; see
+[Historical weather-year availability](godeeep_weather_years) for the years the renewable
+profiles can match.
+
+:::{note}
+The figure is rendered by `snakemake docs_figures_demand` from the files the retrieve rules
+download.
+:::
+
+The sources also differ in how they handle the weather year and planning horizons that fall
+between the years they publish:
+
+```{list-table} How each forecast source behaves in a run
+:header-rows: 1
+:stub-columns: 1
+
+* - `profile`
+  - Weather in the load shape
+  - Tied to `renewable_weather_years`
+  - Planning horizon that is not a published year
+  - Native clock
+* - `efs`
+  - One synthetic year built on 2012 weather
+  - No
+  - Latest EFS year at or before the first horizon, scaled by the national EFS total interpolated between EFS years
+  - Local standard time of each state
+* - `eer`
+  - One of 15 weather years (2007-2013, 2016-2023)
+  - Yes, enforced
+  - Not supported
+  - Fixed CST (UTC-6)
+* - `servm`
+  - One of 25 weather years (2000-2024), set by `servm_weather_years`
+  - Recommended; a mismatch logs a warning
+  - Not supported
+  - Fixed PST (UTC-8)
+```
+
+`eer` and `servm` are the only forecasts tied to a weather year. With `efs`, the load shape
+comes from 2012 weather whatever `renewable_weather_years` is set to, so load and wind and
+solar output are not correlated hour by hour.
+
+### NREL EFS (`profile: efs`)
+
+The NREL Electrification Futures Study (EFS, 2018) gives hourly demand by state for the contiguous US in 2018, 2020, 2024, 2030,
+2040 and 2050. It is the default profile. The files are retrieved from Catalyst Cooperative's
+[Zenodo archive](https://doi.org/10.5281/zenodo.15295016) of the NREL EFS data.
+
+- **Scenarios.** Nine, from three levels of electrification (`efs_case`: reference, medium,
+  high) and three speeds of technology advancement (`efs_speed`: slow, moderate, rapid).
+- **Sector detail.** Demand is split into residential, commercial, industrial and transport
+  subsectors. The electricity-only model sums them to one load per bus.
+- **Weather.** One synthetic year built on 2012 weather, the same in every scenario and year.
+- **Other planning horizons.** The model takes the latest EFS year at or before the first
+  planning horizon and scales it by the national EFS total, interpolated linearly between EFS
+  years. The hourly shape is that of the EFS year used.
+- **Clock and calendar.** EFS hours are in local standard time and are moved forward by each
+  state's UTC offset. EFS lays every year on one synthetic calendar whose January 1 is a
+  Saturday; the electricity profile keeps that calendar, so its weekends do not follow those
+  of the weather year (`renewable_weather_years`). A state takes the single timezone listed
+  in `STATE_2_TIMEZONE`, so a state that spans two timezones (Tennessee, Kentucky, Indiana,
+  Florida, Idaho, Oregon, the Dakotas, ...) is up to an hour off in its minority part.
+
+### EER (`profile: eer`)
+
+The EER profiles are the Evolved Energy Research 2025 hourly demand projections that ReEDS
+uses as its default load. They are retrieved automatically from
+[Zenodo](https://zenodo.org/records/18435264) and give demand by state for the contiguous US.
+
+- **Scenarios.** Three files, chosen with `eer_file`: `demand_EER2025_Baseline_AEO2023`,
+  `demand_EER2025_IRAlow` (the ReEDS default) and `demand_EER2025_100by2050` (the PyPSA-USA
+  default).
+- **Years.** Model years 2021, 2025, 2030, 2035, 2040, 2045 and 2050. A planning horizon that
+  is not one of these raises an error; there is no interpolation.
+- **Weather.** Each model year is published for 15 historical weather years (2007-2013 and
+  2016-2023). The model uses the one in `renewable_weather_years`, which must hold exactly one
+  of those years, so load and renewable profiles always share their weather.
+- **Sector detail.** None: one total per state.
+- **Clock.** Timestamps are fixed CST (UTC-6, no daylight saving) and are rolled forward 6
+  hours.
 
 (servm-demand)=
-### CPUC SERVM (California)
+### CPUC SERVM (`profile: servm`)
 
 `profile: servm` uses the hourly load forecast the California Public Utilities Commission
 publishes for its 2026 Integrated Resource Planning cycle, produced with the SERVM

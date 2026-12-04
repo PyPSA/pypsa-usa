@@ -123,6 +123,13 @@ GENERATOR_CAPEX_STRATEGIES = {
     REGIONAL_MULTIPLIER_COL: "capacity_weighted_average",
 }
 
+#: pypsa clustering strategy of the StorageUnit vintage. pypsa's one-port default
+#: gives a merged unit build_year 0 and lifetime inf, so it would never retire.
+STORAGE_UNIT_VINTAGE_STRATEGIES = {
+    "build_year": "capacity_weighted_average",
+    "lifetime": "capacity_weighted_average",
+}
+
 # energy content of natural gas
 # Assumes national averages for the conversion
 # https://www.eia.gov/naturalgas/monthly/pdf/table_25.pdf
