@@ -13,6 +13,7 @@ import pypsa
 import requests
 import yaml
 from snakemake.utils import update_config
+from tax_credits import has_tax_credit_overrides, resolve_tax_credits, year_from_cost_file
 
 # pandas 3 infers `str` dtype for string data; pypsa (until 2.0) converts
 # network frames back to numpy object dtype on import. Pin the legacy
@@ -219,23 +220,101 @@ def calculate_annuity(n, r):
         return 1 / n
 
 
-def load_costs(tech_costs: str, costs_config: dict | None = None) -> pd.DataFrame:
+def ccs_capture_rate(name: str) -> float | None:
+    """
+    Share of the CO2 a carbon-capture carrier captures, read from its name.
+
+    0.95 for ``CCGT-95CCS``, and for a component named after it
+    (``p1 CCGT-95CCS_2030``). None for a name without carbon capture.
+    """
+    match = re.search(r"-(\d+)CCS", name)
+    return int(match.group(1)) / 100 if match else None
+
+
+def ccs_co2_emissions(carrier: str, base_emissions: float) -> float:
+    """
+    CO2 a carbon-capture carrier still emits, given the emissions of its base technology.
+
+    Same unit as ``base_emissions`` (tCO2 per MWh of fuel in the cost table).
+    """
+    capture_rate = ccs_capture_rate(carrier)
+    if capture_rate is None:
+        raise ValueError(f"'{carrier}' names no carbon capture level, e.g. CCGT-95CCS")
+    return (1 - capture_rate) * base_emissions
+
+
+#: The component lists of ``electricity: extendable_carriers``
+COMPONENTS_WITH_CARRIERS = ("Generator", "StorageUnit", "Store", "Link")
+
+
+def check_extendable_carriers(extendable_carriers: dict) -> list[str]:
+    """
+    Messages for carriers of ``electricity: extendable_carriers`` listed where they have no effect.
+
+    Each list is read by different code, which skips what it does not know
+    without saying so: ``StorageUnit`` takes the battery and pumped hydro
+    carriers of the cost table, ``Generator`` everything else, and ``Store`` and
+    ``Link`` add nothing to the electricity network. An empty list means the
+    config is fine.
+    """
+    from constants import ATB_TECH_MAPPER
+
+    storage = sorted(
+        (carrier for carrier in ATB_TECH_MAPPER if carrier.endswith(("hr_battery_storage", "hr_PHS"))),
+        key=lambda carrier: (carrier.split("hr_")[1], int(carrier.split("hr_")[0])),
+    )
+    listed = {component: list(extendable_carriers.get(component) or []) for component in COMPONENTS_WITH_CARRIERS}
+    key = "electricity.extendable_carriers"
+    messages = []
+
+    not_storage = [carrier for carrier in listed["StorageUnit"] if carrier not in storage]
+    if not_storage:
+        messages.append(
+            f"{key}.StorageUnit: {not_storage} are not storage carriers and are ignored. "
+            f"StorageUnit takes {storage}; other technologies go under Generator.",
+        )
+    misplaced = [carrier for carrier in listed["Generator"] if carrier in storage]
+    if misplaced:
+        messages.append(
+            f"{key}.Generator: {misplaced} are storage carriers and would be built as generators. "
+            "List them under StorageUnit.",
+        )
+    for component in ("Store", "Link"):
+        if listed[component]:
+            messages.append(
+                f"{key}.{component}: {listed[component]} add no components to the network; "
+                "no rule builds extendable carriers from this list.",
+            )
+    return messages
+
+
+def load_costs(tech_costs: str, costs_config: dict | None = None, year: int | None = None) -> pd.DataFrame:
     """Load tech costs and select the configured ATB scenario/model_case per carrier.
 
     The CSV emitted by ``build_cost_data`` carries every (atb_scenario, atb_model_case)
     combination plus scenario-independent rows (EGS, sector_costs CSVs) where those
     columns are NA. ``costs_config["atb"]`` provides global defaults
     (``scenario``, ``model_case``) and an optional per-carrier ``overrides`` map. If the
-    file predates these columns or no config is supplied, the data is pivoted as-is.
+    file predates these columns, the data is pivoted as-is. A configured
+    (scenario, model_case) the file does not carry raises instead of selecting nothing.
+
+    ``costs_config["itc_modifier"]`` / ``["ptc_modifier"]`` then override the tax
+    credits of the selected cases (:func:`tax_credits.resolve_tax_credits`) for the
+    build ``year``, which defaults to the year in the ``costs_{year}.csv`` file name.
     """
     df = pd.read_csv(tech_costs)
+    if year is None:
+        year = year_from_cost_file(tech_costs)
 
     if "atb_scenario" not in df.columns or "atb_model_case" not in df.columns:
-        return df.pivot(index="pypsa-name", columns="parameter", values="value").fillna(0)
+        costs = df.pivot(index="pypsa-name", columns="parameter", values="value").fillna(0)
+        if has_tax_credit_overrides(costs_config):
+            costs = resolve_tax_credits(costs, costs_config, year)
+        return costs
 
     atb_cfg = (costs_config or {}).get("atb") or {}
     default_scenario = atb_cfg.get("scenario", "Moderate")
-    default_case = atb_cfg.get("model_case", "Market")
+    default_case = atb_cfg.get("model_case", "R&D + TC")
     overrides = atb_cfg.get("overrides") or {}
 
     has_scenario = df["atb_scenario"].notna() & df["atb_model_case"].notna()
@@ -245,6 +324,17 @@ def load_costs(tech_costs: str, costs_config: dict | None = None) -> pd.DataFram
     carriers = atb_rows["pypsa-name"].unique()
     scenario_map = {c: (overrides.get(c) or {}).get("scenario", default_scenario) for c in carriers}
     case_map = {c: (overrides.get(c) or {}).get("model_case", default_case) for c in carriers}
+
+    # An unpublished slice (e.g. the 2024 ATB's "Market") would select no rows, and
+    # the carriers would silently drop out of the cost table.
+    available = set(zip(atb_rows["atb_scenario"], atb_rows["atb_model_case"]))
+    unknown = {(scenario_map[c], case_map[c]) for c in carriers} - available
+    if unknown:
+        raise ValueError(
+            f"costs.atb selects (scenario, model_case) {sorted(unknown)}, which {tech_costs} "
+            f"does not carry. Available: {sorted(available)}.",
+        )
+
     selected = atb_rows[
         (atb_rows["atb_scenario"] == atb_rows["pypsa-name"].map(scenario_map))
         & (atb_rows["atb_model_case"] == atb_rows["pypsa-name"].map(case_map))
@@ -258,7 +348,10 @@ def load_costs(tech_costs: str, costs_config: dict | None = None) -> pd.DataFram
         ignore_index=True,
     )
     combined = combined.drop_duplicates(subset=["pypsa-name", "parameter"], keep="first")
-    return combined.pivot(index="pypsa-name", columns="parameter", values="value").fillna(0)
+    costs = combined.pivot(index="pypsa-name", columns="parameter", values="value").fillna(0)
+    if has_tax_credit_overrides(costs_config):
+        costs = resolve_tax_credits(costs, costs_config, year)
+    return costs
 
 
 def is_transport_model(transmission_network):
@@ -283,14 +376,17 @@ def update_p_nom_max(n):
 
 
 def progress_retrieve(url, file):
-    import urllib
+    import urllib.request
 
     from progressbar import ProgressBar
 
     pbar = ProgressBar(0, 100)
 
     def dlProgress(count, block_size, total_size):
-        pbar.update(int(count * block_size * 100 / total_size))
+        # The last block overshoots the file size, which for a small file reads
+        # as more than 100%; an unknown size (no Content-Length) is -1.
+        if total_size > 0:
+            pbar.update(min(100, int(count * block_size * 100 / total_size)))
 
     urllib.request.urlretrieve(url, file, reporthook=dlProgress)
 
@@ -789,6 +885,126 @@ def get_snapshots(
     return time
 
 
+def weather_year_hours(sns: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    Return the hours of the weather year that the model snapshots ``sns`` read.
+
+    The model calendar has no February 29 (see ``get_snapshots``), so a leap
+    weather year is laid onto it by position: hour ``i`` of the model year reads
+    hour ``i`` of the weather year. Weather-year February 29 takes the 1 March
+    label, every later hour moves one day later, and weather-year 31 December is
+    not used. The EER, SERVM and GODEEEP inputs are published this way, so every
+    weather-driven input follows it and the same weather hour lands on the same
+    snapshot everywhere.
+
+    For a non-leap year this returns ``sns`` unchanged.
+    """
+    sns = pd.DatetimeIndex(sns)
+    if ((sns.month == 2) & (sns.day == 29)).any():
+        raise ValueError("Model snapshots carry no February 29; build them with get_snapshots.")
+    after_leap_day = sns.is_leap_year & (sns.month > 2)
+    return sns - pd.to_timedelta(after_leap_day.astype(int) * 24, unit="h")
+
+
+def model_calendar_labels(time: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    Return the model snapshot that reads each weather-year hour in ``time``.
+
+    The inverse of :func:`weather_year_hours`, for inputs that come on the real
+    calendar of their weather year (historical demand, the Breakthrough hydro
+    profile). From February 29 of a leap year on, every hour takes the label one
+    day later; the hours of 31 December of a leap year, which no snapshot
+    reads, are ``NaT``. Hours of a non-leap year keep their label.
+    """
+    time = pd.DatetimeIndex(time)
+    leap = time.is_leap_year
+    from_leap_day = leap & ((time.month > 2) | ((time.month == 2) & (time.day == 29)))
+    unused = leap & (time.month == 12) & (time.day == 31)
+    labels = time + pd.to_timedelta(from_leap_day.astype(int) * 24, unit="h")
+    return labels.where(~unused)
+
+
+def lay_on_model_calendar(df):
+    """
+    Relabel a pandas object indexed by weather-year hours onto the model calendar.
+
+    Rows are relabelled with :func:`model_calendar_labels`, and the rows of
+    31 December of a leap year, which no snapshot reads, are dropped. The index
+    name is kept.
+    """
+    labels = model_calendar_labels(pd.DatetimeIndex(df.index))
+    used = labels.notna()
+    out = df[used].copy()
+    out.index = labels[used].rename(df.index.name)
+    return out
+
+
+def label_with_snapshots(ds, sns: pd.DatetimeIndex):
+    """
+    Label the ``time`` axis of ``ds`` with the model snapshots ``sns``.
+
+    ``ds`` holds, in order, the weather-year hours that ``sns`` read
+    (``ds.sel(time=weather_year_hours(sns))``, or anything computed from it).
+    """
+    sns = pd.DatetimeIndex(sns)
+    return ds.assign_coords(time=sns.to_numpy().astype(ds["time"].dtype))
+
+
+def select_weather_hours(ds, sns: pd.DatetimeIndex):
+    """
+    Select the weather-year hours that ``sns`` read from ``ds``, labelled with ``sns``.
+
+    ``ds`` is an xarray object with a ``time`` dimension on the weather-year
+    calendar (a cutout, for example). The mapping is the one of
+    :func:`weather_year_hours`.
+
+    Anything that depends on the true date of each hour (the sun position
+    atlite computes from the time axis, for example) must be derived before the
+    relabelling: select with ``ds.sel(time=weather_year_hours(sns))``, compute,
+    then call :func:`label_with_snapshots` on the result.
+    """
+    sns = pd.DatetimeIndex(sns)
+    return label_with_snapshots(ds.sel(time=weather_year_hours(sns)), sns)
+
+
+#: Attribute stamped on every output built from a cutout or a CF file. It names
+#: the rule that laid the weather year onto the model snapshots, so a reader can
+#: tell a file built on the current rule from one built before it.
+WEATHER_CALENDAR_ATTR = "weather_calendar"
+#: The rule of :func:`weather_year_hours`.
+WEATHER_CALENDAR_RULE = "positional"
+
+
+def stamp_weather_calendar(ds):
+    """Record on ``ds`` that it follows :func:`weather_year_hours` (see ``WEATHER_CALENDAR_ATTR``)."""
+    ds.attrs[WEATHER_CALENDAR_ATTR] = WEATHER_CALENDAR_RULE
+    return ds
+
+
+def check_weather_calendar(ds, name: str) -> None:
+    """
+    Raise if ``ds`` holds a leap weather year laid onto the snapshots by another rule.
+
+    Outputs built before :func:`weather_year_hours` dropped February 29 by
+    date, which reads every hour from 1 March on one day later than the current
+    rule does. Such a file carries no ``WEATHER_CALENDAR_ATTR`` stamp, and
+    Snakemake does not rebuild it when only the script changed and the run uses
+    ``--rerun-triggers mtime`` (the default of ``run_slurm.sh``). Mixing it with
+    rebuilt inputs would put them a day apart with no error, so it is rejected
+    here. The two rules agree for a non-leap year, and those files pass.
+    """
+    time = pd.DatetimeIndex(ds.indexes["time"])
+    if not time.is_leap_year.any():
+        return
+    if ds.attrs.get(WEATHER_CALENDAR_ATTR) != WEATHER_CALENDAR_RULE:
+        raise ValueError(
+            f"{name} holds a leap weather year ({sorted(set(time.year[time.is_leap_year]))}) but was built "
+            "before leap years were laid onto the model snapshots by position (_helpers.weather_year_hours), "
+            "so it is one day off from 1 March on. Delete it and rebuild it "
+            "(snakemake --forcerun build_renewable_profiles build_temperature_profiles).",
+        )
+
+
 def weighted_avg(df, values, weights):
     """
     Return the weighted average of a DataFrame column(s) `values` with weights
@@ -810,3 +1026,24 @@ def get_multiindex_snapshots(
             get_snapshots(sns_config).map(lambda x: x.replace(year=year)),
         )
     return pd.MultiIndex.from_arrays([sns.year, sns], names=["period", "timestep"])
+
+
+# carriers of the existing natural gas production, pipelines and storage
+GAS_INFRASTRUCTURE = ("gas production", "gas pipeline", "gas storage")
+
+
+def get_gas_economic_retirement(sector: dict) -> bool:
+    """
+    Whether the existing natural gas production, pipelines and storage may retire,
+    saving their fixed O&M (``sector: natural_gas: economic_retirement``).
+    """
+    return sector.get("natural_gas", {}).get("economic_retirement", False)
+
+
+def get_gas_retrofit(sector: dict) -> dict[str, bool]:
+    """
+    Whether the existing natural gas pipelines and storage may be retrofitted to
+    hydrogen (``sector: natural_gas: retrofit``).
+    """
+    setting = sector.get("natural_gas", {}).get("retrofit", {})
+    return {part: setting.get(part, False) for part in ("pipeline", "storage")}

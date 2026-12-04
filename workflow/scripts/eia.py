@@ -5,6 +5,7 @@ Public Classes include:
 - FuelCosts(fuel, industry, year, api)
 - Trade(fuel, direction, year, api)
 - Production(fuel, production, year, api)
+- GasBalance(item, year, api)
 - EnergyDemand(sector, year, api, scenario)
 - Storage(fuel, storage, year, api)
 - Emissions(sector, year, api, fuel)
@@ -334,6 +335,62 @@ class Production(EiaData):
                 propery="Production",
                 valid_options=["gas"],
                 recived_option=self.fuel,
+            )
+
+
+# concrete creator
+class GasBalance(EiaData):
+    """Annual U.S. natural gas supply and disposition volumes."""
+
+    def __init__(self, item: str, year: int, api: str) -> None:
+        self.item = item  # (marketed|dry|lease_and_plant_fuel)
+        self.year = year
+        self.api = api
+
+    def data_creator(self) -> pd.DataFrame:
+        """Initializes data extractor."""
+        return _GasBalance(self.item, self.year, self.api)
+
+
+# concrete creator
+class SupplyCost(EiaData):
+    """Primary energy supply price projections."""
+
+    def __init__(self, fuel: str, api: str) -> None:
+        self.fuel = fuel  # (gas)
+        self.api = api
+
+    def data_creator(self) -> pd.DataFrame:
+        """Initializes data extractor."""
+        if self.fuel == "gas":
+            return _GasSupplyCost(self.api)
+        else:
+            raise InputPropertyError(
+                propery="Supply Cost",
+                valid_options=["gas"],
+                recived_option=self.fuel,
+            )
+
+
+# concrete creator
+class ProjectedFuelCost(EiaData):
+    """Fuel price projections by sector."""
+
+    def __init__(self, fuel: str, sector: str, api: str, scenario: str = "reference") -> None:
+        self.fuel = fuel  # (gas|coal|oil)
+        self.sector = sector  # (power)
+        self.api = api
+        self.scenario = scenario  # AEO case (see _PowerFuelCost.scenario_codes)
+
+    def data_creator(self) -> pd.DataFrame:
+        """Initializes data extractor."""
+        if self.sector == "power":
+            return _PowerFuelCost(self.fuel, self.scenario, self.api)
+        else:
+            raise InputPropertyError(
+                propery="Projected Fuel Cost",
+                valid_options=["power"],
+                recived_option=self.sector,
             )
 
 
@@ -1474,6 +1531,137 @@ class _FutureCosts(DataExtractor):
         return self._assign_dtypes(df)
 
 
+class _GasSupplyCost(DataExtractor):
+    """
+    Annual natural gas supply price projections.
+
+    Lower 48 Average Price of AEO2026 Table 59 (Lower 48 Natural Gas Production
+    and Supply Prices by Supply Region), in 2025$/MMBtu. AEO2026 has no
+    Reference case, so its Counterfactual Baseline case is used.
+    """
+
+    scenario_code: str = "cb2026"  # Counterfactual Baseline
+    series_id: str = "prce_sup_NA_NA_ng_NA_l48_y13dlrpmmbtu"
+
+    def __init__(self, api_key: str) -> None:
+        super().__init__(year=None, api_key=api_key)  # every AEO year is returned
+
+    def build_url(self) -> str:
+        base_url = "aeo/2026/data/"
+        facets = f"frequency=annual&data[0]=value&facets[scenario][]={self.scenario_code}&facets[seriesId][]={self.series_id}&sort[0][column]=period&sort[0][direction]=asc&offset=0&length=5000"
+        return f"{API_BASE}{base_url}?api_key={self.api_key}&{facets}"
+
+    def format_data(self, df: pd.DataFrame) -> pd.DataFrame:
+        df.index = df.period.astype(int)
+        df = df.rename(
+            columns={"seriesName": "series-description", "unit": "units"},
+        )
+        df["state"] = "USA"
+        df = df[["series-description", "value", "units", "state"]].sort_index()
+        return self._assign_dtypes(df)
+
+
+class _PowerFuelCost(DataExtractor):
+    """
+    Annual fuel price projections of the electric power sector.
+
+    Electric power prices of AEO2026 Table 3 (Energy Prices by Sector and
+    Source), United States, in 2025$/MMBtu: natural gas, steam coal and
+    distillate fuel oil. AEO2026 has no Reference case, so ``reference`` is
+    its Counterfactual Baseline case.
+    """
+
+    scenario_codes: ClassVar[dict[str, str]] = {
+        "reference": "cb2026",  # Counterfactual Baseline
+        "high_oil_and_gas_supply": "highogs",
+        "low_oil_and_gas_supply": "lowogs",
+        "high_economic_growth": "hm2026",
+        "low_economic_growth": "lm2026",
+        "high_zero_carbon_technology_cost": "highZTC",
+        "low_zero_carbon_technology_cost": "lowZTC",
+        "high_electricity_demand": "higheldmd",
+        "alternative_electricity": "altelec",
+        "alternative_transportation": "alttrnp",
+        "alternative_electricity_and_transportation": "electrnp",
+    }
+
+    fuel_codes: ClassVar[dict[str, str]] = {
+        "gas": "ng",  # natural gas
+        "coal": "stc",  # steam coal
+        "oil": "dfo",  # distillate fuel oil
+    }
+
+    def __init__(self, fuel: str, scenario: str, api_key: str) -> None:
+        if fuel not in self.fuel_codes:
+            raise InputPropertyError(
+                propery="Power Fuel Cost",
+                valid_options=list(self.fuel_codes),
+                recived_option=fuel,
+            )
+        if scenario not in self.scenario_codes:
+            raise InputPropertyError(
+                propery="AEO Scenario",
+                valid_options=list(self.scenario_codes),
+                recived_option=scenario,
+            )
+        self.fuel = fuel
+        self.scenario = scenario
+        super().__init__(year=None, api_key=api_key)  # every AEO year is returned
+
+    def build_url(self) -> str:
+        series_id = f"prce_real_elep_NA_{self.fuel_codes[self.fuel]}_NA_NA_y13dlrpmmbtu"
+        base_url = "aeo/2026/data/"
+        facets = f"frequency=annual&data[0]=value&facets[scenario][]={self.scenario_codes[self.scenario]}&facets[seriesId][]={series_id}&sort[0][column]=period&sort[0][direction]=asc&offset=0&length=5000"
+        return f"{API_BASE}{base_url}?api_key={self.api_key}&{facets}"
+
+    def format_data(self, df: pd.DataFrame) -> pd.DataFrame:
+        df.index = df.period.astype(int)
+        df = df.rename(
+            columns={"seriesName": "series-description", "unit": "units"},
+        )
+        df["state"] = "USA"
+        df = df[["series-description", "value", "units", "state"]].sort_index()
+        return self._assign_dtypes(df)
+
+
+class _GasBalance(DataExtractor):
+    """
+    Annual U.S. total of one item of the natural gas supply and disposition balance.
+
+    Lease and plant fuel is only published as a U.S. total, so every item is
+    read at the national level.
+    """
+
+    # (API route, process code)
+    item_codes: ClassVar[dict[str, tuple[str, str]]] = {
+        "marketed": ("prod/sum", "VGM"),
+        "dry": ("prod/sum", "FPD"),  # marketed production less NGPL extraction loss
+        "lease_and_plant_fuel": ("cons/sum", "VGL"),
+    }
+
+    def __init__(self, item: str, year: int, api_key: str) -> None:
+        self.item = item
+        if self.item not in list(self.item_codes):
+            raise InputPropertyError(
+                propery="Natural Gas Balance",
+                valid_options=list(self.item_codes),
+                recived_option=item,
+            )
+        super().__init__(year, api_key)
+
+    def build_url(self) -> str:
+        route, process = self.item_codes[self.item]
+        base_url = f"natural-gas/{route}/data/"
+        facets = f"frequency=annual&data[0]=value&facets[process][]={process}&facets[duoarea][]=NUS&start={self.year}&end={self.year}&sort[0][column]=period&sort[0][direction]=desc&offset=0&length=5000"
+        return f"{API_BASE}{base_url}?api_key={self.api_key}&{facets}"
+
+    def format_data(self, df: pd.DataFrame) -> pd.DataFrame:
+        df.index = df.period.astype(int)
+        df["state"] = "U.S."
+        df = df[["series-description", "value", "units", "state"]].sort_index()
+        return self._assign_dtypes(df)
+
+
 class _InternationalGasTrade(DataExtractor):
     """
     Gets imports/exports by point of entry.
@@ -1682,6 +1870,8 @@ class _GasProduction(DataExtractor):
     def format_data(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df[~(df["area-name"] == "NA")].copy()
         df["period"] = self._format_period(df.period)
+        # the API end bound is inclusive, so the query also returns January of the next year
+        df = df[df.period.dt.year == self.year].copy()
         df["state"] = df["series-description"].map(self.extract_state).map(self.map_state_names)
 
         df = (

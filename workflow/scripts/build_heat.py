@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pypsa
 import xarray as xr
+from _helpers import check_weather_calendar
 from constants_sector import SecCarriers, SecNames
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,11 @@ def build_heat(
 
     ashp_cop = xr.open_dataarray(cop_ashp_path)
     gshp_cop = xr.open_dataarray(cop_gshp_path)
+    # a COP profile built before leap weather years were laid on by position
+    # carries no February 29 when its window has none, so reindex_cop cannot
+    # tell; the stamp from build_temperature_profiles can
+    check_weather_calendar(ashp_cop, cop_ashp_path)
+    check_weather_calendar(gshp_cop, cop_gshp_path)
 
     ashp_cop = reindex_cop(sns, ashp_cop)
     gshp_cop = reindex_cop(sns, gshp_cop)
@@ -48,7 +54,7 @@ def build_heat(
     if sector in ("res", "com", "srv"):
         split_urban_rural = options.get("split_urban_rural", False)
         technologies = options.get("technologies", {})
-        water_heating_config = options.get("water_heating", {})
+        split_space_water = options.get("split_space_water_heating", False)
 
         # gas costs are endogenous!
         gas_costs = 0
@@ -64,7 +70,7 @@ def build_heat(
             gshp_cop=gshp_cop,
             marginal_gas=gas_costs,
             # marginal_oil=heating_oil_costs,
-            water_heating_config=water_heating_config,
+            split_space_water=split_space_water,
             dr_config=dr_config,
         )
         add_service_cooling(
@@ -76,6 +82,7 @@ def build_heat(
             technologies=technologies,
             dr_config=dr_config,
         )
+        add_service_gas_other(n=n, sector=sector, costs=costs)
 
         assert not n.links_t.p_set.isna().any().any()
 
@@ -129,6 +136,17 @@ def reindex_cop(sns: pd.MultiIndex, da: xr.DataArray) -> pd.DataFrame:
     """
     cop = da.to_pandas()
     investment_years = sns.get_level_values(0).unique()
+
+    # build_temperature_profiles lays a leap weather year onto the snapshots by
+    # position (_helpers.weather_year_hours), so the profile carries no Feb 29.
+    # Dropping it here instead would shift the profile by a day against the
+    # other weather-driven inputs.
+    if ((cop.index.month == 2) & (cop.index.day == 29)).any():
+        raise ValueError(
+            "COP profile carries February 29, so it was built from temperature profiles on the "
+            "weather-year calendar. Rebuild them (build_temperature_profiles) so a leap weather "
+            "year is laid onto the snapshots by position.",
+        )
 
     # use first investment year, as weather profiles dont change between years
     cop.index = cop.index.map(lambda x: x.replace(year=investment_years[0]))
@@ -187,6 +205,17 @@ def get_link_marginal_costs(
     return pd.concat(dfs)
 
 
+def capex_per_input(costs: pd.DataFrame, costs_name: str) -> float:
+    """Capital cost per MW of link input (``p_nom``) for a technology rated on its output.
+
+    EIA rates air conditioners and heat pumps by cooling capacity (tons) and
+    the DEA rates industrial heaters by heat output, while a link's ``p_nom``
+    is on its input bus; one MW of input carries ``efficiency`` MW of output.
+    EIA furnaces are rated on input capacity and need no conversion.
+    """
+    return costs.at[costs_name, "capital_cost"] * costs.at[costs_name, "efficiency"]
+
+
 def add_industrial_heat(
     n: pypsa.Network,
     sector: str,
@@ -217,7 +246,7 @@ def add_service_heat(
     gshp_cop: pd.DataFrame | None = None,
     marginal_gas: pd.DataFrame | float | None = None,
     marginal_oil: pd.DataFrame | float | None = None,
-    water_heating_config: dict[str, Any] | None = None,
+    split_space_water: bool = False,
     dr_config: dict[str, Any] | None = None,
 ):
     """Adds heating links for residential and commercial sectors."""
@@ -237,11 +266,6 @@ def add_service_heat(
         heat_systems = ["total"]
         _format_total_load(n, sector, "space-heat")
         _format_total_load(n, sector, "water-heat")
-
-    if not water_heating_config:
-        water_heating_config = {}
-
-    split_space_water = water_heating_config.get("split_space_water", False)
 
     heat_carrier = "space-heat" if split_space_water else "heat"
 
@@ -324,9 +348,6 @@ def add_service_heat(
 
         # check if water heat is needed
         if split_space_water:
-            simple_storage = water_heating_config.get("simple_storage", False)
-            n_hours = water_heating_config.get("n_hours", None)
-
             elec_extendable = True if include_elec_water_furnace else False
             gas_extendable = True if include_gas_water_furnace else False
             oil_extendable = True if include_oil_water_furnace else False
@@ -339,8 +360,6 @@ def add_service_heat(
                 costs=costs,
                 standing_loss=standing_loss_water_heat,
                 extendable=elec_extendable,
-                simple_storage=simple_storage,
-                n_hours=n_hours,
             )
             add_service_water_store(
                 n=n,
@@ -351,8 +370,6 @@ def add_service_heat(
                 marginal_cost=marginal_gas,
                 standing_loss=standing_loss_water_heat,
                 extendable=gas_extendable,
-                simple_storage=simple_storage,
-                n_hours=n_hours,
             )
             add_service_water_store(
                 n=n,
@@ -360,11 +377,9 @@ def add_service_heat(
                 heat_system=heat_system,
                 fuel="oil",
                 costs=costs,
-                marginal_cost=marginal_gas,
+                marginal_cost=marginal_oil,
                 standing_loss=standing_loss_water_heat,
                 extendable=oil_extendable,
-                simple_storage=simple_storage,
-                n_hours=n_hours,
             )
 
 
@@ -426,7 +441,7 @@ def add_air_cons(
         case _:
             raise NotImplementedError
 
-    capex = costs.at[costs_name, "capital_cost"].round(3)
+    capex = round(capex_per_input(costs, costs_name), 3)
     efficiency = costs.at[costs_name, "efficiency"].round(3)
     lifetime = costs.at[costs_name, "lifetime"]
     build_year = n.investment_periods[0]
@@ -756,6 +771,37 @@ def add_service_furnace(
         )
 
 
+def add_service_gas_other(n: pypsa.Network, sector: str, costs: pd.DataFrame) -> None:
+    """Supply gas end uses other than space and water heating from the gas network.
+
+    Cooking, drying, fireplaces and pools are final energy that no heating
+    technology can serve, so each load draws its state's gas through a fixed
+    link that books the combustion CO2.
+    """
+    carrier = f"{sector}-{SecCarriers.GAS_OTHER.value}"
+    loads = n.loads[n.loads.carrier == carrier]
+    if loads.empty:
+        return
+
+    df = loads[["bus"]].copy()
+    df["state"] = df.bus.map(n.buses.STATE)
+    df["p_nom"] = n.loads_t.p_set[df.index].max()
+    df.index = df.bus + "-supply"
+
+    n.add(
+        "Link",
+        df.index,
+        bus0=df.state + " gas",
+        bus1=df.bus,
+        bus2=df.state + f" {sector}-co2",
+        carrier=carrier,
+        efficiency=1.0,
+        efficiency2=costs.at["gas", "co2_emissions"],
+        p_nom=df.p_nom,
+        p_nom_extendable=False,
+    )
+
+
 def add_heat_dr(
     n: pypsa.Network,
     sector: str,
@@ -944,22 +990,19 @@ def add_service_water_store(
     marginal_cost: pd.DataFrame | float | None = None,
     standing_loss: float | None = None,
     extendable: bool | None = True,
-    simple_storage: bool | None = True,
-    n_hours: int | float | None = None,
 ) -> None:
     """
-    Adds end-use water heat storage system.
+    Adds storage water heaters.
 
-    Will add a watner-heat-store-bus, a oe-way link to connect the heat-
-    store-bus to the water-heat-bus. A store to connect to the heat-store-bus.
+    fuel -[charger]-> tank bus (store) -[discharger]-> water-heat bus
 
-    These are non-investable, non-restrictied components. Cost parameters are
-    attached to the links going from primary energy carrier to the heat-store-bus.
-
-    simple_storage:
-        If False, costs are applied to store and energy flows are directed through
-        stores. If True, costs are applied to the discharging link based on
-        4hr storage capacity.
+    The charger is the heater: it converts fuel or electricity to heat at the
+    heater efficiency, books the CO2 of fuel, and carries the cost of the whole
+    unit per MW of input. The store is the hot water in the tank. Its size is
+    tied to the heater by the energy to power ratio of the unit, which is kept
+    on the charger and enforced by ``opts.sector.add_water_heater_tank_constraints``.
+    The discharger draws hot water from the tank without a limit and at a
+    nominal cost.
     """
     assert sector in ("res", "com")
     assert heat_system in ("urban", "rural", "total")
@@ -1001,10 +1044,11 @@ def add_service_water_store(
 
     if fuel == "elec":
         df["bus0"] = df.index.map(lambda x: f"{x.split('-water')[0]}-{SecCarriers.ELECTRICITY.value}")
+        emissions = {}
     else:
         fuel_name = "oil" if fuel == "lpg" else fuel
         df["bus0"] = df.state + " " + fuel_name
-        efficiency2 = costs.at[fuel_name, "co2_emissions"]
+        emissions = {"bus2": df.bus3, "efficiency2": costs.at[fuel_name, "co2_emissions"]}
 
     if isinstance(marginal_cost, pd.DataFrame):
         assert "state" in df.columns
@@ -1017,17 +1061,7 @@ def add_service_water_store(
     if not standing_loss:
         standing_loss = 0
 
-    if simple_storage:
-        if not n_hours:
-            logger.info("Setting water storage capacity costs to 2 hours")
-            n_hours = 2
-        link_capex = costs.at[cost_name, "capital_cost"] / n_hours
-        store_capex = 0
-    else:
-        link_capex = 0
-        store_capex = costs.at[cost_name, "capital_cost"]
-
-    lifetime = (costs.at[cost_name, "lifetime"],)
+    lifetime = costs.at[cost_name, "lifetime"]
     build_year = n.investment_periods[0]
 
     buses = df.copy().set_index("bus1")
@@ -1040,56 +1074,42 @@ def add_service_water_store(
         unit="MWh",
     )
 
-    # limitless one directional link from primary energy to water store
-    if fuel == "elec":
-        n.add(
-            "Link",
-            df.index,
-            suffix=f"-{fuel}-heater-charger",
-            bus0=df.bus0,
-            bus1=df.bus1,
-            efficiency=1,
-            carrier=df.carrier,
-            p_nom_extendable=extendable,
-            capital_cost=0,
-            marginal_cost=mc,
-            lifetime=lifetime,
-            build_year=build_year,
-        )
-    else:  # emission tracking
-        n.add(
-            "Link",
-            df.index,
-            suffix=f"-{fuel}-heater-charger",
-            bus0=df.bus0,
-            bus1=df.bus1,
-            bus2=df.bus3,
-            efficiency=1,
-            efficiency2=efficiency2,
-            carrier=df.carrier,
-            p_nom_extendable=extendable,
-            capital_cost=0,
-            marginal_cost=mc,
-            lifetime=lifetime,
-            build_year=build_year,
-        )
+    # heater from primary energy to the hot water in the tank
+    n.add(
+        "Link",
+        df.index,
+        suffix=f"-{fuel}-heater-charger",
+        bus0=df.bus0,
+        bus1=df.bus1,
+        efficiency=costs.at[cost_name, "efficiency"],
+        carrier=df.carrier,
+        p_nom_extendable=extendable,
+        capital_cost=costs.at[cost_name, "capital_cost"],
+        marginal_cost=mc,
+        lifetime=lifetime,
+        build_year=build_year,
+        energy_to_power_ratio=costs.at[cost_name, "energy to power ratio"],
+        **emissions,
+    )
 
-    # limitless one directional link from water store to water demand
+    # one directional link from water store to water demand, also for the existing
+    # heaters, which are built before it and retire before it. Its capacity costs
+    # nothing; a nominal 1 USD/MW/yr settles it at the peak draw.
     n.add(
         "Link",
         df.index,
         suffix=f"-{fuel}-heater-discharger",
         bus0=df.bus1,
         bus1=df.bus2,
-        efficiency=costs.at[cost_name, "efficiency"],
+        efficiency=1,
         carrier=df.carrier,
-        p_nom_extendable=extendable,
-        capital_cost=link_capex,
+        p_nom_extendable=True,
+        capital_cost=1,
         lifetime=lifetime,
         build_year=build_year,
     )
 
-    # limitless water store.
+    # hot water in the tank, sized to the heater
     n.add(
         "Store",
         df.index,
@@ -1100,8 +1120,7 @@ def add_service_water_store(
         e_nom_extendable=extendable,
         carrier=df.carrier,
         standing_loss=standing_loss,
-        efficiency=1,
-        capital_cost=store_capex,
+        capital_cost=0,
         lifetime=lifetime,
         build_year=build_year,
     )
@@ -1178,7 +1197,7 @@ def add_service_heat_pumps(
     else:
         efficiency = costs.at[costs_name, "efficiency"].round(3)
 
-    capex = round(costs.at[costs_name, "capital_cost"] * 0.7, 3)
+    capex = round(capex_per_input(costs, costs_name), 3)
     lifetime = costs.at[costs_name, "lifetime"]
     build_year = n.investment_periods[0]
 
@@ -1205,7 +1224,7 @@ def add_industrial_gas_furnace(
 ) -> None:
     sector = SecNames.INDUSTRY.value
 
-    capex = costs.at["direct firing gas", "capital_cost"].round(3)
+    capex = round(capex_per_input(costs, "direct firing gas"), 3)
     efficiency = costs.at["direct firing gas", "efficiency"].round(3)
     lifetime = costs.at["direct firing gas", "lifetime"]
     build_year = n.investment_periods[0]
@@ -1265,7 +1284,7 @@ def add_industrial_coal_furnace(
     # same source as tech-data, but its just not in latest version
 
     # capex approximated based on NG to incorporate fixed costs
-    capex = costs.at["direct firing coal", "capital_cost"].round(3)
+    capex = round(capex_per_input(costs, "direct firing coal"), 3)
     efficiency = costs.at["direct firing coal", "efficiency"].round(3)
     lifetime = costs.at["direct firing coal", "lifetime"].round(3)
     build_year = n.investment_periods[0]
@@ -1318,7 +1337,7 @@ def add_indusrial_heat_pump(
 ) -> None:
     sector = SecNames.INDUSTRY.value
 
-    capex = costs.at["industrial heat pump high temperature", "capital_cost"].round(3)
+    capex = round(capex_per_input(costs, "industrial heat pump high temperature"), 3)
     efficiency = costs.at["industrial heat pump high temperature", "efficiency"].round(
         3,
     )

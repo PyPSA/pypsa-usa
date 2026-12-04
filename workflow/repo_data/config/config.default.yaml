@@ -18,9 +18,9 @@
 #   repo_data/config/config.api.yaml       (API-key placeholders)
 #   repo_data/config/config.sector.yaml    (sector-coupling defaults)
 #   repo_data/config/config.default.yaml   (THIS FILE — the scenario base)
-# then the optional per-user overlays config/config.api.yaml and
-# config/config.slurm.yaml, and finally whatever you pass with
-# --configfile. Nested mappings merge; lists and scalars are REPLACED
+# then the optional per-user overlays config/config.api.yaml,
+# config/config.slurm.yaml and config/config.sector.yaml, and finally
+# whatever you pass with --configfile. Nested mappings merge; lists and scalars are REPLACED
 # wholesale, so a list you change must be restated in full.
 #
 # Editing this file changes the base for every run in the checkout.
@@ -76,7 +76,7 @@ scenario:
   simpl: [75]                            # pre-clustering kmeans granularity; alphanumeric or "all"
   ll: [v1.0]                             # line-limit scenario; v|c + number/opt/all (e.g. v1.0, copt)
   opts: [REM-3h]                         # dash/plus-separated options string (REM = renewable-energy mix, 3h = 3-hour temporal resolution)
-  sector: ""                             # sector-coupling; "" (electricity-only) | E | G | E-G
+  sector: ""                             # sector-coupling; "" or E (electricity-only) | E-G | E-H | E-G-H (G = natural gas and end-use sectors, H = hydrogen)
 
 foresight: 'perfect'                     # multi-horizon solve mode; perfect (monolithic) | myopic (sequential)
 
@@ -120,6 +120,10 @@ enable:
 # dataset in `godeeep_cf_registry` (config.common.yaml) — the Oak mirror covers
 # 1980-2022 historical, Zenodo publishes only 2012. An undeclared year is a
 # parse-time error, never a silent swap to a neighbouring year.
+# Under `reeds` it must hold exactly one year in 2007-2013 or 2016-2023 (the
+# years ReEDS publishes; the same rule as EER demand), checked at parse time.
+# The ReEDS CFs are UTC like the snapshots; in leap years Feb 29 takes the
+# 1 March labels, the convention GODEEEP and EER demand already follow.
 # docs : RENEWABLE_WEATHER_YEARS
 renewable_weather_years: [2019]         # weather years to use (single year unless multi-horizon godeeep)
 
@@ -158,14 +162,25 @@ renewable_snapshots:
 electricity:
   conventional_carriers: [nuclear, oil, OCGT, CCGT, coal, geothermal, biomass, waste]   # plant types attached as existing capacity from EIA-860
   renewable_carriers:   [onwind, offwind_floating, solar, hydro]                        # variable renewables attached as existing capacity
-  retirement: economic                   # economic = allow early retirement at fixed cost; technical = lock p_nom_min to p_nom
+  retirement: economic                   # economic = allow early retirement at fixed cost; technical = existing capacity fixed until its lifetime ends
   honor_planned_retirements: true        # drop existing/proposed units at their EIA planned_generator_retirement_date (false = keep every existing unit indefinitely)
+
+  # Retrofits of existing gas plants (ReEDS upgrades): OCGT to OCHT, CCGT to CCHT or to
+  # 90% carbon capture (CCGT-90CCS). A retrofit runs for `lifetime` years from the period
+  # it is built in; its cost is annualized over min(lifetime, ATB cost recovery period).
+  # The model chooses how much of each plant to retrofit, up to its existing fuel input. The
+  # plant and its retrofits share that input: with `retirement: economic` the plant may also
+  # retire, otherwise the whole input is kept, as the plant or retrofitted.
+  retrofit:
+    OCHT:       {enable: false, lifetime: 30}
+    CCHT:       {enable: false, lifetime: 30}
+    CCGT-90CCS: {enable: false, lifetime: 30}
 
   # Capacity-expansion candidates. Carriers listed here get extendable
   # p_nom and pay annualized capex; carriers listed only above are
   # fixed (brownfield-only).
   extendable_carriers:
-    Generator:    [solar, onwind, offwind_floating, OCGT, CCGT, CCGT-95CCS, coal, nuclear, hydrogen_ct]
+    Generator:    [solar, onwind, offwind_floating, OCGT, CCGT, CCGT-95CCS, coal, nuclear, OCHT]
     StorageUnit:  [4hr_battery_storage, 8hr_battery_storage]                            # Xhr_battery_storage (X = 2..10)
     Store: []                              # candidate Store carriers (e.g. H2_tank); requires sector coupling
     Link:  []                              # candidate Link carriers (e.g. HVDC)
@@ -278,6 +293,12 @@ lines:
   s_nom_max: .inf                          # MVA cap on expanded line capacity per corridor (.inf = unbounded)
   max_extension: 20000                     # MW cap on total network-wide line expansion
   length_factor: 1.25                      # multiplier on geographic length to account for routing/right-of-way
+  regional_costs: true                     # price AC lines/HVDC links by ReEDS county-pair route cost (region, terrain, detour) per great-circle km; false = national HVAC/HVDC overhead cost per routed km
+  # With regional_costs, scale the AC line cost by voltage class, (kV/500)^b fitted to
+  # ReEDS rev_transmission_basecost. Off by default: it makes lines below 500 kV much
+  # dearer (x1.4 at 345 kV, x1.9 at 230 kV, x2.9 at 138 kV), while the ReEDS tables, and
+  # the transport model, price all new AC capacity as 500 kV lines.
+  voltage_factor: false                    # true = scale by voltage class; false = price every line at 500 kV
 
   # pyPSA line-type catalog, mapped onto AC corridors by v_nom. Every line in
   # the base network is assigned the LineType matching its voltage; values
@@ -335,9 +356,33 @@ dac:
 # ====================================================================
 # docs : COSTS
 costs:
+  dollar_year: 2023                        # every cost in the model is in real US dollars of this year; inputs in other dollar years or currencies are converted by scripts/money.py
+
+  # ReEDS county overnight-capex multipliers (reg_cap_cost_diff, applied as 1 + x
+  # to overnight capex only; FOM untouched) for new-build generators and storage.
+  # Carriers not listed keep the EIA state-level locational multipliers.
+  regional_multipliers:
+    enable: true
+    # Wind/solar (incl. offshore) take the ReEDS per-site interconnection cost
+    # (spur line + POI + network reinforcement; offshore radial export), capacity-
+    # weighted per bus, in place of the ATB's uniform grid-connection cost; those
+    # carriers then skip the EIA state multiplier. Works with every
+    # renewable.dataset; needs enable: true.
+    # The mean covers every site in a bus region, uneconomic ones included,
+    # while builds go to the cheapest sites first. With large bus regions (coarse
+    # simpl, like the 75 of this default) it overstates the cost, so it is off
+    # until the supply curve is binned (issue #849); turn it on for fine simpl.
+    renewable_interconnection: false
+    column_to_tech:                        # ReEDS technology-group column -> pypsa carriers; null = no county multipliers
+      BATTERY|PVB: [2hr_battery_storage, 4hr_battery_storage, 6hr_battery_storage, 8hr_battery_storage, 10hr_battery_storage]
+      COAL|BIO: [coal, coal-95CCS, coal-99CCS, biomass, biomass-95CCS]
+      COMBINED_CYCLE|NG_FUEL_CELL: [CCGT, CCGT-95CCS, CCGT-97CCS, CCHT]
+      COMBUSTION_TURBINE|CONSUME|LFILL|OGS|H2_FUEL_CELL: [OCGT, OCHT]
+      NUCLEAR: [nuclear, SMR]
+
   # NREL Annual Technology Baseline (ATB) — primary capex/fom source
   atb:
-    model_case: "Market"                   # Market (commercial) | R&D (advanced research)
+    model_case: "R&D + TC"                 # R&D | R&D + TC | Exp | Exp + TC  (TC = with tax credits; Exp = expanded cost drivers)
     scenario:   "Moderate"                 # Advanced | Conservative | Moderate
     overrides:                             # OPTIONAL: per-carrier overrides; falls back to defaults above
       # solar:
@@ -346,9 +391,9 @@ costs:
       #   scenario:   "Conservative"
       #   model_case: "R&D"
 
-  # EIA Annual Energy Outlook — used for fuel-price escalation
+  # EIA Annual Energy Outlook 2026 — electric power fuel prices of gas, coal and oil plants
   aeo:
-    scenario: "reference"                  # reference | high | low
+    scenario: "reference"                  # AEO2026 case; reference (= Counterfactual Baseline) | high_oil_and_gas_supply | low_oil_and_gas_supply | ...
 
   social_discount_rate: 0.02               # fraction; applied to annualization of capex
   ng_fuel_year: 2019                       # CAISO NG price vintage year; 2019..2023
@@ -358,30 +403,19 @@ costs:
     co2: 0.                                # USD/tCO2 flat price
     co2_monthly_prices: false              # true = use a monthly time series instead of flat co2 above
 
-  ptc_modifier:                            # Production Tax Credit; subtracted from marginal cost ($/MWh)
-    onwind: 27.50
-    biomass: 27.50
-
-  itc_modifier:                            # Investment Tax Credit; fraction of capex reduced
-    solar: 0.3
-    offwind: 0.3
-    offwind_floating: 0.3
-    EGS: 0.3
-    geothermal: 0.3
-    SMR: 0.3
-    nuclear: 0.3
-    hydro: 0.3
-    2hr_battery_storage:  0.3
-    4hr_battery_storage:  0.3
-    6hr_battery_storage:  0.3
-    8hr_battery_storage:  0.3
-    10hr_battery_storage: 0.3
-    8hr_PHS:  0.3                          # PHS = pumped hydro storage
-    10hr_PHS: 0.3
-    12hr_PHS: 0.3
+  # Tax credits per carrier: one number for every build year, or {year: number} per
+  # build year (vintage). Carriers and years left unset (null) take the credits of
+  # atb.model_case: a "+ TC" case holds ATB's ITC (in the fixed charge rate) and its
+  # levelized PTC; any other case none. A positive ITC or PTC set here is the
+  # project's election and drops the ATB value of the other credit.
+  #   itc_modifier: {solar: 0.3, offwind: {2030: 0.3, 2040: 0.0}}
+  #   ptc_modifier: {onwind: {2030: 27.5, 2035: 0.0}}
+  itc_modifier: null                       # effective share of the capital charge paid back, [0, 1); replaces the ATB ITC of the case, keeps its WACC
+  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year, paid 10 years, levelized over the cost recovery period
 
   min_year:                                # earliest commercial-availability year per carrier; carrier excluded before this year
-    hydrogen_ct: 2040
+    OCHT: 2040
+    CCHT: 2040
   # null and {} are equivalent here (add_extra_components short-circuits on
   # None and would otherwise iterate an empty mapping); null is kept as the
   # "nothing configured" spelling used by the other optional maps.
@@ -414,7 +448,7 @@ clustering:
       ramp_limit_up:   capacity_weighted_average    # max would make the cluster as flexible as its single nimblest member
       ramp_limit_down: capacity_weighted_average
       committable:     any
-      vom_cost:        mean
+      vom_cost:        capacity_weighted_average    # matches marginal_cost, which carries it
       fuel_cost:       mean
       heat_rate:       mean
 
@@ -465,7 +499,10 @@ solving:
       # https://ergo-code.github.io/HiGHS/options/definitions.html
       threads: 4
       solver: "ipm"
-      run_crossover: "off"
+      # Barrier without crossover can end with status "unknown" on sector
+      # networks and leaves small negative dispatch (issues #635, #639). "off"
+      # is faster on large networks if the interior solution is good enough.
+      run_crossover: "on"
       small_matrix_value: 1e-6
       large_matrix_value: 1e9
       primal_feasibility_tolerance: 1e-5

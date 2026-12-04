@@ -1,4 +1,5 @@
 Characteristic,Data Source,Spatial Scale,Temporal Scale
 Historical Demand,GridEmissions (EIA930),Balancing Area,Hourly (2018- 2023)
-Future Demand,NREL Electrification Futures Study (EFS),States,"Hourly (2030, 2040, 2050)"
+Future Demand,NREL Electrification Futures Study (EFS),States,"Hourly (2018, 2020, 2024, 2030, 2040, 2050)"
+Future Demand,Evolved Energy Research (EER) 2025,States,"Hourly (2021, 2025, 2030, 2035, 2040, 2045, 2050; weather years 2007-2013 and 2016-2023)"
 Future Demand (California),CPUC SERVM 2026 IRP Hourly Load,Six California load regions (PGE/SCE/SDGE/IID/LADWP/NCNC),"Hourly (2026, 2028, 2030, 2032, 2035, 2037, 2040, 2042, 2045; weather years 2000-2024)"

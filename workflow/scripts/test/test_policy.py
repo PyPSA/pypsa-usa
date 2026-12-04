@@ -9,12 +9,16 @@ and Regional CO2 Limits.
 import logging
 import os
 import sys
+from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import pypsa
 import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
+from _helpers import get_multiindex_snapshots
 from opts._helpers import get_region_buses
 from prepare_network import average_every_nhours
 from summary import get_node_emissions_timeseries
@@ -193,6 +197,89 @@ def test_add_regional_co2limit_clustered(clustered_policy_network, co2_config):
         assert constraint_emissions <= limit + epsilon, f"Emissions in region {row.name} exceed limit of {limit}"
 
 
+def test_regional_co2limit_caps_the_emissions_of_each_period(tmp_path):
+    """
+    Over two periods, each limit caps the emissions of its own period.
+
+    The CC plant vents to an atmosphere store built as ``add_co2_storage`` builds
+    it, which the limit reads at the end of its period. A binding 2040 limit must
+    leave 2030 alone, rather than also counting what was vented in 2030.
+    """
+    from opts.policy import add_regional_co2limit
+
+    n = pypsa.Network()
+    n.snapshots = get_multiindex_snapshots(
+        sns_config={"start": "2030-01-01 00:00", "end": "2030-01-01 01:00", "inclusive": "both"},
+        invest_periods=[2030, 2040],
+    )
+    n.set_investment_periods(periods=[2030, 2040])
+    for col in n.snapshot_weightings.columns:  # each period stands for one year
+        n.snapshot_weightings[col] = 8760 / 2
+    n.add(
+        "Bus",
+        "p1",
+        carrier="AC",
+        country="US",
+        reeds_zone="p1",
+        reeds_state="UT",
+        interconnect="western",
+        nerc_reg="WECC",
+    )
+    n.add("Load", "p1", bus="p1", p_set=10)
+    n.add("Generator", "p1 clean", bus="p1", carrier="clean", p_nom=100, marginal_cost=100)
+    # the limit only reads the atmosphere when an emitting generator is in the region
+    n.add("Carrier", "coal", co2_emissions=0.3)
+    n.add("Generator", "p1 coal", bus="p1", carrier="coal", p_nom=100, efficiency=0.4, marginal_cost=50)
+
+    # CC plant venting 0.04 t/MWh to the atmosphere store, as in add_co2_storage
+    n.add("Carrier", "co2")
+    n.add("Bus", ["p1 atmosphere", "p1 CCGT-95CC_2030"], carrier=["co2", "CCGT-95CC"])
+    n.add(
+        "Store",
+        "p1 atmosphere",
+        bus="p1 atmosphere",
+        e_nom_extendable=True,
+        e_min_pu=-1,
+        e_initial_per_period=True,
+        carrier="co2",
+    )
+    n.add("Generator", "p1 CCGT-95CC_2030", bus="p1 CCGT-95CC_2030", carrier="CCGT-95CC", p_nom=100, marginal_cost=15)
+    n.add(
+        "Link",
+        "p1 CCGT-95CC_2030",
+        bus0="p1 CCGT-95CC_2030",
+        bus1="p1",
+        bus2="p1 atmosphere",
+        efficiency2=0.04,
+        p_nom=100,
+        carrier="CCGT-95CC",
+    )
+
+    def vented(n):
+        flows = n.links_t.p2["p1 CCGT-95CC_2030"].mul(-1).mul(n.snapshot_weightings.generators)
+        return flows.groupby(level="period").sum()
+
+    # unconstrained, the CC plant meets the load in both periods
+    annual = 10 * 8760 * 0.04
+    limits = tmp_path / "regional_co2_limits.csv"
+    pd.DataFrame(
+        {"name": ["p1"] * 2, "regions": ["p1"] * 2, "planning_horizon": [2030, 2040], "limit": [1e9, annual / 2]}
+    ).to_csv(
+        limits,
+        index=False,
+    )
+
+    def extra_functionality(n, _):
+        add_regional_co2limit(n, {"electricity": {"regional_Co2_limits": str(limits)}})
+
+    n.optimize(solver_name="glpk", multi_investment_periods=True, extra_functionality=extra_functionality)
+
+    assert vented(n).tolist() == pytest.approx([annual, annual / 2])
+    # the atmosphere starts every period empty
+    atmosphere = n.stores_t.e["p1 atmosphere"].groupby(level="period").last()
+    assert atmosphere.tolist() == pytest.approx(vented(n).tolist())
+
+
 def test_add_rps_constraints(policy_network, rps_config):
     """Test that RPS constraints are correctly added to the network."""
     from opts.policy import add_RPS_constraints
@@ -228,14 +315,23 @@ def test_add_rps_constraints(policy_network, rps_config):
             continue
 
         # Calculate total generation from eligible sources
-        eligible_generation = n.generators_t.p[region_gens_eligible.index].sum().sum()
+        # energy over the standard's planning horizon, each snapshot weighted by its hours
+        weights = n.snapshot_weightings.generators.loc[row.planning_horizon]
+        eligible_generation = (
+            n.generators_t.p.loc[row.planning_horizon, region_gens_eligible.index].mul(weights, axis=0).sum().sum()
+        )
 
         # Calculate total demand in the region
-        region_demand = n.loads_t.p_set.loc[:, n.loads.bus.isin(region_buses.index)].sum().sum()
+        region_demand = (
+            n.loads_t.p_set.loc[row.planning_horizon, n.loads.bus.isin(region_buses.index)]
+            .mul(weights, axis=0)
+            .sum()
+            .sum()
+        )
         logger.info(
             f"RPS Check: Region: {row.region}, Carriers: {carriers}, "
-            f"Eligible Generation: {eligible_generation:.2f} MW, "
-            f"Total Demand: {region_demand:.2f} MW, "
+            f"Eligible Generation: {eligible_generation:.2f} MWh, "
+            f"Total Demand: {region_demand:.2f} MWh, "
             f"Required %: {row.pct * 100:.1f}%, "
             f"Actual %: {(eligible_generation / region_demand) * 100:.1f}%",
         )
@@ -244,6 +340,67 @@ def test_add_rps_constraints(policy_network, rps_config):
         assert eligible_generation >= (row.pct * region_demand) - epsilon, (
             f"RPS requirement of {row.pct * 100}% not met for region {row.region}"
         )
+
+
+def test_rps_weights_snapshots_by_their_hours(policy_network, rps_config):
+    """The RPS counts energy: generation and demand are weighted by the snapshot hours."""
+    from opts.policy import add_RPS_constraints
+
+    n = policy_network
+    config, snakemake = rps_config
+    weights = pd.Series(np.linspace(1.0, 7.0, len(n.snapshots)), index=n.snapshots)
+    n.snapshot_weightings["generators"] = weights
+    n.snapshot_weightings["objective"] = weights
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints(n, config, snakemake=snakemake)
+
+    names = [c for c in n.model.constraints if "rps_limit" in c]
+    assert names
+    for name in names:
+        con = n.model.constraints[name]
+        coeffs = con.coeffs.values[con.vars.values != -1]
+        # each generator's output enters with the hours of its snapshot
+        assert np.isin(np.round(coeffs, 9), np.round(weights.to_numpy(), 9)).all()
+        assert len(np.unique(np.round(coeffs, 9))) > 1
+
+
+def test_sector_rps_weights_snapshots_by_their_hours(policy_network, rps_config):
+    """The sector RPS weights both the eligible and the total generation by the snapshot hours."""
+    from opts.policy import add_RPS_constraints_sector
+
+    n = policy_network
+    config, snakemake = rps_config
+    config = {
+        "electricity": {
+            **config["electricity"],
+            "conventional_carriers": ["gas", "nuclear"],
+            "renewable_carriers": ["solar", "onwind"],
+            "extendable_carriers": {"Generator": []},
+        },
+    }
+    weights = pd.Series(np.linspace(1.0, 7.0, len(n.snapshots)), index=n.snapshots)
+    n.snapshot_weightings["generators"] = weights
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints_sector(n, config, snakemake=snakemake)
+
+    # model label of Generator-p -> (generator, snapshot weight)
+    labels = n.model["Generator-p"].labels.to_pandas()
+    stacked = labels.stack()
+    owner = pd.Series(stacked.index.get_level_values("name"), index=stacked.to_numpy())
+    hours = pd.Series(weights.reindex(stacked.index.droplevel("name")).to_numpy(), index=stacked.to_numpy())
+
+    names = [c for c in n.model.constraints if c.endswith("_limit") and c.startswith("GlobalConstraint-")]
+    assert names
+    for name in names:
+        con = n.model.constraints[name]
+        valid = con.vars.values != -1
+        terms = pd.DataFrame({"var": con.vars.values[valid], "coeff": con.coeffs.values[valid]})
+        # a generator can enter twice (eligible and total generation): add its terms up
+        coeff = terms[terms["var"].isin(owner.index)].groupby("var")["coeff"].sum()
+        # each generator's coefficient is its share (1 - pct or -pct) times the snapshot hours
+        per_hour = (coeff / coeff.index.map(hours)).groupby(coeff.index.map(owner))
+        assert (per_hour.max() - per_hour.min()).abs().max() < 1e-9
+        assert coeff.abs().round(9).nunique() > 1
 
 
 def test_add_rps_constraints_clustered(clustered_policy_network, rps_config):
@@ -281,14 +438,23 @@ def test_add_rps_constraints_clustered(clustered_policy_network, rps_config):
             continue
 
         # Calculate total generation from eligible sources
-        eligible_generation = n.generators_t.p[region_gens_eligible.index].sum().sum()
+        # energy over the standard's planning horizon, each snapshot weighted by its hours
+        weights = n.snapshot_weightings.generators.loc[row.planning_horizon]
+        eligible_generation = (
+            n.generators_t.p.loc[row.planning_horizon, region_gens_eligible.index].mul(weights, axis=0).sum().sum()
+        )
 
         # Calculate total demand in the region
-        region_demand = n.loads_t.p_set.loc[:, n.loads.bus.isin(region_buses.index)].sum().sum()
+        region_demand = (
+            n.loads_t.p_set.loc[row.planning_horizon, n.loads.bus.isin(region_buses.index)]
+            .mul(weights, axis=0)
+            .sum()
+            .sum()
+        )
         logger.info(
             f"RPS Check (Clustered): Region: {row.region}, Carriers: {carriers}, "
-            f"Eligible Generation: {eligible_generation:.2f} MW, "
-            f"Total Demand: {region_demand:.2f} MW, "
+            f"Eligible Generation: {eligible_generation:.2f} MWh, "
+            f"Total Demand: {region_demand:.2f} MWh, "
             f"Required %: {row.pct * 100:.1f}%, "
             f"Actual %: {(eligible_generation / region_demand) * 100:.1f}%",
         )
@@ -534,18 +700,111 @@ def test_add_rps_constraints_without_params(policy_network, rps_config):
     assert all("2030" in c for c in rps)
 
 
-def test_process_reeds_wide_format_horizons_are_ints(tmp_path):
-    """The wide CES file melts to string years; they must be cast so the horizon filter keeps them."""
+def test_tct_storage_mandate_counts_existing_and_all_durations(policy_network, tmp_path):
+    """A storage mandate listing every battery carrier nets out existing batteries and lets any duration count."""
+    from opts.policy import add_technology_capacity_target_constraints
+
+    n = policy_network
+    n.add("StorageUnit", "battery_existing", bus="z1", carrier="battery", p_nom=100, max_hours=2)
+    for hours in (4, 8):
+        n.add(
+            "StorageUnit",
+            f"battery_{hours}hr",
+            bus="z1",
+            carrier=f"{hours}hr_battery_storage",
+            p_nom_extendable=True,
+            max_hours=hours,
+            capital_cost=100 * hours,
+        )
+
+    fn = tmp_path / "tct.csv"
+    fn.write_text(
+        "name,planning_horizon,region,carrier,min,max\n"
+        'reeds_storage_mandate,2030,CA,"battery, 4hr_battery_storage, 8hr_battery_storage",150,\n',
+    )
+    n.optimize.create_model(multi_investment_periods=True)
+    add_technology_capacity_target_constraints(n, {"electricity": {"technology_capacity_targets": str(fn)}})
+
+    (name,) = [c for c in n.model.constraints if c.startswith("GlobalConstraint-") and c.endswith("_min")]
+    con = n.model.constraints[name]
+    # 150 MW mandate minus the 100 MW existing battery
+    assert float(con.rhs) == 50
+    # every extendable battery in CA enters the left-hand side, whatever its duration
+    # (the base network already carries an extendable 'battery1' on z1)
+    su = n.storage_units
+    expected = su.index[su.p_nom_extendable & (su.bus == "z1") & su.carrier.str.contains("battery")]
+    assert {"battery_4hr", "battery_8hr"} <= set(expected)
+    lhs_vars = set(con.lhs.vars.values.ravel()) - {-1}
+    p_nom = n.model["StorageUnit-p_nom"]
+    assert lhs_vars == {int(p_nom.sel(name=name).labels) for name in expected}
+
+
+def test_shipped_storage_mandates_cover_every_battery_carrier():
+    """The shipped storage mandates count existing batteries and every new-build battery duration."""
+    from constants import ATB_TECH_MAPPER
+
+    tct = pd.read_csv(
+        Path(__file__).parents[2] / "repo_data" / "config" / "policy_constraints" / "technology_capacity_targets.csv"
+    )
+    storage = tct[tct.name == "reeds_storage_mandate"]
+    battery_carriers = {"battery"} | {c for c in ATB_TECH_MAPPER if c.endswith("hr_battery_storage")}
+    for carriers in storage.carrier.unique():
+        assert {c.strip() for c in carriers.split(",")} == battery_carriers
+
+
+def test_process_reeds_ces_long_format(tmp_path):
+    """The ReEDS CES file is long, headed '*t,st,Value'; zero fractions are dropped."""
     from opts.policy import CES_CARRIERS, _process_reeds_data
 
     fn = tmp_path / "ces_fraction.csv"
-    fn.write_text("st,2029,2030,2040\nCA,0,0.571,0.8\nCO,0,0,0.5\n")
+    fn.write_text("*t,st,Value\n2029,CA,0\n2030,CA,0.605\n2040,CA,0.917\n2040,CO,0.726\n")
 
     ces = _process_reeds_data(fn, CES_CARRIERS, value_col="pct")
 
+    assert list(ces.columns) == ["region", "planning_horizon", "carrier", "pct"]
     assert ces.planning_horizon.dtype.kind == "i"
-    assert ces.planning_horizon.isin([2030, 2040]).sum() == 3
-    assert ces.set_index(["region", "planning_horizon"]).pct.loc[("CA", 2030)] == 0.571
+    assert len(ces) == 3
+    assert ces.set_index(["region", "planning_horizon"]).pct.loc[("CA", 2030)] == 0.605
+    assert set(ces.carrier) == {", ".join(CES_CARRIERS)}
+
+
+def test_process_reeds_rps_ignores_carveouts(tmp_path):
+    """The ReEDS RPS file is long; only rps_all is used, the solar/wind carve-outs are ignored."""
+    from opts.policy import RPS_CARRIERS, _process_reeds_data
+
+    fn = tmp_path / "rps_fraction.csv"
+    fn.write_text("t,st,rps_all,rps_solar,rps_wind\n2030,DE,0.22,0.05,0\n2030,AZ,0,0,0\n")
+
+    rps = _process_reeds_data(fn, RPS_CARRIERS, value_col="pct")
+
+    assert rps.region.tolist() == ["DE"]
+    assert rps.pct.tolist() == [0.22]
+
+
+def test_process_reeds_rejects_wide_format(tmp_path):
+    """The old wide layout (one column per year) is no longer read."""
+    from opts.policy import CES_CARRIERS, _process_reeds_data
+
+    fn = tmp_path / "ces_fraction.csv"
+    fn.write_text("st,2030,2040\nCA,0.571,0.8\n")
+
+    with pytest.raises(ValueError, match="long-format"):
+        _process_reeds_data(fn, CES_CARRIERS, value_col="pct")
+
+
+def test_shipped_reeds_portfolio_files_parse():
+    """The ReEDS RPS and CES files shipped in repo_data parse and keep the post-2025 horizons."""
+    from opts.policy import CES_CARRIERS, RPS_CARRIERS, _process_reeds_data
+
+    reeds_dir = Path(__file__).parents[2] / "repo_data" / "config" / "policy_constraints" / "reeds"
+    rps = _process_reeds_data(reeds_dir / "rps_fraction.csv", RPS_CARRIERS, value_col="pct")
+    ces = _process_reeds_data(reeds_dir / "ces_fraction.csv", CES_CARRIERS, value_col="pct")
+
+    for df in (rps, ces):
+        assert df.planning_horizon.between(2010, 2050).all()
+        assert df.pct.between(0, 1).all()
+        assert 2030 in set(df.planning_horizon)
+    assert len(ces.region.unique()) == 16
 
 
 def test_add_rps_constraints_zone_without_eligible_gens_does_not_stop_others(policy_network, rps_config, tmp_path):
@@ -568,3 +827,48 @@ def test_add_rps_constraints_zone_without_eligible_gens_does_not_stop_others(pol
     rps = [c for c in n.model.constraints if c.endswith("_rps_limit")]
     assert rps, "the non-empty zone lost its constraint"
     assert not any(c.startswith("GlobalConstraint-CA") for c in rps)
+
+
+def test_portfolio_standard_carriers_are_model_carriers():
+    """Portfolio standards match carriers by exact name, so a misspelt one silently gets no credit (#871)."""
+    from constants import ATB_TECH_MAPPER
+    from opts.policy import CES_CARRIERS, RPS_CARRIERS
+
+    # ATB technologies, plus the carriers build_cost_data derives from the gas plants and the biomass plant
+    model_carriers = set(ATB_TECH_MAPPER) | {"OCHT", "CCHT", "CCGT-90CCS", "biomass-95CCS"}
+    assert set(RPS_CARRIERS) <= model_carriers
+    assert set(CES_CARRIERS) <= model_carriers
+    assert {"CCGT-95CCS", "CCGT-97CCS", "coal-95CCS", "coal-99CCS"} <= set(CES_CARRIERS)
+
+
+def test_rps_and_ces_in_one_zone_and_year_get_one_constraint_each(policy_network, tmp_path):
+    """A REC trading zone with both an RPS and a CES in a year gets two constraints, not a name clash."""
+    from opts.policy import add_RPS_constraints
+
+    (tmp_path / "rps.csv").write_text("t,st,rps_all,rps_solar,rps_wind\n2030,CA,0.5,0,0\n")
+    (tmp_path / "ces.csv").write_text("*t,st,Value\n2030,CA,0.6\n")
+    (tmp_path / "custom.csv").write_text("planning_horizon,region,carrier,pct\n")
+    config = {"electricity": {"portfolio_standards": str(tmp_path / "custom.csv")}}
+    inputs = {"rps_reeds": str(tmp_path / "rps.csv"), "ces_reeds": str(tmp_path / "ces.csv")}
+    snakemake = type("MockSnakemake", (), {"input": type("Input", (), inputs)})
+
+    n = policy_network
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints(n, config, snakemake=snakemake)
+
+    names = [c for c in n.model.constraints if c.startswith("GlobalConstraint-CA_2030")]
+    assert sorted(names) == ["GlobalConstraint-CA_2030_ces_limit", "GlobalConstraint-CA_2030_rps_limit"]
+
+
+def test_tct_existing_target_on_a_string_csv(policy_network, tmp_path):
+    """A ``max: existing`` row, read by pandas 3 as a str row, gets a numeric max constraint."""
+    from opts.policy import add_technology_capacity_target_constraints
+
+    fn = tmp_path / "technology_capacity_targets.csv"
+    fn.write_text("name,region,carrier,planning_horizon,min,max\nnuclear_no_build,west,nuclear,all,,existing\n")
+    n = policy_network
+    n.optimize.create_model(multi_investment_periods=True)
+
+    add_technology_capacity_target_constraints(n, {"electricity": {"technology_capacity_targets": str(fn)}})
+
+    assert any("max" in c for c in n.model.constraints)

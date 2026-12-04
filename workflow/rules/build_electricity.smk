@@ -2,6 +2,13 @@
 
 from itertools import chain
 
+from constants import (
+    RENEWABLE_DATASETS,
+    REEDS_LAND_ACCESS,
+    REEDS_VRE_CARRIERS,
+    REEDS_VRE_WEATHER_YEARS,
+)
+
 # rules/common.smk materializes godeeep_cf_registry.py into the source-cache
 # dir it puts on sys.path, so the CF registry is importable at parse time —
 # where its validation belongs.
@@ -131,6 +138,7 @@ rule build_bus_regions:
 rule build_cost_data:
     params:
         aeo=config_provider("costs", "aeo"),
+        eia_api=config_provider("api", "eia"),
         pudl_path=config_provider("pudl_path"),
     input:
         efs_tech_costs="repo_data/costs/EFS_Technology_Data.xlsx",
@@ -138,6 +146,8 @@ rule build_cost_data:
         eia_tech_costs="repo_data/costs/eia_tech_costs.csv",
         egs_costs="repo_data/costs/egs_costs.csv",
         additional_costs="repo_data/costs/additional_costs.csv",
+        hydrogen_costs="repo_data/costs/hydrogen_costs.csv",
+        gas_ccs_retrofit_costs="repo_data/costs/reeds_gas_ccs_retrofit_costs.csv",
     output:
         tech_costs=COSTS + "costs_{year}.csv",
         sector_costs=COSTS + "sector_costs_{year}.csv",
@@ -185,6 +195,72 @@ if config["enable"].get("build_cutout", False):
 # of hundreds of DAG nodes later. A non-godeeep config is a no-op.
 validate_godeeep_cf_config(config)
 
+RENEWABLE_DATASET = config["renewable"]["dataset"]
+if RENEWABLE_DATASET not in RENEWABLE_DATASETS:
+    raise ValueError(
+        f"renewable.dataset must be one of {RENEWABLE_DATASETS}; received {RENEWABLE_DATASET!r}."
+    )
+
+
+def validate_reeds_vre_config(config):
+    """Fail at parse time when renewable.dataset: reeds cannot serve the weather years.
+
+    ReEDS publishes CF blocks for REEDS_VRE_WEATHER_YEARS only, and the profile is
+    built for one weather year and reused across planning horizons.
+    """
+    if config["renewable"]["dataset"] != "reeds":
+        return
+    years = config.get("renewable_weather_years") or []
+    if len(years) != 1 or int(years[0]) not in REEDS_VRE_WEATHER_YEARS:
+        raise ValueError(
+            "renewable.dataset: reeds needs renewable_weather_years to hold exactly one year from "
+            f"{list(REEDS_VRE_WEATHER_YEARS)}; received {list(years)}."
+        )
+    access = config.get("renewable_land_access") or "reference"
+    if access not in REEDS_LAND_ACCESS:
+        raise ValueError(
+            f"renewable_land_access must be one of {REEDS_LAND_ACCESS} for renewable.dataset: reeds; "
+            f"received {access!r}."
+        )
+
+
+validate_reeds_vre_config(config)
+
+
+def reeds_interconnection_enabled():
+    """Whether wind/solar take the ReEDS per-site interconnection cost."""
+    cfg = config["costs"].get("regional_multipliers") or {}
+    return bool(
+        cfg.get("enable", False) and cfg.get("renewable_interconnection", False)
+    )
+
+
+def reeds_vre_input(kind):
+    """Input function for one ReEDS VRE file of the technology wildcard.
+
+    The CF table is needed only for renewable.dataset: reeds; the supply curve and
+    site map also whenever the ReEDS interconnection cost is on.
+    """
+
+    def _inner(w):
+        if w.technology not in REEDS_VRE_CARRIERS:
+            return []
+        needed = RENEWABLE_DATASET == "reeds" or (
+            kind != "cf" and reeds_interconnection_enabled()
+        )
+        return reeds_vre_path(w.technology, kind) if needed else []
+
+    return _inner
+
+
+def reeds_interconnection_input(w):
+    """ReEDS per-site interconnection cost table, when that cost is on."""
+    if not reeds_interconnection_enabled():
+        return []
+    kind = "offshore" if w.technology.startswith("offwind") else "land"
+    return f"repo_data/costs/interconnection_{kind}.h5"
+
+
 # Only use planning_horizon for GoDEEEP future scenarios. `and` short-circuits,
 # so an atlite run never needs renewable_scenarios, and a godeeep run missing it
 # gets the registry's error rather than a bare KeyError.
@@ -227,7 +303,8 @@ def nrel_exclusion_artifact(kind):
 
     def _inner(w):
         access = config.get("renewable_land_access")
-        if not access:
+        # reeds reads its own supply curves; the NREL artifacts feed godeeep/atlite
+        if not access or RENEWABLE_DATASET == "reeds":
             return []
         cec = (
             "_cec"
@@ -257,6 +334,7 @@ rule build_renewable_profiles:
         ),
         renewable_scenarios=config_provider("renewable_scenarios"),
         mapping_cache_dir=PROFILES + "{interconnect}/nrel_mapping_cache",
+        dollar_year=config_provider("costs", "dollar_year"),
     input:
         corine=ancient(
             DATA
@@ -265,13 +343,25 @@ rule build_renewable_profiles:
         natura=lambda w: (
             DATA + "natura.tiff" if config["renewable"][w.technology]["natura"] else []
         ),
+        # also splits ReEDS's shared offshore curve into fixed and floating sites
         gebco=ancient(
             lambda w: (
                 DATA + "gebco/gebco_2023_n55.0_s10.0_w-126.0_e-65.0.tif"
                 if config["renewable"][w.technology].get("max_depth")
+                or (
+                    w.technology.startswith("offwind")
+                    and (
+                        RENEWABLE_DATASET == "reeds" or reeds_interconnection_enabled()
+                    )
+                )
                 else []
             )
         ),
+        # renewable.dataset: reeds, and the ReEDS wind/solar interconnection cost
+        reeds_sc=reeds_vre_input("sc"),
+        reeds_sitemap=reeds_vre_input("sitemap"),
+        reeds_cf=reeds_vre_input("cf"),
+        reeds_interconnection=reeds_interconnection_input,
         country_shapes=GEOSPATIAL + "{interconnect}/country_shapes.geojson",
         offshore_shapes=GEOSPATIAL + "{interconnect}/offshore_shapes.geojson",
         cec_onwind="repo_data/geospatial/CEC_GIS/CEC_Wind_BaseScreen_epsg3310.tif",
@@ -329,15 +419,22 @@ rule build_renewable_profiles:
             else BENCHMARKS
             + "{interconnect}/build_renewable_profiles_{technology}_s{simpl}"
         )
-    threads: ATLITE_NPROCESSES
+    # reeds reads the CF table in row blocks on one thread (no dask cluster)
+    threads: 1 if RENEWABLE_DATASET == "reeds" else ATLITE_NPROCESSES
     resources:
         # godeeep does no atlite excluder work: it streams the compressed CF in
         # 500-hour chunks and aggregates onto bus polygons, whose peak footprint
         # is set by the chunk and the cell->bus mapping, not by input.size.
+        # reeds holds one 2048-row block of the CF table (~200 MB for onshore
+        # wind) plus the (8760 x bus) profile, whatever the multi-GB file size.
         mem_mb=lambda wildcards, input, attempt: (
             32000 * attempt
             if config["renewable"]["dataset"] == "godeeep"
-            else (ATLITE_NPROCESSES * input.size // 2000000) * 2.5
+            else (
+                16000 * attempt
+                if config["renewable"]["dataset"] == "reeds"
+                else (ATLITE_NPROCESSES * input.size // 2000000) * 2.5
+            )
         ),
         walltime=config_provider(
             "walltime", "build_renewable_profiles", default="02:30:00"
@@ -423,19 +520,16 @@ def demand_raw_data(wildcards):
     elif profile == "servm":
         return servm_demand_files()
     elif profile == "ferc":
-        return [
-            DATA + "pudl/out_ferc714__hourly_estimated_state_demand.parquet",
-            DATA + "pudl/censusdp1tract.sqlite",
-        ]
+        return [DATA + "pudl/out_ferc714__hourly_estimated_state_demand.parquet"]
     elif profile == "eulp":
         return [
-            DATA + f"eulp/{eulp_sector}/{state}.csv"
+            DEMAND + f"eulp/{eulp_sector}/{state}.csv"
             for state in INTERCONNECT_2_STATE[wildcards.interconnect]
         ]
     elif profile == "cliu":
         return [
             DATA + "industry_load/2014_update_20170910-0116.csv",  # cliu data
-            DATA + "industry_load/epri_industrial_loads.csv",  # epri data
+            DATA + "industry_load/epri_load_shapes.csv",  # epri data
             DATA + "industry_load/table3_2.xlsx",  # mecs data
             DATA + "industry_load/fips_codes.csv",  # fips data
         ]
@@ -502,6 +596,17 @@ def demand_scaling_data(wildcards):
         return ""
 
 
+def ba_demand_input(path):
+    """Extra input of the eia profile, which maps base-bus balancing areas to clusters."""
+
+    def get_path(wildcards):
+        if config["electricity"]["demand"]["profile"] == "eia":
+            return path.format(**wildcards)
+        return []
+
+    return get_path
+
+
 rule build_electrical_demand:
     wildcard_constraints:
         end_use="power",  # added for consistency in build_demand.py
@@ -518,6 +623,9 @@ rule build_electrical_demand:
         pudl_path=config_provider("pudl_path"),
     input:
         network=NETWORKS + "{interconnect}/elec_s{simpl}.nc",
+        base_network=ba_demand_input(NETWORKS + "{interconnect}/elec_base_network.nc"),
+        busmap_b=ba_demand_input(BUSMAPS + "{interconnect}/busmap_b.csv"),
+        busmap_s=ba_demand_input(BUSMAPS + "{interconnect}/busmap_s{simpl}.csv"),
         demand_files=demand_raw_data,
         dissagregate_files=demand_disaggregate_data,
         demand_scaling_file=demand_scaling_data,
@@ -539,6 +647,39 @@ rule build_electrical_demand:
         "../scripts/build_demand.py"
 
 
+def eulp_building_profiles(wildcards):
+    profiles = RESSTOCK_FILES if wildcards.stock == "res" else COMSTOCK_FILES
+    return expand(
+        DATA + "eulp/{stock}/{state}/{profile}.csv",
+        stock=wildcards.stock,
+        state=wildcards.state,
+        profile=profiles,
+    )
+
+
+rule build_eulp_loads:
+    wildcard_constraints:
+        stock="res|com",
+        state="[A-Z]{2}",
+    input:
+        profiles=eulp_building_profiles,
+        metadata=lambda wildcards: (
+            DATA
+            + f"eulp/com/{wildcards.state}/baseline_metadata_and_annual_results.parquet"
+            if wildcards.stock == "com"
+            else []
+        ),
+    output:
+        DEMAND + "eulp/{stock}/{state}.csv",
+    log:
+        LOGS + "demand/build_eulp_loads/{stock}_{state}.log",
+    resources:
+        mem_mb=4000,
+        walltime=config_provider("walltime", "build_eulp_loads", default="00:30:00"),
+    script:
+        "../scripts/build_eulp_loads.py"
+
+
 rule build_service_demand:
     wildcard_constraints:
         end_use="residential|commercial",
@@ -557,6 +698,7 @@ rule build_service_demand:
         space_heat=DEMAND + "{interconnect}/{end_use}_space-heating_s{simpl}.pkl",
         water_heat=DEMAND + "{interconnect}/{end_use}_water-heating_s{simpl}.pkl",
         cool=DEMAND + "{interconnect}/{end_use}_cooling_s{simpl}.pkl",
+        gas_other=DEMAND + "{interconnect}/{end_use}_gas-other_s{simpl}.pkl",
     log:
         LOGS + "{interconnect}/demand/{end_use}_build_demand_s{simpl}.log",
     benchmark:
@@ -577,8 +719,13 @@ rule build_industry_demand:
         eia_api=config_provider("api", "eia"),
         snapshots=config_provider("snapshots"),
         pudl_path=config_provider("pudl_path"),
+        renewable_weather_years=config["renewable_weather_years"],
     input:
         network=NETWORKS + "{interconnect}/elec_s{simpl}.nc",
+        # county-level loads are matched to base buses, then mapped to cluster buses
+        base_network=NETWORKS + "{interconnect}/elec_base_network.nc",
+        busmap_b=BUSMAPS + "{interconnect}/busmap_b.csv",
+        busmap_s=BUSMAPS + "{interconnect}/busmap_s{simpl}.csv",
         demand_files=demand_raw_data,
         dissagregate_files=demand_disaggregate_data,
         demand_scaling_file=demand_scaling_data,
@@ -605,6 +752,7 @@ rule build_transport_road_demand:
         profile_year=pd.to_datetime(config["snapshots"]["start"]).year,
         eia_api=config_provider("api", "eia"),
         snapshots=config_provider("snapshots"),
+        renewable_weather_years=config["renewable_weather_years"],
     input:
         network=NETWORKS + "{interconnect}/elec_s{simpl}.nc",
         demand_files=demand_raw_data,
@@ -657,7 +805,7 @@ rule build_transport_other_demand:
 
 def demand_to_add(wildcards):
 
-    if config["scenario"]["sector"] == "E":
+    if not gas_sector_on(config["scenario"]["sector"]):
         return DEMAND + "{interconnect}/power_electricity_s{simpl}.csv"
     else:
         # service demand
@@ -666,6 +814,7 @@ def demand_to_add(wildcards):
             fuels = ["electricity", "cooling", "space-heating", "water-heating"]
         else:
             fuels = ["electricity", "cooling", "heating"]
+        fuels.append("gas-other")
         service_demands = [
             DEMAND + "{interconnect}/" + service + "_" + fuel + "_s{simpl}.pkl"
             for service in services
@@ -694,6 +843,17 @@ def demand_to_add(wildcards):
         return chain(service_demands, industrial_demands, road_demand, non_road_demand)
 
 
+def add_demand_mem_mb(wildcards, input, attempt):
+    """
+    Memory of add_demand in MB.
+
+    The demand files are read one at a time and the network ends up holding all
+    of them, so memory follows their total size by a small factor (the sector
+    run of issue #552 used 1.6 bytes per byte of input).
+    """
+    return max(4000, 3 * input.size // 1_000_000) * attempt
+
+
 rule add_demand:
     params:
         sectors=config["scenario"]["sector"],
@@ -709,7 +869,7 @@ rule add_demand:
     benchmark:
         BENCHMARKS + "{interconnect}/elec_s{simpl}_add_demand"
     resources:
-        mem_mb=lambda wildcards, input, attempt: (input.size // 70000) * attempt * 2,
+        mem_mb=add_demand_mem_mb,
         walltime=config_provider("walltime", "add_demand", default="00:50:00"),
     script:
         "../scripts/add_demand.py"
@@ -864,6 +1024,12 @@ rule add_electricity:
         hydro_breakthrough=DATA + "breakthrough_network/base_grid/hydro.csv",
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         busmap_s=BUSMAPS + "{interconnect}/busmap_s{simpl}.csv",
+        reg_cap_cost_diff=(
+            "repo_data/costs/reg_cap_cost_diff_default.csv"
+            if config["costs"].get("regional_multipliers", {}).get("enable", False)
+            else []
+        ),
+        county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
         pudl_fuel_costs=PRICES + "{interconnect}/pudl_fuel_costs.csv",
         specs_egs=(
             PROFILES + "{interconnect}/specs_EGS_s{simpl}.nc"
@@ -908,10 +1074,19 @@ rule aggregate_to_substations:
         topological_boundaries=config_provider(
             "model_topology", "topological_boundaries"
         ),
+        regional_transmission_costs=config_provider(
+            "lines", "regional_costs", default=True
+        ),
+        voltage_factor=config_provider("lines", "voltage_factor", default=False),
+        dollar_year=config_provider("costs", "dollar_year"),
     input:
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         sub=BUSMAPS + "{interconnect}/sub.csv",
         network=NETWORKS + "{interconnect}/elec_base_network.nc",
+        # Region/route-resolved 500 kV AC cost per county pair, and the
+        # voltage-class and DC/AC cost relationships (both 2004 USD).
+        transmission_distance_cost="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_county.csv",
+        transmission_basecost="repo_data/ReEDS_Constraints/transmission/rev_transmission_basecost.csv",
     output:
         network=NETWORKS + "{interconnect}/elec_b.nc",
         busmap=BUSMAPS + "{interconnect}/busmap_b.csv",
@@ -1034,6 +1209,8 @@ rule cluster_network:
         itl_costs_county="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_county.csv",
         itl_state="repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_state_NARIS2024.csv",
         itl_costs_state="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_state.csv",
+        transmission_basecost="repo_data/ReEDS_Constraints/transmission/rev_transmission_basecost.csv",
+        county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
     output:
         network=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.nc",
         regions_onshore=GEOSPATIAL
@@ -1083,12 +1260,19 @@ rule add_extra_components:
         flowgates=flowgates_for_extra_components,
         reeds_memberships="repo_data/ReEDS_Constraints/membership.csv",
         remote_units=NETWORKS + "{interconnect}/remote_units_s{simpl}.pkl",
+        # rules are parsed before the Snakefile pads an empty sector to "E"
         co2_storage=(
             CO2 + "{interconnect}/co2_storage_s{simpl}_{clusters}.csv"
-            if config["scenario"]["sector"] == "" and config["co2"]["storage"] is True
+            if not sector_on(config["scenario"]["sector"])
+            and config["co2"]["storage"] is True
             else []
         ),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
+        reg_cap_cost_diff=(
+            "repo_data/costs/reg_cap_cost_diff_default.csv"
+            if config["costs"].get("regional_multipliers", {}).get("enable", False)
+            else []
+        ),
     params:
         retirement=config["electricity"].get("retirement", "technical"),
         demand_response=config["electricity"].get("demand_response", {}),

@@ -840,6 +840,10 @@ def set_parameters(plants: pd.DataFrame):
     plants = impute_missing_plant_data(plants, ["technology_description", "build_decade"], data_fields)
     plants = impute_missing_plant_data(plants, ["prime_mover_code", "build_decade"], data_fields)
     plants = impute_missing_plant_data(plants, ["carrier", "build_decade"], data_fields)
+    # no VOM for any plant of the carrier and decade (very old units, or proposed
+    # ones without an operating date) would leave marginal_cost NaN, which pypsa
+    # reads as zero; add_electricity falls back to ATB if a whole carrier lacks it
+    plants = impute_missing_plant_data(plants, ["carrier"], ["vom"])
 
     plants["start_fuel_cost"] = plants.start_fuel_mmbtu * plants.fuel_cost
     plants["start_up_cost"] = plants.startup_cost_fixed + plants.start_fuel_cost
@@ -922,11 +926,15 @@ def filter_outliers_iqr_grouped(df, group_column, value_column):
 
 
 def filter_outliers_zscore(temporal_data, target_field_name):
-    """Filter outliers using Z-score."""
+    """Filter outliers using Z-score.
+
+    A generator with a single entry, or a constant series, has no spread to
+    score against, so its entries are kept.
+    """
     # Calculate mean and standard deviation for each generator
     stats = temporal_data.groupby(["generator_name"])[target_field_name].agg(["mean", "std"]).reset_index()
     stats["mean"] = stats["mean"].replace(np.inf, np.nan)
-    stats = stats.dropna()
+    stats = stats.dropna(subset=["mean"])
 
     # Merge mean and std back to the original dataframe
     temporal_stats = temporal_data.merge(
@@ -941,7 +949,9 @@ def filter_outliers_zscore(temporal_data, target_field_name):
 
     # Filter out the outliers using Z-score
     threshold = 3
-    filtered_temporal = temporal_stats[np.abs(temporal_stats["z_score"]) <= threshold]
+    no_spread = (temporal_stats["std"].isna() | (temporal_stats["std"] == 0)) & temporal_stats["mean"].notna()
+    keep = (np.abs(temporal_stats["z_score"]) <= threshold) | (no_spread & temporal_stats[target_field_name].notna())
+    filtered_temporal = temporal_stats[keep]
     filtered_temporal = filtered_temporal.drop(columns=["mean", "std", "z_score"])
     return filtered_temporal
 
@@ -988,6 +998,33 @@ def merge_fc_hr_data(
     return plants
 
 
+def screen_cems_heat_rates(cems_hr: pd.DataFrame, column: str = "Heat Input (mmBtu/MWh)") -> pd.DataFrame:
+    """
+    Drop CEMS heat rates outside 1.5 IQR of their technology's, or below 3.412 (efficiency above 1).
+
+    CEMS heat input per MWh of a unit that barely ran is dominated by start-up and idling
+    fuel (oil peakers up to 220 mmBtu/MWh, an efficiency of 1.5%). The PUDL heat rates
+    are screened the same way (``filter_outliers_iqr_grouped``); dropped units keep them.
+    """
+    values = cems_hr[column]
+    keep = values.notna() & (values >= 3.412)
+    groups = cems_hr["technology_description"].fillna("unknown")
+    for _, rows in cems_hr[keep].groupby(groups[keep]):
+        q1, q3 = rows[column].quantile([0.25, 0.75])
+        iqr = q3 - q1
+        outside = (rows[column] < q1 - 1.5 * iqr) | (rows[column] > q3 + 1.5 * iqr)
+        keep[rows.index[outside]] = False
+    dropped = cems_hr[~keep & values.notna()]
+    if not dropped.empty:
+        logger.info(
+            "Dropped %d CEMS heat rates outside their technology's range (max %.1f mmBtu/MWh); "
+            "these units keep their PUDL heat rate.",
+            len(dropped),
+            dropped[column].max(),
+        )
+    return cems_hr[keep]
+
+
 def apply_cems_heat_rates(plants, crosswalk_fn, cems_fn):
     # Apply CEMS calculated heat rates
     cems_hr = pd.read_excel(cems_fn)[["Facility ID", "Unit ID", "Heat Input (mmBtu/MWh)"]]
@@ -1000,6 +1037,16 @@ def apply_cems_heat_rates(plants, crosswalk_fn, cems_fn):
         how="inner",
     )
     cems_hr["hr_source_cems"] = "cems"
+    cems_hr = pd.merge(
+        cems_hr,
+        plants[["plant_id_eia", "generator_id", "technology_description"]].drop_duplicates(
+            ["plant_id_eia", "generator_id"]
+        ),
+        left_on=["EIA_PLANT_ID", "EIA_GENERATOR_ID"],
+        right_on=["plant_id_eia", "generator_id"],
+        how="left",
+    ).drop(columns=["plant_id_eia", "generator_id"])
+    cems_hr = screen_cems_heat_rates(cems_hr).drop(columns="technology_description")
     plants = pd.merge(
         cems_hr,
         plants,

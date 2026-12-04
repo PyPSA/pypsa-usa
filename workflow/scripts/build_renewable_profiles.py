@@ -6,6 +6,7 @@ use) and the available generation time series (based on weather data).
 
 import functools
 import logging
+import sys
 import time
 
 import atlite
@@ -13,14 +14,70 @@ import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import reeds_vre
 import xarray as xr
-from _helpers import configure_logging, get_snapshots
+from _helpers import (
+    configure_logging,
+    get_snapshots,
+    label_with_snapshots,
+    stamp_weather_calendar,
+    weather_year_hours,
+)
+from constants import REEDS_VRE_WEATHER_YEARS, RENEWABLE_DATASETS, RENEWABLE_INTERCONNECTION_COL
 from dask.distributed import Client
 from godeeep_cf_registry import resolve_scenario, resolve_weather_year
 from pypsa.geo import haversine
 from shapely.geometry import LineString
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_reeds_weather_year(renewable_weather_years) -> int:
+    """The single ReEDS weather year of the run.
+
+    The profile is built for one historical weather year and reused for every
+    planning horizon, like the EER demand it is meant to pair with, so exactly one
+    year from :data:`constants.REEDS_VRE_WEATHER_YEARS` is accepted. The rule file
+    runs the same check at parse time; this one also guards direct script use.
+    """
+    years = [int(year) for year in (renewable_weather_years or [])]
+    if len(years) != 1 or years[0] not in REEDS_VRE_WEATHER_YEARS:
+        raise ValueError(
+            "renewable.dataset: reeds needs renewable_weather_years to hold exactly one year from "
+            f"{list(REEDS_VRE_WEATHER_YEARS)}; received {years}.",
+        )
+    return years[0]
+
+
+def load_reeds_sites(tech: str, inputs, params, tech_config: dict):
+    """ReEDS supply-curve sites of ``tech`` in the bus regions, with interconnection cost if requested.
+
+    Returns None when the rule passes no ReEDS supply curve (the dataset is not
+    ``reeds`` and the interconnection cost is off).
+    """
+    if not inputs.get("reeds_sc"):
+        return None
+    sites = reeds_vre.load_supply_curve(inputs.reeds_sc, inputs.reeds_sitemap)
+    if tech.startswith("offwind"):
+        sites = reeds_vre.split_offshore_by_depth(
+            sites,
+            inputs.gebco,
+            floating=tech == "offwind_floating",
+            threshold_m=reeds_vre.floating_depth_threshold(tech, tech_config),
+        )
+    if inputs.get("reeds_interconnection"):
+        costs = reeds_vre.load_interconnection_costs(inputs.reeds_interconnection, tech, params.dollar_year)
+        sites = sites.join(costs, on="sc_point_gid")
+        missing = sites["interconnection_cost"].isna()
+        if missing.any():
+            logger.warning(
+                "%d ReEDS %s sites (%.0f MW) have no interconnection cost; their buses fall back to the ATB "
+                "grid connection unless other sites there are priced.",
+                int(missing.sum()),
+                tech,
+                sites.loc[missing, "capacity"].sum(),
+            )
+    return sites
 
 
 def _reassign_unmapped_caps(
@@ -230,6 +287,25 @@ def get_renewable_snapshots(config, year):
         return _drop_leap_day(get_snapshots(snapshots_config))
 
 
+def empty_profile(snapshots: pd.DatetimeIndex, offshore: bool) -> xr.Dataset:
+    """
+    Profile dataset with no buses, for a technology that has no region in the model.
+
+    An inland model has no offshore regions, for example. ``add_electricity`` skips
+    a profile without buses, so the technology is left out and the run goes on.
+    """
+    bus = pd.Index([], name="bus", dtype=str)
+    per_bus = ["weight", "p_nom_max", "potential", "average_distance"]
+    if offshore:
+        per_bus.append("underwater_fraction")
+    ds = xr.Dataset(
+        {name: ("bus", np.empty(0)) for name in per_bus},
+        coords={"bus": bus, "time": snapshots},
+    )
+    ds["profile"] = (("time", "bus"), np.empty((len(snapshots), 0)))
+    return ds
+
+
 def plot_data(data):
     x = data.coords["x"].values  # Longitude
     y = data.coords["y"].values  # Latitude
@@ -263,9 +339,9 @@ if __name__ == "__main__":
     noprogress = snakemake.config["run"].get("disable_progressbar", True)
     noprogress = noprogress or not snakemake.config["atlite"]["show_progress"]
     dataset = snakemake.params.renewable.get("dataset")
-    if dataset not in ("atlite", "godeeep"):
+    if dataset not in RENEWABLE_DATASETS:
         raise ValueError(
-            f"renewable.dataset must be either 'atlite' or 'godeeep'; got {dataset!r}",
+            f"renewable.dataset must be one of {RENEWABLE_DATASETS}; got {dataset!r}",
         )
     params = snakemake.params.renewable[snakemake.wildcards.technology]
     resource = params["resource"]  # pv panel params / wind turbine params
@@ -279,17 +355,24 @@ if __name__ == "__main__":
     if correction_factor != 1.0:
         logger.info(f"correction_factor is set as {correction_factor}")
 
+    sns = get_snapshots(snakemake.params.snapshots)
+
+    regions = gpd.read_file(snakemake.input.regions)
+    if regions.empty:
+        # e.g. an inland model with offshore wind in renewable_carriers
+        logger.warning(
+            f"No regions in {snakemake.input.regions}: the model has nowhere to build "
+            f"{snakemake.wildcards.technology}. Writing an empty profile; the technology is left out.",
+        )
+        offshore = snakemake.wildcards.technology.startswith("offwind")
+        empty_profile(sns, offshore).to_netcdf(snakemake.output.profile)
+        sys.exit(0)
+
     if nprocesses > 1:
         client = Client(n_workers=nprocesses, threads_per_worker=1)
     else:
         client = None
 
-    sns = get_snapshots(snakemake.params.snapshots)
-
-    regions = gpd.read_file(snakemake.input.regions)
-    assert "x" in regions.columns and "y" in regions.columns, (
-        f"List of regions in {snakemake.input.regions} is empty, please disable the corresponding renewable technology"
-    )
     # do not pull up, set_index does not work if geo dataframe is empty
     regions = regions.set_index("name").rename_axis("bus")
     buses = regions.index
@@ -300,9 +383,14 @@ if __name__ == "__main__":
         logger.info("Loading atlite renewable dataset...")
 
         logger.info(f'using cutout "{snakemake.input.cutout}"')
-        cutout = atlite.Cutout(snakemake.input.cutout[0]).sel(
-            time=sns,
-        )  # Patch fix with [0] move expand in snakemake rule to add_elec for multiple cutouts
+        # Patch fix with [0] move expand in snakemake rule to add_elec for multiple cutouts
+        cutout = atlite.Cutout(snakemake.input.cutout[0])
+        # A leap weather year is laid onto the 365-day snapshots by position,
+        # as the GODEEEP CF and the EER/SERVM demand are. The cutout keeps its
+        # true weather-year timestamps through the conversion, because atlite
+        # derives the sun position from the time axis when the cutout does not
+        # store it; the profile takes the snapshot labels afterwards.
+        cutout.data = cutout.data.sel(time=weather_year_hours(sns))
 
         res = params.get("excluder_resolution", 100)
         excluder = atlite.ExclusionContainer(crs=5070, res=res)
@@ -413,6 +501,7 @@ if __name__ == "__main__":
             return_capacity=True,
             **resource,
         )
+        profile = label_with_snapshots(profile, sns)
 
         logger.info(f"Calculating maximal capacity per bus (method '{p_nom_max_meth}')")
         if p_nom_max_meth == "simple":  ## right now the capacities loaded in are "conservative"
@@ -579,6 +668,60 @@ if __name__ == "__main__":
 
         logger.info(f"Profile: {profile.shape}  Capacities: {capacities.shape}")
 
+    # ReEDS supply-curve sites in the bus regions: the resource itself under
+    # dataset == reeds, and the interconnection cost of any dataset when on.
+    tech = snakemake.wildcards.technology
+    reeds_sites = load_reeds_sites(tech, snakemake.input, snakemake.params, params)
+    if reeds_sites is not None:
+        reeds_sites = reeds_vre.map_sites_to_regions(reeds_sites, regions, tech=tech)
+
+    if dataset == "reeds":
+        if reeds_sites is None:
+            raise ValueError("renewable.dataset: reeds needs the ReEDS supply-curve inputs (reeds_sc, reeds_sitemap).")
+        year = resolve_reeds_weather_year(snakemake.config["renewable_weather_years"])
+        renewable_sns = get_renewable_snapshots(snakemake.config, year)
+        cf_path = snakemake.input.reeds_cf
+        logger.info(f"Building ReEDS {tech} profiles for weather year {year} from {cf_path}")
+
+        in_table = reeds_sites["sc_point_gid"].isin(reeds_vre.cf_table_gids(cf_path))
+        if not in_table.all():
+            logger.warning(
+                f"{int((~in_table).sum())} ReEDS {tech} sites ({reeds_sites.loc[~in_table, 'capacity'].sum():.0f} MW) "
+                "have no column in the CF table; dropped.",
+            )
+        cf_sites = reeds_sites[in_table]
+        reeds_buses = pd.Index(sorted(cf_sites["bus"].unique()), name="bus")
+        profile_df = reeds_vre.bus_profiles(
+            cf_path,
+            year,
+            cf_sites,
+            reeds_buses,
+            transform=reeds_vre.solar_ac_transform if tech == "solar" else None,
+        )
+        missing_hours = renewable_sns.difference(profile_df.index)
+        if len(missing_hours):
+            raise ValueError(
+                f"ReEDS {tech} {year} profile lacks {len(missing_hours)} requested snapshots "
+                f"(first: {missing_hours[0]}).",
+            )
+        profile = xr.DataArray(
+            profile_df.loc[renewable_sns].to_numpy(),
+            coords={"time": renewable_sns, "bus": reeds_buses},
+            dims=("time", "bus"),
+        )
+
+        site_capacity = cf_sites.groupby("bus")["capacity"].sum().reindex(reeds_buses)
+        p_nom_max = xr.DataArray(site_capacity.to_numpy(), coords={"bus": reeds_buses}, dims="bus")
+        capacities = p_nom_max.copy()
+        potential = p_nom_max.copy()
+        spur_km = (
+            reeds_vre.bus_weighted_mean(cf_sites, "dist_spur_km").reindex(reeds_buses).fillna(0.0)
+            if "dist_spur_km" in cf_sites
+            else pd.Series(0.0, index=reeds_buses)
+        )
+        average_distance = xr.DataArray(spur_km.to_numpy(), coords={"bus": reeds_buses}, dims="bus")
+        logger.info(f"Profile: {profile.shape}  Capacity: {float(p_nom_max.sum()):.0f} MW")
+
     # ds of renewable data to be outputted
     ds = xr.merge(
         [
@@ -610,6 +753,33 @@ if __name__ == "__main__":
                 bus=common_buses,
                 fill_value=1.0,
             )
+        elif dataset == "reeds":
+            # ReEDS sites carry no connection route; the export cable is priced in
+            # the interconnection cost instead. Kept for schema parity, unused
+            # for costing.
+            ds["underwater_fraction"] = xr.zeros_like(ds["p_nom_max"])
+
+    # ReEDS wind/solar interconnection cost per bus (overnight USD/MW in
+    # costs.dollar_year); add_electricity swaps it for the ATB grid connection.
+    if reeds_sites is not None and "interconnection_cost" in reeds_sites:
+        bus_cost = reeds_vre.bus_weighted_mean(reeds_sites, "interconnection_cost")
+        bus_cost.index = bus_cost.index.astype(str)
+        ds[RENEWABLE_INTERCONNECTION_COL] = xr.DataArray(
+            bus_cost.reindex(ds["bus"].values.astype(str)).to_numpy(),
+            coords={"bus": ds["bus"].values},
+            dims="bus",
+            attrs={
+                "units": "USD/MW (overnight)",
+                "dollar_year": int(snakemake.params.dollar_year),
+                "source": "ReEDS cost_total_trans_usd_per_mw, capacity-weighted per bus",
+            },
+        )
+        priced = np.isfinite(ds[RENEWABLE_INTERCONNECTION_COL].values)
+        logger.info(
+            f"ReEDS interconnection cost for {priced.sum()} of {priced.size} {tech} buses "
+            f"(median {np.nanmedian(ds[RENEWABLE_INTERCONNECTION_COL].values) if priced.any() else float('nan'):.0f} USD/MW); "
+            "the rest keep the ATB grid connection.",
+        )
 
     # select only buses with some capacity and minimal capacity factor
     ds = ds.sel(
@@ -628,6 +798,8 @@ if __name__ == "__main__":
         logger.info(f"Applying correction factor {correction_factor} to profile...")
         ds["profile"] = ds["profile"] * correction_factor
 
-    ds.to_netcdf(snakemake.output.profile)
+    # both datasets follow _helpers.weather_year_hours; add_electricity rejects
+    # an atlite profile of a leap weather year that does not say so
+    stamp_weather_calendar(ds).to_netcdf(snakemake.output.profile)
     if client is not None:
         client.shutdown()

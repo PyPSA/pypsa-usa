@@ -108,7 +108,10 @@ def test_typo_in_closed_subtree_is_rejected(schema):
         (("clustering", "cluster_network", "algorithm"), "hac"),
         (("solving", "solver", "name"), "gurbi"),
         (("costs", "atb", "scenario"), "moderate"),
+        (("costs", "atb", "model_case"), "Market"),  # 2024 ATB label, gone from the 2025 ATB
         (("renewable_land_access",), "refrence"),
+        (("renewable", "dataset"), "reed"),
+        (("costs", "regional_multipliers", "renewable_interconnection"), "yes"),
     ],
 )
 def test_bad_enum_values_are_rejected(path, bad_value, schema):
@@ -122,10 +125,52 @@ def test_bad_enum_values_are_rejected(path, bad_value, schema):
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(
+    "credits,valid",
+    [
+        (
+            {
+                "itc_modifier": {"solar": 0.3, "offwind": {2030: 0.3, 2040: None}},
+                "ptc_modifier": {"onwind": {2030: 27.5, 2035: 0}},
+            },
+            True,
+        ),
+        ({"itc_modifier": {"solar": 1.0}}, False),  # an ITC is a share of capex below 1
+        ({"itc_modifier": {"solar": {2030: 1.2}}}, False),
+        ({"ptc_modifier": {"onwind": -1}}, False),
+        ({"ptc_modifier": {"onwind": "27.5"}}, False),
+    ],
+)
+def test_tax_credit_modifiers(credits, valid, schema):
+    """ITC/PTC take one number per carrier or a {build year: number} mapping."""
+    cfg = copy.deepcopy(_merged("config.default.yaml"))
+    cfg["costs"].update(credits)
+    if valid:
+        jsonschema.validate(cfg, schema)
+    else:
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
 def test_godeeep_requires_renewable_land_access_key(schema):
     """The godeeep conditional must fire when the key is missing entirely."""
     cfg = copy.deepcopy(_merged("config.default.yaml"))
     assert cfg["renewable"]["dataset"] == "godeeep"
+    cfg.pop("renewable_land_access")
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
+def test_reeds_dataset_validates_and_needs_land_access(schema):
+    """ReEDS picks its supply-curve variant by renewable_land_access, so null/missing is rejected."""
+    cfg = copy.deepcopy(_merged("config.default.yaml"))
+    cfg["renewable"]["dataset"] = "reeds"
+    jsonschema.validate(cfg, schema)
+    cfg["renewable_land_access"] = None
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(cfg, schema)
     cfg.pop("renewable_land_access")
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(cfg, schema)

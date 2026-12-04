@@ -7,6 +7,7 @@ from opts._helpers import (
     ceil_precision,
     filter_components,
     floor_precision,
+    get_last_snapshot,
     get_model_horizon,
     get_region_buses,
 )
@@ -21,9 +22,21 @@ RPS_CARRIERS = [
     "hydro",
     "geothermal",
     "biomass",
+    "biomass-95CCS",
     "EGS",
 ]
-CES_CARRIERS = [*RPS_CARRIERS, "nuclear", "SMR", "hydrogen_ct", "CCGT-95CCS", "CCGT-99CCS", "Coal-95CCS"]
+CES_CARRIERS = [
+    *RPS_CARRIERS,
+    "nuclear",
+    "SMR",
+    "OCHT",
+    "CCHT",
+    "CCGT-90CCS",
+    "CCGT-95CCS",
+    "CCGT-97CCS",
+    "coal-95CCS",
+    "coal-99CCS",
+]
 
 
 def add_technology_capacity_target_constraints(n, config):
@@ -54,6 +67,8 @@ def add_technology_capacity_target_constraints(n, config):
     model_horizon = get_model_horizon(n.model)
 
     for _, target in tct_data.iterrows():
+        # pandas 3 infers a str row when most columns are strings; "max"/"min" get numbers below
+        target = target.astype(object)
         planning_horizon = target.planning_horizon
         if planning_horizon != "all" and int(planning_horizon) > max(model_horizon):
             continue
@@ -282,37 +297,47 @@ def apply_forced_retirements(n, planning_horizon, config):
 
 
 def _process_reeds_data(filepath, carriers, value_col):
-    """Helper function to process RPS or CES REEDS data."""
+    """Read a ReEDS RPS or CES file in long format (one row per year and state).
+
+    ``rps_fraction.csv`` has columns ``t,st,rps_all,rps_solar,rps_wind`` and
+    ``ces_fraction.csv`` has ``*t,st,Value``. Only the overall fraction is used;
+    the solar and wind carve-outs are ignored, as in the ReEDS default
+    (``GSw_StateRPS_Carveouts = 0``).
+    """
     reeds = pd.read_csv(filepath)
+    # ReEDS marks the first index column of a GAMS table with a leading '*'
+    reeds.columns = reeds.columns.str.lstrip("*")
 
-    # Handle both wide and long formats
-    if "rps_all" not in reeds.columns:
-        reeds = reeds.melt(
-            id_vars="st",
-            var_name="planning_horizon",
-            value_name=value_col,
+    fraction_cols = [col for col in ("rps_all", "Value") if col in reeds.columns]
+    if not {"t", "st"} <= set(reeds.columns) or len(fraction_cols) != 1:
+        raise ValueError(
+            f"{filepath}: expected a long-format ReEDS table with columns 't', 'st' and one of "
+            f"'rps_all' or 'Value', found {list(reeds.columns)}",
         )
-        # melted column headers are strings; the horizon filter compares against ints
-        reeds["planning_horizon"] = reeds["planning_horizon"].astype(int)
 
-    # Standardize column names
     reeds = reeds.rename(
-        columns={"st": "region", "t": "planning_horizon", "rps_all": "pct"},
+        columns={"st": "region", "t": "planning_horizon", fraction_cols[0]: value_col},
     )
+    reeds["planning_horizon"] = reeds["planning_horizon"].astype(int)
     reeds["carrier"] = [", ".join(carriers)] * len(reeds)
 
     # Ensure the final dataframe has consistent columns
-    reeds = reeds[["region", "planning_horizon", "carrier", "pct"]]
-    reeds = reeds[reeds["pct"] > 0.0]  # Remove any rows with zero or negative percentages
+    reeds = reeds[["region", "planning_horizon", "carrier", value_col]]
+    reeds = reeds[reeds[value_col] > 0.0]  # Remove any rows with zero or negative percentages
 
     return reeds
 
 
 def _collapse_portfolio_standards(n: pypsa.Network, planning_horizons: list[int], *args):
-    """Collapse portfolio standards into a single row per region, planning horizon, and carrier."""
+    """Collapse portfolio standards into a single row per region, planning horizon, and carrier.
+
+    ``policy`` names the standard a row belongs to (``rps``, ``ces``); rows without
+    one (the ``portfolio_standards`` file) count as ``rps``.
+    """
     expected_columns = ["region", "planning_horizon", "carrier", "pct"]
-    dfs = [df[expected_columns] for df in args]
+    dfs = [df[expected_columns].assign(policy=df["policy"] if "policy" in df else None) for df in args]
     portfolio_standards = pd.concat(dfs)
+    portfolio_standards["policy"] = portfolio_standards["policy"].fillna("rps").astype(str)
 
     portfolio_standards = portfolio_standards[
         (portfolio_standards.pct > 0.0)
@@ -366,12 +391,12 @@ def add_RPS_constraints(n, config, snakemake=None):
         snakemake.input.rps_reeds,
         RPS_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="rps")
     ces_reeds = _process_reeds_data(
         snakemake.input.ces_reeds,
         CES_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="ces")
 
     # Concatenate all portfolio standards
     portfolio_standards = _collapse_portfolio_standards(
@@ -391,15 +416,17 @@ def add_RPS_constraints(n, config, snakemake=None):
         region_demand = (
             n.loads_t.p_set.loc[constraint_row.planning_horizon]
             .loc[:, n.loads.bus.isin(region_buses.index)]
-            .sum()
+            .sum(axis=1)
+            .mul(n.snapshot_weightings.generators.loc[constraint_row.planning_horizon])
             .sum()
         )
         region_rps_rhs = int(constraint_row.pct * region_demand)
         portfolio_standards.loc[constraint_row.name, "rps_rhs"] = region_rps_rhs
 
-    # Iterate through constraints and add RPS constraints to the model
-    for (rec_trading_zone, planning_horizon, policy_carriers), zone_constraints in portfolio_standards.groupby(
-        ["rec_trading_zone", "planning_horizon", "carrier"],
+    # Iterate through constraints and add RPS constraints to the model; a REC trading
+    # zone can hold several standards in one year (e.g. an RPS and a CES)
+    for (rec_trading_zone, planning_horizon, policy, policy_carriers), zone_constraints in portfolio_standards.groupby(
+        ["rec_trading_zone", "planning_horizon", "policy", "carrier"],
     ):
         if planning_horizon not in model_horizon:
             continue
@@ -423,16 +450,17 @@ def add_RPS_constraints(n, config, snakemake=None):
             name=region_gens_eligible.index,
         )
         renewable_gen = zone_constraints.rps_rhs.sum()
-        lhs = p_eligible.sum() - renewable_gen
+        weights = n.snapshot_weightings.generators.loc[planning_horizon]
+        lhs = (p_eligible * weights).sum() - renewable_gen
         rhs = 0
 
-        n.model.add_constraints(
-            lhs >= rhs,
-            name=f"GlobalConstraint-{rec_trading_zone}_{planning_horizon}_rps_limit",
-        )
+        name = f"GlobalConstraint-{rec_trading_zone}_{planning_horizon}_{policy}_limit"
+        if name in n.model.constraints:  # another carrier set of the same standard, e.g. a custom RPS
+            name = f"{name}_{sum(c.startswith(name) for c in n.model.constraints)}"
+        n.model.add_constraints(lhs >= rhs, name=name)
 
         logger.info(
-            f"Added RPS constraint '{rec_trading_zone}' for {planning_horizon} "
+            f"Added {policy} constraint '{rec_trading_zone}' for {planning_horizon} "
             f"requiring {renewable_gen / 1e6:.1f} TWh of {policy_carriers} generation ",
         )
 
@@ -442,6 +470,7 @@ def _get_state_generation(n, planning_horizon, state, carriers):
     state_buses = n.buses[(n.buses.reeds_state == state) & (n.buses.carrier == "AC")]
     state_gens = n.generators[n.generators.bus.isin(state_buses.index) & n.generators.carrier.isin(carriers)]
     state_links = n.links[n.links.bus1.isin(state_buses.index) & n.links.carrier.isin(carriers)]
+    weights = n.snapshot_weightings.generators.loc[planning_horizon]
 
     gens_demand = (
         n.model["Generator-p"]
@@ -449,10 +478,15 @@ def _get_state_generation(n, planning_horizon, state, carriers):
             period=planning_horizon,
             name=state_gens.index,
         )
+        .mul(weights)
         .sum()
     )
     links_demand = (
-        n.model["Link-p"].sel(period=planning_horizon, name=state_links.index).mul(state_links.efficiency).sum()
+        n.model["Link-p"]
+        .sel(period=planning_horizon, name=state_links.index)
+        .mul(state_links.efficiency)
+        .mul(weights)
+        .sum()
     )
 
     return gens_demand + links_demand
@@ -481,12 +515,12 @@ def add_RPS_constraints_sector(n, config, snakemake=None):
         snakemake.input.rps_reeds,
         RPS_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="rps")
     ces_reeds = _process_reeds_data(
         snakemake.input.ces_reeds,
         CES_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="ces")
 
     # Concatenate all portfolio standards
     portfolio_standards = _collapse_portfolio_standards(
@@ -587,9 +621,8 @@ def add_regional_co2limit(n, config):
         # CO2 Atmospheric Emissions
         if any(n.carriers.index.isin(["co2"])):
             co2_atm = n.stores.loc[["atmosphere" in name for name in n.stores.index]]
-            last_timestep = n.snapshots.get_level_values(1)[-1]
             end_co2_atm_storage = (
-                n.model["Store-e"].loc[:, co2_atm.index].sel(period=planning_horizon).sel(timestep=last_timestep)
+                n.model["Store-e"].loc[:, co2_atm.index].sel(snapshot=get_last_snapshot(n, planning_horizon))
             ).sum()
         else:
             end_co2_atm_storage = 0

@@ -10,31 +10,11 @@ import pypsa
 from _helpers import configure_logging, log_network_schema
 from build_bus_population import assign_load_weight, load_county_population
 from build_shapes import load_na_shapes
-from constants import REC_TRADING_ZONE_MAPPER
+from constants import FWD_SUFFIX, REC_TRADING_ZONE_MAPPER, REV_SUFFIX, STATE_2_CODE
 from shapely.geometry import Polygon
 from sklearn.neighbors import BallTree
 
 logger = logging.getLogger(__name__)
-
-
-def haversine_np(lon1, lat1, lon2, lat2):
-    """
-    Calculate the great circle distance between two points on the earth
-    (specified in decimal degrees).
-
-    All args must be of equal length.
-    source: https://stackoverflow.com/questions/29545704/fast-haversine-approximation-python-pandas
-    """
-    lon1, lat1, lon2, lat2 = map(np.radians, [lon1, lat1, lon2, lat2])
-
-    dlon = lon2 - lon1
-    dlat = lat2 - lat1
-
-    a = np.sin(dlat / 2.0) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2.0) ** 2
-
-    c = 2 * np.arcsin(np.sqrt(a))
-    km = 6378.137 * c
-    return km
 
 
 def add_buses_from_file(
@@ -67,11 +47,14 @@ def add_buses_from_file(
         sub_id=buses.sub_id.astype(int),
         substation_off=False,
         poi=False,
-        LAF_state=buses.LAF_state,
     )
 
     n.buses.loc[n.buses.sub_id.astype(int) >= 41012, "substation_off"] = True  # mark offshore buses
     return n
+
+
+#: System base of the per-unit branch impedances in the TAMU/Breakthrough grid (MVA)
+TAMU_S_BASE = 100
 
 
 def add_branches_from_file(n: pypsa.Network, fn_branches: str) -> pypsa.Network:
@@ -86,21 +69,38 @@ def add_branches_from_file(n: pypsa.Network, fn_branches: str) -> pypsa.Network:
         tech_branches = branches.query("branch_device_type == @tech")
         logger.info(f"Adding {len(tech_branches)} branches as {tech}s to the network.")
 
-        # S_base = 100 MVA
+        # The file gives r, x and b in per unit of S_base = 100 MVA
+        if tech == "Line":
+            # pypsa takes line impedances in Ohm and Siemens
+            v_nom_sq = n.buses.loc[tech_branches.from_bus_id]["v_nom"].values ** 2
+            impedance = {
+                "r": tech_branches.r * v_nom_sq / TAMU_S_BASE,
+                "x": tech_branches.x * v_nom_sq / TAMU_S_BASE,
+                "b": tech_branches.b / v_nom_sq,
+                "type": "temp",  # temporarily then over ridden by assign_line_types
+            }
+        else:
+            # pypsa takes transformer impedances in per unit of the transformer's s_nom;
+            # the file follows MATPOWER, whose branches are PI models
+            rating = tech_branches.rateA / TAMU_S_BASE
+            impedance = {
+                "r": tech_branches.r * rating,
+                "x": tech_branches.x * rating,
+                "b": tech_branches.b / rating,
+                "model": "pi",
+            }
+
         n.add(
             tech,
             tech_branches.index,
             bus0=tech_branches.from_bus_id,
             bus1=tech_branches.to_bus_id,
-            r=tech_branches.r * (n.buses.loc[tech_branches.from_bus_id]["v_nom"].values ** 2) / 100,
-            x=tech_branches.x * (n.buses.loc[tech_branches.from_bus_id]["v_nom"].values ** 2) / 100,
-            b=tech_branches.b / (n.buses.loc[tech_branches.from_bus_id]["v_nom"].values ** 2),
             s_nom=tech_branches.rateA,
             v_nom=tech_branches.from_bus_id.map(n.buses.v_nom),
             interconnect=tech_branches.interconnect,
-            type="temp",  # temporarily then over ridden by assign_line_types
             carrier="AC",
             underwater_fraction=0.0,
+            **impedance,
         )
     return n
 
@@ -128,7 +128,7 @@ def add_dclines_from_file(n: pypsa.Network, fn_dclines: str) -> pypsa.Network:
     n.add(
         "Link",
         dclines.index,
-        suffix="_fwd",
+        suffix=FWD_SUFFIX,
         bus0=dclines.from_bus_id,
         bus1=dclines.to_bus_id,
         p_nom=dclines.Pt,
@@ -139,7 +139,7 @@ def add_dclines_from_file(n: pypsa.Network, fn_dclines: str) -> pypsa.Network:
     n.add(
         "Link",
         dclines.index,
-        suffix="_rev",
+        suffix=REV_SUFFIX,
         bus0=dclines.to_bus_id,
         bus1=dclines.from_bus_id,
         p_nom=dclines.Pt,
@@ -177,6 +177,10 @@ def map_bus_to_region(
     """
     Maps a bus to a geographic region.
 
+    A bus inside two overlapping polygons (the balancing-area and ReEDS shapes
+    overlap along a few borders, e.g. NYISO/PJM/ISONE) matches both. Only the
+    first match is kept, so the result has exactly one row per bus.
+
     Args:
         buses: gpd.GeoDataFrame,
         shape: gpd.GeoDataFrame,
@@ -185,24 +189,27 @@ def map_bus_to_region(
     """
     names.append("geometry")
     shape_filtered = shape[names]
-    return gpd.sjoin(buses, shape_filtered, how="left").drop(columns=["index_right"])
+    joined = gpd.sjoin(buses, shape_filtered, how="left").drop(columns=["index_right"])
+    duplicated = joined.index.duplicated(keep="first")
+    if duplicated.any():
+        logger.info(
+            "%d bus(es) lie in more than one %s polygon; keeping the first match.",
+            joined.index[duplicated].nunique(),
+            "/".join(names[:-1]),
+        )
+    return joined[~duplicated]
 
 
 def assign_line_length(n: pypsa.Network):
     """Assigns line length to each line in the network using Haversine distance."""
     bus_df = n.buses[["x", "y"]]
-    bus0 = bus_df.loc[n.lines.bus0].values
-    bus1 = bus_df.loc[n.lines.bus1].values
-    distances = haversine_np(bus0[:, 0], bus0[:, 1], bus1[:, 0], bus1[:, 1])
-    n.lines["length"] = distances
+    n.lines["length"] = pypsa.geo.haversine_pts(bus_df.loc[n.lines.bus0], bus_df.loc[n.lines.bus1])
 
 
 def assign_link_length_and_efficiency(n: pypsa.Network, length_factor: float):
     """Assigns link length and efficiency to each link (DC transmission line) in the network using Haversine distance."""
     bus_df = n.buses[["x", "y"]]
-    bus0 = bus_df.loc[n.links.bus0].values
-    bus1 = bus_df.loc[n.links.bus1].values
-    distances = haversine_np(bus0[:, 0], bus0[:, 1], bus1[:, 0], bus1[:, 1])
+    distances = pypsa.geo.haversine_pts(bus_df.loc[n.links.bus0], bus_df.loc[n.links.bus1])
     n.links["length"] = distances
     # 2% loss for inverters, 3%/1000km loss for DC lines, https://www.nature.com/articles/s41560-025-01752-6#Sec14
     n.links["efficiency"] = 1 - 0.02 - 0.03 * distances * length_factor / 1000
@@ -409,6 +416,52 @@ def assign_missing_state_regions(gdf_bus: gpd.GeoDataFrame):
     return gdf_bus
 
 
+def national_reeds_state(gdf_bus: gpd.GeoDataFrame, fn_reeds_memberships: str) -> pd.Series:
+    """
+    State code of every bus of the national bus set (unique ``bus_id`` index).
+
+    A bus in a ReEDS zone takes the zone's state, made uniform per county as
+    ``assign_reeds_memberships`` later does. The ReEDS shapes cover only the
+    modelled interconnect, so every other bus, and the few in shape gaps, take
+    the state of their geographic ``full_state`` (national shapes).
+    """
+    states = pd.read_csv(fn_reeds_memberships, index_col=0).st
+    reeds_state = gdf_bus.reeds_zone.map(states)
+    reeds_state = reeds_state.groupby(gdf_bus.county).transform(
+        lambda x: x.mode().iat[0] if x.notna().any() else np.nan,
+    )
+    return reeds_state.fillna(gdf_bus.full_state.map(STATE_2_CODE))
+
+
+def state_load_allocation_factors(
+    gdf_bus: gpd.GeoDataFrame,
+    fn_reeds_memberships: str,
+    network_state: pd.Series | None = None,
+) -> pd.Series:
+    """
+    Share of its state's ``load_weight`` that each bus carries, on the national bus set.
+
+    The state is the key ``build_demand`` disaggregates state demand by.
+    ``network_state`` is that key as the network ends up with it
+    (``n.buses.reeds_state``, by bus name): a bus in it counts for exactly that
+    state, so a state inside the network sums to 1 even where
+    ``assign_missing_regions`` gave a bus its neighbour's zone. Every other bus
+    takes its ReEDS state, or failing that its geographic ``full_state``. Each
+    bus counts once, even where overlapping shapes duplicated its row.
+
+    Returned on the index of ``gdf_bus``.
+    """
+    unique = gdf_bus[~gdf_bus.index.duplicated()]
+    key = national_reeds_state(unique, fn_reeds_memberships).fillna(unique.full_state)
+    if network_state is not None:
+        network_state = network_state.dropna()
+        in_network = pd.Series(unique.index.astype(str), index=unique.index).map(network_state)
+        key = in_network.fillna(key)
+    totals = unique.load_weight.groupby(key).sum()
+    laf = unique.load_weight / key.map(totals)
+    return laf.reindex(gdf_bus.index)
+
+
 def assign_missing_regions(n: pypsa.Network):
     """Assign buses missing state and countries to their nearest neighbor bus value."""
     # Define the region attributes to check and assign
@@ -578,15 +631,6 @@ def main(snakemake):
             f"'breakthrough'; received '{snakemake.params.bus_allocation}'.",
         )
 
-    # the LAF must be calculated on the national bus set to capture splitting
-    # of states across interconnects
-    group_sums = gdf_bus.groupby("full_state")["load_weight"].transform("sum")
-    gdf_bus["LAF_state"] = gdf_bus["load_weight"] / group_sums
-    gdf_bus = gdf_bus.drop(columns=["full_state"])
-
-    # Removing few duplicated shapes where GIS shapes were overlapping. TODO: Fix GIS shapes
-    gdf_bus = gdf_bus.reset_index().drop_duplicates(subset="bus_id", keep="first").set_index("bus_id")
-
     # add buses, transformers, lines and links
     n = add_buses_from_file(n, gdf_bus, interconnect=interconnect)
     n = add_branches_from_file(n, snakemake.input["lines"])
@@ -614,6 +658,14 @@ def main(snakemake):
     assign_link_length_and_efficiency(n, length_factor)
     assign_missing_regions(n)
     assign_reeds_memberships(n, snakemake.input.reeds_memberships)
+
+    # the LAF must be calculated on the national bus set to capture splitting
+    # of states across interconnects, and over the key build_demand allocates
+    # state demand by (the reeds_state just assigned), so that a state's factors
+    # in a network sum to its share. Offshore buses, not in the bus file, get NaN.
+    laf_state = state_load_allocation_factors(gdf_bus, snakemake.input.reeds_memberships, n.buses.reeds_state)
+    laf_state.index = laf_state.index.astype(str)
+    n.buses["LAF_state"] = laf_state.reindex(n.buses.index)
     n.buses["rec_trading_zone"] = n.buses.reeds_state.map(REC_TRADING_ZONE_MAPPER).fillna(n.buses.reeds_state)
 
     # Filter Network to Only Specified Regions

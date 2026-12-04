@@ -13,13 +13,13 @@ from typing import Any, ClassVar
 
 import constants as const
 import duckdb
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
 import xarray as xr
-from _helpers import configure_logging, get_multiindex_snapshots
-from constants_sector import FIPS_2_STATE, NAICS, VMT_UNIT_CONVERSION, DemandFuels
+from _helpers import configure_logging, get_multiindex_snapshots, get_snapshots, lay_on_model_calendar
+from build_servm_load_weights import compose_busmaps
+from constants_sector import NAICS, VMT_UNIT_CONVERSION, DemandFuels
 from eia import EnergyDemand, TransportationDemand
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,17 @@ STATE_2_CODE = const.STATE_2_CODE
 CODE_2_STATE = const.CODE_2_STATE
 STATE_TIMEZONE = const.STATE_2_TIMEZONE
 TBTU_2_MWH = const.TBTU_2_MWH
+UTC_OFFSET_HOURS = const.UTC_OFFSET_HOURS
+
+
+def _state_utc_offset(state: str) -> int:
+    """Hours a state's (abbreviated) local standard time runs behind UTC."""
+    timezone = STATE_TIMEZONE[state]
+    try:
+        return UTC_OFFSET_HOURS[timezone]
+    except KeyError:
+        raise KeyError(f"Timezone {timezone} not mapped :(") from None
+
 
 #: Demand-table columns folded into another column before disaggregation, because
 #: no bus ever carries the source key (HF-29).
@@ -50,6 +61,21 @@ DEMAND_KEY_FOLDS = {
     "District of Columbia": "Maryland",
     "DC": "MD",
 }
+
+#: Bus balancing areas (GIS shapes) that are published as one area by EIA.
+BA_DEMAND_KEYS = {
+    "^CISO.*": "CISO",
+    "^ERCO.*": "ERCO",
+    "^MISO.*": "MISO",
+    "^SPP.*": "SPP",
+    "^PJM.*": "PJM",
+    "^NYISO.*": "NYIS",
+    "^ISONE.*": "ISNE",
+}
+
+#: EIA balancing areas of the western interconnect that have no GIS shape, so no
+#: bus carries them. Their demand is dropped.
+UNMAPPED_WESTERN_BAS = {"SCL": "Seattle City Light", "TPWR": "Tacoma Power"}
 
 #: Buses with a load allocation factor below this are dropped from the
 #: allocation by ``WriteStrategy._disaggregate_demand_to_buses``.
@@ -231,7 +257,14 @@ class ReadStrategy(ABC):
 
 
 class ReadEia(ReadStrategy):
-    """Reads data from GridEmissions."""
+    """
+    Reads data from GridEmissions.
+
+    The source is on the real calendar of each historical year. It is laid onto
+    the model calendar with ``_helpers.lay_on_model_calendar``, so a leap year
+    (2020) follows the rule of every other weather-driven input: 29 February
+    takes the 1 March label and 31 December is not used.
+    """
 
     def __init__(self, filepath: str | None = None) -> None:
         super().__init__(filepath)
@@ -254,7 +287,7 @@ class ReadEia(ReadStrategy):
         """Formats raw data."""
         df = data.copy().fillna(0)
         df = self._correct_balancing_areas(df)
-        df = self._format_snapshot_index(df)
+        df = lay_on_model_calendar(self._format_snapshot_index(df))
         df["fuel"] = "electricity"
         df["sector"] = "all"
         df["subsector"] = "all"
@@ -283,7 +316,12 @@ class ReadEia(ReadStrategy):
 
 
 class ReadFERC714(ReadStrategy):
-    """Reads data from PuDLs FERC 714 based State historical Demand."""
+    """
+    Reads data from PuDLs FERC 714 based State historical Demand.
+
+    Like ``ReadEia``, the historical calendar is laid onto the model calendar
+    with ``_helpers.lay_on_model_calendar``.
+    """
 
     def __init__(self, filepath: str | None = None) -> None:
         super().__init__(filepath)
@@ -302,42 +340,16 @@ class ReadFERC714(ReadStrategy):
         logger.info("Building Load Data using PUDL FERC 714 demand")
         return pd.read_parquet(self.filepath[0], dtype_backend="pyarrow")
 
-    def _read_census_data(self) -> pd.DataFrame:
-        """Reads in census data for population weighting using parquet."""
-        duckdb.connect(database=":memory:", read_only=False)
-        duckdb.query("INSTALL httpfs;")
-
-        parquet_path = snakemake.params.pudl_path
-
-        sql = f"""
-        SELECT
-        stusps10 as state_abbr,
-        geoid10 as state_id_fips,
-        name10 as state_name,
-        shape as geom
-        FROM read_parquet('{parquet_path}/censusdp1tract.state_2010census_dp1.parquet');
-        """
-
-        states = (
-            gpd.read_postgis(sql, duckdb, crs="EPSG:4326")
-            .convert_dtypes()
-            .sort_values("state_abbr")
-            .set_index("state_id_fips")
-        )
-        return states
-
     def _format_data(self, data: pd.DataFrame) -> pd.DataFrame:
         """Formats raw data."""
-        states = self._read_census_data()
-
         df = data.copy()
 
-        df["State"] = df.state_id_fips.map(states.state_abbr)
+        df["State"] = df.state_id_fips.astype(str).str.zfill(2).map(const.STATE_FIPS_2_CODE)
         df = df.drop(columns=["state_id_fips", "demand_mwh"])
         df = df.groupby(["datetime_utc", "State"]).sum().reset_index()
 
         df = df.rename(columns={"datetime_utc": "snapshot"}).set_index("snapshot")
-        df = self._format_snapshot_index(df)
+        df = lay_on_model_calendar(self._format_snapshot_index(df))
         df["fuel"] = "electricity"
         df["sector"] = "all"
         df["subsector"] = "all"
@@ -357,9 +369,18 @@ class ReadFERC714(ReadStrategy):
 class ReadEfs(ReadStrategy):
     """Reads in electrifications future study demand."""
 
-    def __init__(self, filepath: str | None = None) -> None:
+    # Every EFS year is laid on the same synthetic 8760-hour calendar, whose
+    # weekend falls on days 1-2, 8-9, ... of the year: January 1 is a Saturday
+    # whatever the year label (commercial load bottoms out on those days in
+    # every published year).
+    FIRST_WEEKDAY: ClassVar[int] = 5  # Saturday
+
+    def __init__(self, filepath: str | None = None, calendar_year: int | None = None) -> None:
         super().__init__(filepath)
         self._zone = "state"
+        # weekdays and weekends follow this year's calendar: the weather year,
+        # which the renewable and heat-pump profiles are dated by
+        self.calendar_year = calendar_year
 
     @property
     def zone(self):  # noqa: D102
@@ -401,33 +422,36 @@ class ReadEfs(ReadStrategy):
 
     def _build_snapshots(self, df: pd.DataFrame) -> pd.DataFrame:
         """Builds snapshots based on UTC time."""
+        df = self._align_weekdays(df)
         df = self._apply_timezones(df)
         df = self._build_datetime(df)
         return df.set_index("time").sort_index()
 
+    def weekday_shift_days(self) -> int:
+        """Days, within +-3, that move the EFS weekends onto the calendar year's."""
+        if not self.calendar_year:
+            return 0
+        jan_1 = pd.Timestamp(year=self.calendar_year, month=1, day=1).dayofweek
+        shift = (self.FIRST_WEEKDAY - jan_1) % 7
+        return shift - 7 if shift > 3 else shift
+
+    def _align_weekdays(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Roll each year's strip by whole days so its weekends match the calendar year.
+
+        The roll is circular within the year; seasonality moves by at most
+        three days and holidays keep their EFS position. As 365 days are not
+        whole weeks, the day where the year wraps can carry the wrong day type.
+        """
+        shift_hours = 24 * self.weekday_shift_days()
+        if shift_hours:
+            df["LocalHourID"] = (df.LocalHourID - 1 + shift_hours) % const.HOURS_PER_YEAR + 1
+        return df
+
     @staticmethod
     def _apply_timezones(df: pd.DataFrame) -> pd.DataFrame:
         """Changes local time to relative time from UTC."""
-
-        def apply_timezone_shift(timezone: str) -> int:
-            """All shifts realitive to UTC time."""
-            if timezone == "US/Pacific":
-                return 8
-            elif timezone == "US/Mountain":
-                return 7
-            elif timezone == "US/Central":
-                return 6
-            elif timezone == "US/Eastern":
-                return 5
-            elif timezone == "US/Alaska":
-                return 9
-            elif timezone == "Pacific/Honolulu":
-                return 11
-            else:
-                raise KeyError(f"Timezone {timezone} not mapped :(")
-
         # mapper of {state:0} where value is offset from UTC
-        utc_shift = {state: apply_timezone_shift(STATE_TIMEZONE[state]) for state in STATE_TIMEZONE}
+        utc_shift = {state: _state_utc_offset(state) for state in STATE_TIMEZONE}
 
         df["utc_shift"] = df.State.map(utc_shift)
         df["UtcHourID"] = df.LocalHourID + df.utc_shift
@@ -570,12 +594,30 @@ class ReadEer(ReadStrategy):
                 for state in state_codes
             }
 
-        snapshots = pd.date_range(
-            f"{model_year}-01-01 00:00:00",
-            periods=self.HOURS_PER_YEAR,
-            freq="h",
+        return pd.DataFrame(data, index=self._model_year_snapshots(model_year))
+
+    @classmethod
+    def _model_year_snapshots(cls, model_year: int) -> pd.DatetimeIndex:
+        """Calendar the ``HOURS_PER_YEAR`` strip is laid on for one planning horizon.
+
+        Built with ``get_snapshots`` so it is the network's own calendar:
+        February 29 is dropped from leap horizons (2040), which then run
+        through December 31. A plain ``date_range(periods=HOURS_PER_YEAR)``
+        would instead keep February 29 and stop at December 30, so after
+        filtering on the network snapshots the period would be missing 24 hours.
+        """
+        snapshots = get_snapshots(
+            {
+                "start": f"{model_year}-01-01",
+                "end": f"{model_year + 1}-01-01",
+                "inclusive": "left",
+            },
         )
-        return pd.DataFrame(data, index=snapshots)
+        if len(snapshots) != cls.HOURS_PER_YEAR:
+            raise ValueError(
+                f"EER calendar for {model_year} has {len(snapshots)} hours; expected {cls.HOURS_PER_YEAR}.",
+            )
+        return snapshots
 
     @staticmethod
     def _decode_hdf_string(value) -> str:
@@ -882,8 +924,10 @@ class ReadServm(ReadStrategy):
            the planning horizon.
         2. For a leap *weather* year the strip contains February 29 and omits
            December 31, while the model snapshots do the opposite. Every hour
-           after February therefore lands one calendar day earlier than it sat
-           in the source file.
+           from February 29 on therefore lands one calendar day later than it
+           sat in the source file (February 29 takes the 1 March label). This
+           is the rule of ``_helpers.weather_year_hours``, which every
+           weather-driven input follows.
         """
         snapshots = self.period_snapshots[model_year]
         if len(snapshots) != self.HOURS_PER_YEAR:
@@ -930,6 +974,11 @@ class ReadServm(ReadStrategy):
 class ReadEulp(ReadStrategy):
     """Reads in End Use Load Profile data."""
 
+    # ResStock/ComStock aggregates stamp every state in EST (UTC-5), not local
+    # time: the residential night-time minimum sits at hour 6 for CA/WA, 5 for
+    # CO and 4 for TX, i.e. local 03:00 read on a single Eastern clock.
+    EST_TO_UTC_SHIFT: ClassVar[int] = 5
+
     def __init__(self, filepath: str | list[str], stock: str) -> None:
         super().__init__(filepath)
         assert stock in ("res", "com")
@@ -959,7 +1008,7 @@ class ReadEulp(ReadStrategy):
         return data
 
     def _format_data(self, data: dict[str, pd.DataFrame]) -> pd.DataFrame:
-        df = self._apply_timeshift(data)
+        data = self._apply_timeshift(data)
         df = self._collapse_data(data)
         df["fuel"] = df.fuel.map(
             {
@@ -968,6 +1017,7 @@ class ReadEulp(ReadStrategy):
                 "heating": "heat",
                 "water_heating": "water_heat",
                 "space_heating": "space_heat",
+                "gas_other": "gas_other",
             },
         )
         assert not df.fuel.isna().any()
@@ -988,32 +1038,21 @@ class ReadEulp(ReadStrategy):
     def _extract_state(filepath: str) -> str:
         return Path(filepath).stem
 
-    @staticmethod
-    def _apply_timeshift(data: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
-        """Raw EULP given in EST. Shift data by in local state time."""
-        data_shifted = {}
+    @classmethod
+    def _apply_timeshift(cls, data: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+        """Roll each state's EST strip forward onto the UTC snapshots.
 
-        for state, df in data.items():
-            year = df.index[0].year
-
-            timezone = STATE_TIMEZONE[state]
-            if timezone == "US/Eastern":
-                shift = 0
-            elif timezone == "US/Central":
-                shift = 1
-            elif timezone == "US/Mountain":
-                shift = 2
-            elif timezone == "US/Pacific":
-                shift = 3
-            else:
-                logger.warning(f"Not time shifting EULP for timezone {timezone}")
-
-            shifted_index = pd.DatetimeIndex(df.index) - pd.DateOffset(hours=shift)
-            shifted_index = shifted_index.map(lambda x: x.replace(year=year))
-
-            data_shifted[state] = df.reindex(shifted_index).sort_index()
-
-        return data_shifted
+        The roll is circular, as for EER and SERVM: the last hours of December
+        31 wrap to the start of January 1 of the same profile year.
+        """
+        return {
+            state: pd.DataFrame(
+                np.roll(df.to_numpy(), cls.EST_TO_UTC_SHIFT, axis=0),
+                index=df.index,
+                columns=df.columns,
+            )
+            for state, df in data.items()
+        }
 
     @staticmethod
     def _collapse_data(data: dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -1049,29 +1088,30 @@ class ReadCliu(ReadStrategy):
     - https://github.com/NREL/Industry-Energy-Tool/
     """
 
-    # these are super rough and can be imporoved
-    # EPRI gives by old NERC regions, these are the mappings I used
-    # ECAR -> RFC and some MRO
-    # ERCOT -> ERCOT
-    # MAAC -> SERC and NPCC
-    # MAIN -> MRO
-    # MAPP -> SPP and some MRO
-    # WSCC -> WECC (but left seperate here)
+    # EPRI shapes are given for the pre-2006 NERC regions and WSCC sub-regions.
+    # Each contiguous state is assigned to exactly one region; a state split
+    # between regions goes to the one holding most of its load: MI (UP in MAIN),
+    # PA (west in ECAR), MO (west in SPP), MT (east in MAPP), NM (east in SPP),
+    # WY (west in NWP), NV (south in RA), TX (panhandle in SPP).
     EPRI_NERC_2_STATE: ClassVar[dict[str, list[str]]] = {
-        "ECAR": ["IL", "IN", "KY", "MI", "OH", "WI", "WV"],
+        "ECAR": ["IN", "KY", "MI", "OH", "WV"],
         "ERCOT": ["TX"],
-        "MAAC": ["MD"],
-        "MAIN": ["IA", "KS", "MN", "NE", "ND", "SD"],
-        "MAPP": ["AR", "DE", "MO", "MT", "NM", "OK"],
-        "NYPCC_NY": ["NJ", "NY"],
-        "NPCC_NE": ["CT", "ME", "MA", "NH", "PA", "RI", "VT"],
-        "SERC_STV": ["AL", "GA", "LA", "MS", "NC", "SC", "TN", "VA"],
+        "MAAC": ["DE", "MD", "NJ", "PA"],
+        "MAIN": ["IL", "MO", "WI"],
+        "MAPP": ["IA", "MN", "ND", "NE", "SD"],
+        "NYPCC_NY": ["NY"],
+        "NPCC_NE": ["CT", "MA", "ME", "NH", "RI", "VT"],
+        "SERC_STV": ["AL", "GA", "MS", "NC", "SC", "TN", "VA"],
         "SERC_FL": ["FL"],
-        "SPP": [],
-        "WSCC_NWP": ["ID", "OR", "WA"],
-        "WSCC_RA": ["AZ", "CO", "UT", "WY"],
+        "SPP": ["AR", "KS", "LA", "OK"],
+        "WSCC_NWP": ["ID", "MT", "OR", "UT", "WA"],
+        "WSCC_RA": ["AZ", "CO", "NM", "WY"],
         "WSCC_CNV": ["CA", "NV"],
     }
+
+    #: EPRI day type used for weekdays and for weekend days.
+    EPRI_WEEKDAY = "AverageWeekday"
+    EPRI_WEEKEND = "AverageWeekend"
 
     # https://www.epri.com/research/products/000000003002018167
     EPRI_SEASON_2_MONTH: ClassVar[dict[str, list[int]]] = {
@@ -1094,11 +1134,15 @@ class ReadCliu(ReadStrategy):
         epri_filepath: str | None = None,
         mecs_filepath: str | None = None,
         fips_filepath: str | None = None,
+        calendar_year: int | None = None,
     ) -> None:
         super().__init__(filepath)
         self._epri_filepath = epri_filepath
         self._mecs_filepath = mecs_filepath
         self._fips_filepath = fips_filepath
+        # weekdays and weekends follow this year's calendar: the weather year,
+        # which the renewable and heat-pump profiles are dated by
+        self._calendar_year = calendar_year if calendar_year else self.YEAR
         self._zone = "state"
 
     @property
@@ -1128,7 +1172,7 @@ class ReadCliu(ReadStrategy):
                 "subsector": int,
             },
         )
-        df["fipstate"] = df.fipstate.map(lambda x: FIPS_2_STATE[f"{x:02d}"].title())
+        df["fipstate"] = df.fipstate.map(lambda x: const.FIPS_2_STATE[f"{x:02d}"].title())
         return df
 
     def _format_data(self, county_demand: Any, scale_mecs: bool = True) -> pd.DataFrame:
@@ -1292,32 +1336,45 @@ class ReadCliu(ReadStrategy):
         abrv: bool = True
             Keep abreviated state name, else replace with full name
 
-        |       |       |      | electricity | heat    |
-        | state | month | hour |             |         |
-        |-------|-------|------|-------------|---------|
-        | AL    |   1   |   0  | 0.70        |  0.80   |
-        | AL    |   1   |   1  | 0.75        |  0.82   |
-        | ...   |       |      |             |         |
-        | WY    |   12  |  23  | 0.80        |  0.85   |
+        |       |       |                |      | electricity | heat    |
+        | state | month | day_type       | hour |             |         |
+        |-------|-------|----------------|------|-------------|---------|
+        | AL    |   1   | AverageWeekday |   0  | 0.70        |  0.80   |
+        | AL    |   1   | AverageWeekday |   1  | 0.75        |  0.82   |
+        | ...   |       |                |      |             |         |
+        | WY    |   12  | AverageWeekend |  23  | 0.40        |  0.45   |
+
+        Weekend shapes are scaled against the weekday peak, so their lower
+        level is kept. Hours are UTC. EPRI shapes are in local time (every NERC region, Pacific
+        to Eastern, bottoms out at HR5 and peaks at HR13), so each state's
+        typical day is rotated forward by its UTC offset. The rotation wraps
+        within the day; as every day of a season repeats the same shape, this
+        only differs from a true roll in the few hours that straddle the
+        Peak/OffPeak season change.
         """
-        df = data.copy()
+        day_types = [self.EPRI_WEEKDAY, self.EPRI_WEEKEND]
+        missing = set(day_types) - set(data["Day Type"])
+        if missing:
+            raise ValueError(
+                f"EPRI load shapes lack day type(s) {sorted(missing)}; re-run the retrieve_epri_load_shapes rule.",
+            )
+        df = data[data["Day Type"].isin(day_types)].copy()
         df["end_use"] = df["End Use"].map(self.EPRI_ENDUSE)
         df["state"] = df.Region.map(self.EPRI_NERC_2_STATE)
         df["month"] = df.Season.map(self.EPRI_SEASON_2_MONTH)
         df = (
-            df.explode("state")
+            df.rename(columns={"Day Type": "day_type"})
+            .explode("state")
             .explode("month")
             .drop(
                 columns=[
-                    "Day Type",
                     "Sector",
                     "End Use",
-                    # "Scale Multiplier",
                     "Region",
                     "Season",
                 ],
             )
-            .groupby(["state", "month", "end_use"])
+            .groupby(["state", "month", "day_type", "end_use"])
             .mean()
         )
         df = (
@@ -1325,8 +1382,9 @@ class ReadCliu(ReadStrategy):
                 columns={x: int(x.replace("HR", "")) - 1 for x in df.columns},
             )  # start hour is zero
             .reset_index()
-            .melt(id_vars=["state", "month", "end_use"], var_name="hour")
-            .pivot(index=["state", "month", "hour"], columns=["end_use"])
+            .melt(id_vars=["state", "month", "day_type", "end_use"], var_name="hour")
+            .assign(hour=lambda x: (x.hour.astype(int) + x.state.map(_state_utc_offset)) % 24)
+            .pivot(index=["state", "month", "day_type", "hour"], columns=["end_use"])
         )
         df.columns = df.columns.droplevel(0)  # drops name "value"
         df.columns.name = ""
@@ -1346,6 +1404,12 @@ class ReadCliu(ReadStrategy):
         | AL    | 2014-01-01 01:00:00 | 0.75        |  0.82   |
         | ...   |                     |             |         |
         | WY    | 2014-12-31 23:00:00 | 0.80        |  0.85   |
+
+        A day takes the weekend shape when its date falls on a Saturday or
+        Sunday in the calendar year (the weather year), so industrial weekends
+        line up with the weekends of the weather the renewable profiles come
+        from. Snapshots are labelled in ``YEAR`` and later moved to each
+        planning horizon by month and day.
         """
 
         def get_days_in_month(year: int, month: int) -> list[int]:
@@ -1356,9 +1420,13 @@ class ReadCliu(ReadStrategy):
         df["year"] = self.YEAR
         df["day"] = df.month.map(lambda x: get_days_in_month(self.YEAR, x))
         df = df.explode("day")
+        weekday = pd.to_datetime(
+            pd.DataFrame({"year": self._calendar_year, "month": df.month.astype(int), "day": df.day.astype(int)}),
+        ).dt.dayofweek
+        df = df[df.day_type == np.where(weekday >= 5, self.EPRI_WEEKEND, self.EPRI_WEEKDAY)]
         df["snapshot"] = pd.to_datetime(df[["year", "month", "day", "hour"]])
         return df.set_index(["state", "snapshot"]).drop(
-            columns=["year", "month", "day", "hour"],
+            columns=["year", "month", "day", "hour", "day_type"],
         )
 
     @staticmethod
@@ -1504,18 +1572,21 @@ class ReadTransportEfsAeo(ReadStrategy):
         EIA API to extract national level VMT data
     - efs_path: str
         path to efs file to extract load profiles at a state level
+    - calendar_year: int
+        year whose weekdays the EFS charging profiles are aligned to
     """
 
     # TODO: extract this out directly from EFS
     efs_years: ClassVar[list[int]] = [2018, 2020, 2022, 2024, 2030, 2040, 2050]
 
-    def __init__(self, filepath: str, api: str, efs_path: str) -> None:
+    def __init__(self, filepath: str, api: str, efs_path: str, calendar_year: int | None = None) -> None:
         """Filepath is state level breakdown of VMT by vehicle type."""
         super().__init__(filepath)
         self._zone = "state"
         # self.units = "VMT"
         self.efs_path = efs_path
         self.api = api
+        self.calendar_year = calendar_year
 
         # read in annual demand and profiles
         self.aeo_demand = self._read_demand_aeo()
@@ -1613,7 +1684,7 @@ class ReadTransportEfsAeo(ReadStrategy):
         the year will equal **ONE THOUSAND** Its scaled from 1 to 1000
         just to avoid numerical issues.
         """
-        efs = ReadEfs(self.efs_path).read_demand()
+        efs = ReadEfs(self.efs_path, calendar_year=self.calendar_year).read_demand()
         transport = efs[efs.index.get_level_values("sector") == "transport"].droplevel(
             ["sector", "fuel"],
         )
@@ -1996,7 +2067,11 @@ class WriteStrategy(ABC):
         )
         # HF-28: the factors are normalised upstream over a DIFFERENT column
         # than the one demand is keyed on, so renormalise them here.
-        zone_data = self._normalize_laf_within_zone(zone_data, demand)
+        zone_data = self._normalize_laf_within_zone(
+            zone_data,
+            demand,
+            self._network_share(dissagregation_zones, zone),
+        )
         self._log_unallocated_demand(demand, zone_data)
         return self._disaggregate_demand_to_buses(demand, zone_data)
 
@@ -2052,51 +2127,79 @@ class WriteStrategy(ABC):
             )
         return folded
 
+    def _network_share(self, zones: pd.Series, zone: str) -> pd.Series | None:
+        """Share of each demand key's demand that this network holds, at most 1.
+
+        Only a state can be split across interconnects, and only ``LAF_state``
+        measures the split: ``build_base_network`` normalises it on the national
+        bus set over the state key used here, so its total inside a state is the
+        network's share of that state (0.03 of Texas in ``western``). Every other
+        key, and a network without ``LAF_state``, holds all of its demand (None).
+
+        The writer's own factors only spread that share over the key's buses.
+        Their total is not a share: the industrial factors fall short of 1 for a
+        county without a load bus, and state factors inside a balancing area sum
+        to anything.
+        """
+        if zone != "state" or "LAF_state" not in self.n.buses:
+            return None
+        state_laf = pd.to_numeric(self.n.buses.LAF_state, errors="coerce").fillna(0.0)
+        return state_laf.groupby(zones).sum().clip(upper=1.0)
+
     @staticmethod
     def _normalize_laf_within_zone(
         zone_data: pd.DataFrame,
         demand: pd.DataFrame,
+        network_share: pd.Series | None = None,
     ) -> pd.DataFrame:
-        """Rescale load allocation factors to sum to one inside each demand key (HF-28).
+        """Rescale load allocation factors to the network's share of each demand key (HF-28).
 
-        ``build_base_network`` normalises ``LAF_state`` over ``full_state``,
-        a column no demand key reproduces (it separates the District of
-        Columbia), and the population/industrial factors are normalised over
-        whatever zone mapping they were built with. The consumption key here --
-        ``state``, ``ba``, ``reeds`` -- is a different column, so ``sum(laf)``
-        inside a key is not 1 and the allocated demand does not equal the
-        demand table's column for that key (USA 2026-09-15: +2.28 % on master,
-        +1.85 % on develop). Renormalising within the key that demand is
-        actually indexed by makes the allocation conserving whatever the key is.
+        ``network_share`` is the total each key's factors must sum to (see
+        ``_network_share``): 1 for a key inside the network, less for a state
+        split across interconnects, so a split state gets only its share. Without
+        it every key sums to 1.
 
-        A key whose factors sum to zero gets 0, never NaN, and is logged with
-        the demand it cannot place.
+        The factors themselves are normalised upstream over another column than
+        the one demand is keyed on, so their total inside a key is not that
+        share (USA 2026-09-15: Maryland's summed to 2.008, +1.85 % on develop).
+        Rescaling them to it conserves the key's demand whatever the key is.
+
+        A key with no factor mass, or whose every bus falls under
+        ``LAF_DROP_THRESHOLD``, gets 0, never NaN, and is logged with the demand
+        it cannot place.
 
         The rescale runs twice. ``_disaggregate_demand_to_buses`` drops every
         bus below ``LAF_DROP_THRESHOLD``, so the first pass is followed by
-        zeroing those buses and rescaling the survivors; the second pass can
-        only raise a share (it divides by a total <= 1), so nothing new falls
+        zeroing those buses and rescaling the survivors back to the key's
+        total; the second pass can only raise a factor, so nothing new falls
         under the threshold and the downstream drop cannot leak demand.
         """
         normalized = zone_data.copy()
         laf = pd.to_numeric(normalized["laf"], errors="coerce").fillna(0.0)
         zones = normalized["zone"]
 
-        def rescale(values: pd.Series) -> tuple[pd.Series, pd.Series]:
-            totals = values.groupby(zones).sum()
-            per_bus = pd.to_numeric(zones.map(totals), errors="coerce")
-            return values.div(per_bus).where(per_bus > 0, 0.0).astype(float), totals
+        if network_share is None:
+            target = pd.Series(1.0, index=zones.index)
+        else:
+            target = pd.to_numeric(zones.map(network_share), errors="coerce").fillna(0.0)
 
-        shares, zone_totals = rescale(laf)
-        shares, _ = rescale(shares.where(shares >= LAF_DROP_THRESHOLD, 0.0))
+        def rescale(values: pd.Series) -> pd.Series:
+            per_bus = pd.to_numeric(zones.map(values.groupby(zones).sum()), errors="coerce")
+            return values.div(per_bus).mul(target).where(per_bus > 0, 0.0).astype(float)
+
+        shares = rescale(laf)
+        shares = rescale(shares.where(shares >= LAF_DROP_THRESHOLD, 0.0))
         normalized["laf"] = shares
 
-        empty_zones = [z for z, total in zone_totals.items() if not total > 0]
+        # read after the drop, so a key whose buses all fell under the threshold is reported too
+        placed = shares.groupby(zones).sum()
+        empty_zones = [z for z, total in placed.items() if not total > 0]
         if empty_zones:
             unplaced = {str(z): float(demand[z].mean()) for z in empty_zones if z in demand.columns}
             logger.warning(
-                "Zero load allocation factor mass in zone(s) %s; their allocation is set to 0. "
+                "No load allocation factor at or above %g in zone(s) %s; their allocation is set to 0. "
                 "Unplaced demand: %s (%.1f MW mean in total).",
+                LAF_DROP_THRESHOLD,
                 sorted(str(z) for z in empty_zones),
                 {k: round(v, 1) for k, v in sorted(unplaced.items())},
                 sum(unplaced.values()),
@@ -2124,10 +2227,8 @@ class WriteStrategy(ABC):
         )
 
     def _get_load_dissagregation_zones(self, zone: str) -> pd.Series:
-        """Map each bus to the load dissagregation zone (states, ba, ...)."""
-        if zone == "ba":
-            return self._get_balanceing_area_zones()
-        elif zone == "state":
+        """Map each bus to the load dissagregation zone (states, reeds, ...)."""
+        if zone == "state":
             return self._get_state_zones()
         elif zone == "reeds":
             return self._get_reeds_zones()
@@ -2227,25 +2328,6 @@ class WriteStrategy(ABC):
         load = pd.concat(all_load, axis=1)
         assert not load.isna().any().any()  # no data should be added during concat
         return load
-
-    def _get_balanceing_area_zones(self) -> pd.Series:
-        n = self.n
-        zones = n.buses.balancing_area.replace(
-            {
-                "^CISO.*": "CISO",
-                "^ERCO.*": "ERCO",
-                "^MISO.*": "MISO",
-                "^SPP.*": "SPP",
-                "^PJM.*": "PJM",
-                "^NYISO.*": "NYIS",
-                "^ISONE.*": "ISNE",
-            },
-            regex=True,
-        )
-        zones = zones.replace({"": "missing"})
-        if "missing" in zones:
-            logger.warning("Missing BA Assignment for load dissagregation")
-        return zones
 
     def _get_state_zones(self) -> pd.Series:
         n = self.n
@@ -2380,16 +2462,124 @@ class WriteServm(WritePopulation):
         return demand.dot(weights)
 
 
+class WriteBalancingArea(WritePopulation):
+    """
+    Disaggregates balancing area demand with base-network load weights.
+
+    A cluster bus can span several balancing areas, so the areas are read from
+    the base-network buses (``base_buses``, see :func:`load_base_buses`). Each
+    cluster bus receives its share of every balancing area it overlaps.
+    """
+
+    def __init__(self, n: pypsa.Network, base_buses: pd.DataFrame) -> None:
+        super().__init__(n)
+        self.weights = self._build_weights(base_buses)
+
+    def _build_weights(self, base_buses: pd.DataFrame) -> pd.DataFrame:
+        """Build the (balancing area x cluster bus) matrix; every row sums to one."""
+        df = pd.DataFrame(
+            {
+                "bus": base_buses.bus,
+                "ba": base_buses.balancing_area.fillna("").astype(str).str.strip().replace(BA_DEMAND_KEYS, regex=True),
+                "load_weight": pd.to_numeric(base_buses.load_weight, errors="coerce").fillna(0.0),
+            },
+        )
+        df = df[df.load_weight > 0]
+
+        blank = df.ba == ""
+        if blank.any():
+            logger.warning(
+                "%d buses have demand weight but no balancing area; they receive no demand.",
+                int(blank.sum()),
+            )
+            df = df[~blank]
+
+        unknown = ~df.bus.isin(self.n.buses.index)
+        if unknown.any():
+            raise ValueError(
+                f"{int(unknown.sum())} base buses with demand weight do not map to a bus of the "
+                f"clustered network: {list(df.index[unknown][:10])}",
+            )
+
+        weights = df.pivot_table(
+            index="ba",
+            columns="bus",
+            values="load_weight",
+            aggfunc="sum",
+            fill_value=0.0,
+        )
+        return weights.div(weights.sum(axis=1), axis=0)
+
+    def _drop_unmapped_western_bas(self, demand: pd.DataFrame) -> pd.DataFrame:
+        """Drop, with a warning, western balancing areas that no bus carries."""
+        unmapped = [ba for ba in UNMAPPED_WESTERN_BAS if ba in demand.columns and ba not in self.weights.index]
+        if unmapped and self.n.buses.interconnect.str.lower().eq("western").any():
+            logger.warning(
+                "Dropping the demand of balancing areas without a GIS shape: %s.",
+                ", ".join(f"{ba} ({UNMAPPED_WESTERN_BAS[ba]}, {demand[ba].mean():.1f} MW mean)" for ba in unmapped),
+            )
+        return demand.drop(columns=unmapped)
+
+    def dissagregate_demand(
+        self,
+        df: pd.DataFrame,
+        zone: str,
+        sector: str | list[str] | None = None,
+        subsector: str | list[str] | None = None,
+        fuel: str | list[str] | None = None,
+        sns: pd.DatetimeIndex | None = None,
+    ) -> pd.DataFrame:
+        """Allocate balancing area demand to buses via the weights matrix product."""
+        assert zone == "ba"
+        self._check_datastructure(df)
+
+        demand = self._filter_demand(df, sector, subsector, fuel, sns)
+        demand = self._group_demand(demand)
+        if demand.empty:
+            demand = self._make_empty_demand(columns=df.columns)
+        demand = self._drop_unmapped_western_bas(demand.astype(float))
+
+        self._log_unallocated_demand(demand, pd.DataFrame({"zone": self.weights.index}))
+        missing = self.weights.index.difference(demand.columns)
+        if len(missing):
+            logger.warning("No demand found for balancing areas %s", list(missing))
+
+        common = self.weights.index.intersection(demand.columns)
+        return demand[common].dot(self.weights.loc[common])
+
+
+def load_base_buses(network: str, busmap_b: str, busmap_s: str) -> pd.DataFrame:
+    """
+    County, balancing area and demand weight of every base-network bus, plus its cluster bus.
+
+    ``aggregate_to_substations`` drops ``county`` and ``balancing_area`` from the
+    buses, and a cluster bus spans several of them anyway, so they are read from
+    ``elec_base_network.nc`` and the two busmaps are composed to find the
+    cluster bus (column ``bus``) each base bus ends up in.
+    """
+    buses = pypsa.Network(network).buses[["county", "balancing_area", "load_weight"]].copy()
+    busmap = compose_busmaps(
+        pd.read_csv(busmap_b, index_col=0, dtype=str).iloc[:, 0],
+        pd.read_csv(busmap_s, index_col=0, dtype=str).iloc[:, 0],
+    )
+    buses["bus"] = buses.index.astype(str).map(busmap)
+    return buses
+
+
 class WriteIndustrial(WriteStrategy):
     """
     Based on county level energy use from 2014.
 
     https://data.nrel.gov/submissions/97
+
+    Counties are matched to the base-network buses (``base_buses``, see
+    :func:`load_base_buses`), and the factors are summed onto the cluster buses.
     """
 
-    def __init__(self, n: pypsa.Network, filepath: str) -> None:
+    def __init__(self, n: pypsa.Network, filepath: str, base_buses: pd.DataFrame) -> None:
         super().__init__(n)
         self.data = self._read_data(filepath)
+        self.base_buses = base_buses
 
     def _get_load_allocation_factor(self, zone: str, **kwargs) -> pd.Series:
         logger.info("Setting load allocation factors based on industrial demand")
@@ -2423,6 +2613,15 @@ class WriteIndustrial(WriteStrategy):
             dfs.append(self.get_laf_per_bus(laf_per_county, county, buses))
 
         laf_load_buses = pd.concat(dfs)
+
+        # sum the base-bus factors onto the cluster bus each base bus maps to
+        cluster_bus = self.base_buses.bus.reindex(laf_load_buses.index)
+        if cluster_bus.isna().any():
+            logger.warning(
+                "%d industrial load buses have no cluster bus; their allocation factors are dropped.",
+                int(cluster_bus.isna().sum()),
+            )
+        laf_load_buses = laf_load_buses.groupby(cluster_bus).sum()
 
         laf_all_buses = pd.Series(index=self.n.buses.index).fillna(0)
         laf_all_buses[laf_load_buses.index] = laf_load_buses
@@ -2473,18 +2672,17 @@ class WriteIndustrial(WriteStrategy):
         # 'p' added to match reeds naming
         df["county"] = "p" + df.county.astype(str).str.zfill(5)
 
-        df["state"] = df.state.map(lambda x: FIPS_2_STATE[f"{x:02d}"].title())
+        df["state"] = df.state.map(lambda x: const.FIPS_2_STATE[f"{x:02d}"].title())
         return df
 
     def get_load_buses_per_county(self) -> dict[str, list[str]]:
         """
         Gets a list of load buses, indexed by county.
 
-        Note, load buses are those carrying demand-allocation weight
-        (``n.buses.load_weight``).
+        Note, load buses are the base-network buses carrying demand-allocation
+        weight (``load_weight``).
         """
-        n = self.n
-        buses_per_county = n.buses[["load_weight", "county"]].fillna(0)
+        buses_per_county = self.base_buses[["load_weight", "county"]].fillna(0)
         buses_per_county = buses_per_county[buses_per_county.load_weight != 0]
 
         mapper = {}
@@ -2553,6 +2751,7 @@ class DemandFormatter:
 
         demand_periods = df.index.year.unique().to_list()
         if demand_periods == self.investment_periods:
+            self._check_covers_snapshots(df)
             logger.info("No demand formatting required")
             return df
 
@@ -2577,6 +2776,22 @@ class DemandFormatter:
         demand = pd.concat(demand_per_period)
         assert len(demand) == len(self.sns)
         return demand
+
+    def _check_covers_snapshots(self, df: pd.DataFrame) -> None:
+        """Raise if demand that needs no formatting does not cover the network snapshots.
+
+        The years match the investment periods, so the frame goes to the network
+        as it is; a reader that lost hours (a period laid on the wrong calendar,
+        for example) would otherwise pass through unnoticed.
+        """
+        timesteps = self.sns.get_level_values(-1) if self.sns.nlevels > 1 else self.sns
+        missing = timesteps.difference(df.index)
+        if len(df) != len(self.sns) or len(missing):
+            raise ValueError(
+                f"Demand has {len(df)} rows for {len(self.sns)} network snapshots; "
+                f"{len(missing)} snapshot(s) carry no demand"
+                + (f", the first at {missing[0]}." if len(missing) else "."),
+            )
 
     def need_scaling(self, df: pd.DataFrame) -> bool:
         """Checks if any demand needs to be scaled."""
@@ -2673,7 +2888,20 @@ class DemandScaler(ABC):
 
 
 class AeoElectricityScaler(DemandScaler):
-    """Scales against EIA Annual Energy Outlook electricity projections."""
+    """
+    Scales against EIA Annual Energy Outlook electricity projections.
+
+    PUDL stores several AEO editions in one table, and their projection years
+    overlap, so a single edition (``report_year``) has to be selected. AEO2023 is
+    used rather than the newer AEO2025 because the demand being scaled is
+    historical (2018-2023): AEO2023 starts in 2022, AEO2025 only in 2024.
+    Scaling with AEO2025 would treat the historical demand as 2024 demand and
+    leave out the growth before 2024. Mixing editions (an AEO2023 base year and
+    an AEO2025 projection) would count the differences between the two outlooks
+    as growth.
+    """
+
+    report_year: int = 2023
 
     def __init__(self, pudl_path: str, scenario: str = "reference"):
         self.pudl_path = pudl_path
@@ -2704,6 +2932,7 @@ class AeoElectricityScaler(DemandScaler):
         FROM read_parquet('{self.pudl_path}/core_eiaaeo__yearly_projected_generation_in_electric_sector_by_technology.parquet')
         WHERE electricity_market_module_region_eiaaeo = '{self.region}'
         AND model_case_eiaaeo = '{self.scenario}'
+        AND report_year = {self.report_year}
         """
 
         df = duckdb.query(query).to_df()
@@ -2920,6 +3149,7 @@ def get_demand_params(
             if demand_profile == "efs":
                 scaling_method = "efs"
             elif demand_profile == "eia":
+                demand_disaggregation = "ba"  # balancing areas are read from base buses
                 scaling_method = "aeo_electricity"
             elif demand_profile == "ferc":
                 scaling_method = "aeo_electricity"
@@ -2966,6 +3196,29 @@ def get_demand_params(
 ###
 
 
+def _get_calendar_year(renewable_weather_years: list[int] | None) -> int | None:
+    """Year whose weekdays activity-driven demand profiles are aligned to.
+
+    This is the weather year: the renewable and heat-pump profiles are dated by
+    it, and so are the weekdays a weather-year demand series carries.
+    """
+    if not renewable_weather_years:
+        return None
+    years = [int(year) for year in renewable_weather_years]
+    if len(set(years)) > 1:
+        logger.info(f"Several renewable weather years {years}; aligning demand weekdays to {years[0]}.")
+    return years[0]
+
+
+def _warn_profile_year_mismatch(profile_year: int, calendar_year: int | None) -> None:
+    """Historical demand carries the weather and weekdays of its own year."""
+    if calendar_year and profile_year != calendar_year:
+        logger.warning(
+            f"Demand profile year {profile_year} differs from renewable weather year {calendar_year}: "
+            "demand and renewable profiles come from different weather and their weekends do not line up.",
+        )
+
+
 def _get_closest_efs_year(efs_years, investment_period):
     filtered_values = [y for y in efs_years if y <= investment_period]
     if not filtered_values:
@@ -2980,10 +3233,14 @@ def _get_sector_fuels(end_use: str, vehicle: str | None = None) -> list[str]:
     """
     demand = DemandFuels
     match end_use:
-        case "residential":
-            fuels = [demand.ELECTRICITY, demand.SPACE_HEATING, demand.SPACE_COOLING, demand.WATER_HEATING]
-        case "commercial":
-            fuels = [demand.ELECTRICITY, demand.SPACE_HEATING, demand.SPACE_COOLING, demand.WATER_HEATING]
+        case "residential" | "commercial":
+            fuels = [
+                demand.ELECTRICITY,
+                demand.SPACE_HEATING,
+                demand.SPACE_COOLING,
+                demand.WATER_HEATING,
+                demand.GAS_OTHER,
+            ]
         case "industry":
             fuels = [demand.ELECTRICITY, demand.HEATING]
         case "transport":
@@ -3066,6 +3323,7 @@ if __name__ == "__main__":
 
     planning_horizons = n.investment_periods.to_list()
     profile_year = snakemake.params.get("profile_year", None)
+    calendar_year = _get_calendar_year(snakemake.params.get("renewable_weather_years", None))
 
     demand_profile, demand_disaggregation, scaling_method = get_demand_params(
         end_use,
@@ -3094,13 +3352,14 @@ if __name__ == "__main__":
                 f"Planning horizon {min(planning_horizons)} not in EFS years. "
                 f"Using base year {base_year} for EFS data, will scale to planning horizon.",
             )
-        reader = ReadEfs(demand_files)
+        reader = ReadEfs(demand_files)  # electricity-only EFS keeps its own calendar
         sns = n.snapshots.get_level_values(1).map(
             lambda x: x.replace(year=base_year),
         )
 
     elif demand_profile == "eia":
         assert profile_year in range(2018, 2024)
+        _warn_profile_year_mismatch(profile_year, calendar_year)
 
         reader = ReadEia(demand_files)
         sns = n.snapshots.get_level_values(1).map(
@@ -3127,6 +3386,7 @@ if __name__ == "__main__":
 
     elif demand_profile == "ferc":
         assert profile_year in range(2018, 2024)
+        _warn_profile_year_mismatch(profile_year, calendar_year)
 
         reader = ReadFERC714(demand_files)
         sns = n.snapshots.get_level_values(1).map(
@@ -3152,6 +3412,7 @@ if __name__ == "__main__":
             epri_filepath=epri_file,
             mecs_filepath=mecs_file,
             fips_filepath=fips_file,
+            calendar_year=calendar_year,
         )
     elif demand_profile == "transport_efs_aeo":  # road vehicle transport
         efs_file = demand_files[0]
@@ -3165,6 +3426,7 @@ if __name__ == "__main__":
             vmt_ratios_file,
             efs_path=efs_file,
             api=eia_api,
+            calendar_year=calendar_year,
         )
     elif demand_profile == "transport_aeo":  # non-road vehicle transport
         vmt_ratios_file = demand_files[0]
@@ -3184,9 +3446,21 @@ if __name__ == "__main__":
         writer = WritePopulation(n)
     elif demand_disaggregation == "cliu":
         cliu_file = snakemake.input.dissagregate_files
-        writer = WriteIndustrial(n, cliu_file)
+        base_buses = load_base_buses(
+            snakemake.input.base_network,
+            snakemake.input.busmap_b,
+            snakemake.input.busmap_s,
+        )
+        writer = WriteIndustrial(n, cliu_file, base_buses)
     elif demand_disaggregation == "servm":
         writer = WriteServm(n, snakemake.input.dissagregate_files)
+    elif demand_disaggregation == "ba":
+        base_buses = load_base_buses(
+            snakemake.input.base_network,
+            snakemake.input.busmap_b,
+            snakemake.input.busmap_s,
+        )
+        writer = WriteBalancingArea(n, base_buses)
     else:
         raise NotImplementedError
 

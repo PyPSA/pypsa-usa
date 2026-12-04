@@ -70,7 +70,7 @@ in-zone REC trading is implicit — and per planning horizon. State-level target
 from `electricity: portfolio_standards` (CSV) and merged with ReEDS RPS and CES trajectories
 supplied by the workflow. Eligible carriers default to
 `onwind, offwind, offwind_floating, solar, hydro, geothermal, biomass, EGS` for RPS; CES
-additionally includes `nuclear, SMR, hydrogen_ct, CCGT-95CCS, CCGT-99CCS, Coal-95CCS`.
+additionally includes `nuclear, SMR, OCHT, CCHT, CCGT-95CCS, CCGT-99CCS, Coal-95CCS`.
 Custom rows may specify any carrier group.
 
 :::{figure} _static/generated/rec_trading_zones.png
@@ -102,18 +102,20 @@ for each zone {math}`Z`, horizon {math}`y` and carrier group {math}`C`, let
     &\ \hspace{1cm} d_{r,t} = \text{Exogenous load in state } r \text{ at snapshot } t \\
     &\ \hspace{1cm} \gamma_{r,y} = \text{Required generation share for state } r \text{ in horizon } y \\
     &\ s.t. \\
-    &\ \hspace{1cm} \sum_{g \in G_{Z',C}} \sum_{t \in T_y} p_{g,t} \;\geq\; \sum_{r \in Z'} \gamma_{r,y} \sum_{t \in T_y} d_{r,t}
+    &\ \hspace{1cm} \sum_{g \in G_{Z',C}} \sum_{t \in T_y} w_t \, p_{g,t} \;\geq\; \sum_{r \in Z'} \gamma_{r,y} \sum_{t \in T_y} w_t \, d_{r,t}
 \end{align*}
 
-Neither side carries snapshot weightings, so the constraint is a share of energy only
-under uniform weightings. A zone/horizon/carrier group with no eligible generator is skipped
-with a warning. In electricity-only studies the right-hand side is computed from the
-exogenous load time series. In sector-coupled studies final electricity demand is
+Both sides carry the snapshot weighting {math}`w_t` (`snapshot_weightings.generators`), so
+the constraint is a share of energy (MWh) at any temporal resolution, including the
+unequal segment lengths of `nSEG`. A zone/horizon/carrier group with no eligible generator
+is skipped with a warning. In electricity-only studies the right-hand side is computed
+from the exogenous load time series. In sector-coupled studies final electricity demand is
 endogenous, so the requirement is instead applied against power-sector supply, pooled over
 the zone: eligible generation (generators plus links feeding AC buses, weighted by their
 static efficiency) must exceed {math}`\sum_{r \in Z'} \gamma_{r,y}` times the supply from
 carriers listed under `conventional_carriers`, `renewable_carriers` and
-`extendable_carriers: Generator` in each state (`add_RPS_constraints_sector`).
+`extendable_carriers: Generator` in each state (`add_RPS_constraints_sector`), with both
+sides weighted by {math}`w_t` in the same way.
 
 Data sources and coverage are described on the {ref}`policies page <data-policies>`.
 
@@ -136,13 +138,15 @@ For each limit row with region set {math}`R`, horizon {math}`y`, and cap {math}`
     &\ \hspace{1cm} G_R^{em} \hspace{0.9cm} \text{Emitting generators at buses in } R \text{ (carrier CO2 intensity} \neq 0) \\
     &\ \hspace{1cm} \epsilon_{c} = \text{CO2 intensity of carrier } c \text{ [t/MWh}_{th}] \\
     &\ \hspace{1cm} \eta_{g,t} = \text{Generator efficiency [MWh}_{el}\text{/MWh}_{th}] \\
-    &\ \hspace{1cm} e^{atm}_{y} = \text{End-of-horizon level of all CO2 atmosphere stores in the network, if present} \\
+    &\ \hspace{1cm} e^{atm}_{y} = \text{Level of all CO2 atmosphere stores in the network at the end of horizon } y \text{, if present} \\
     &\ s.t. \\
     &\ \hspace{1cm} \sum_{g \in G_R^{em}} \sum_{t \in T_y} w_t \, \frac{\epsilon_{c(g)}}{\eta_{g,t}} \, p_{g,t} + e^{atm}_{y} \;\leq\; E_{R,y}
 \end{align*}
 
-The atmosphere-store term applies only when the network tracks CO2 explicitly with a `co2`
-carrier (sector networks). In sector-coupled studies the `REM` token instead dispatches
+The atmosphere stores, and so this term, exist only in electricity-only studies with CO2
+storage (`co2: storage`), whose carbon capture plants vent the CO2 they do not capture to
+them. The stores start every horizon empty, so their level at its end is the CO2 vented in
+that horizon alone. In sector-coupled studies the `REM` token instead dispatches
 sector-specific CO2 constraints that allow different end-use sectors to decarbonize at
 different rates; see {ref}`sector emission targets <data-sector-coupling>`.
 
@@ -235,13 +239,17 @@ enforced by zeroing the affected non-extendable capacities before each horizon's
 
 :::{figure} _static/generated/tct_targets.png
 :width: 100%
-:alt: Three CONUS maps of the default technology capacity targets: nuclear no-build regions, forced retirements and storage mandates
+:alt: Four CONUS maps of the default technology capacity targets: nuclear no-build regions, forced retirements, storage mandates and offshore wind mandates
 
 The technology capacity targets shipped with the repo, by policy family: ReEDS nuclear
 no-build (`max = existing` for `nuclear, SMR`, over both state and ReEDS-zone regions),
 ReEDS forced retirements (`max = 0` for the fossil and biomass carriers listed on each
-state) and ReEDS storage mandates (an annual `min` MW trajectory of
-`4hr_battery_storage`, shaded by the 2030 minimum). The map shows the shipped defaults
+state), ReEDS storage mandates (an annual `min` MW trajectory of battery power capacity,
+counting existing `battery` units and every new `{X}hr_battery_storage` duration, shaded by
+the 2030 minimum) and ReEDS offshore wind mandates (an
+annual `min` MW trajectory of `offwind, offwind_floating`, shaded by the 2035 minimum).
+The values come from ReEDS release `2026.09.21`
+(`workflow/repo_data/config/policy_constraints/reeds/README.md`). The map shows the shipped defaults
 only — a study can point `electricity: technology_capacity_targets` at any other CSV with
 the same columns. Regenerate with `snakemake docs_tct_targets`.
 :::
@@ -569,10 +577,9 @@ the sector pages and are only listed here:
   ranges around historical volumes, per link and investment period; only when
   `sector: natural_gas: imports` is set; upper bounds given as `inf` are skipped; see the
   [natural-gas sector page](./data-naturalgas.md).
-- **Water-heater storage** — forces water-heating demand to be served through the storage
-  buffer; only when `sector: service_sector: water_heating: simple_storage` is **false**
-  (the default is true, so it is off by default); see the
-  [service sector page](./data-services.md).
+- **Water-heater tank size** — sets the tank of each new storage water heater to its
+  heater capacity times the energy to power ratio of the unit; always on when water
+  heating is modelled; see the [service sector page](./data-services.md).
 - **EV generation policy** — caps electric-vehicle-served transport demand per mode and
   horizon as an unweighted sum over snapshots; only when
   `sector: transport_sector: ev_policy` is non-empty; see the

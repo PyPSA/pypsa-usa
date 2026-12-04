@@ -1,14 +1,30 @@
 """Adds extra extendable components to the clustered and simplified network."""
 
+import functools
 import logging
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
-from _helpers import calculate_annuity, configure_logging, load_costs, log_network_schema
-from add_electricity import add_missing_carriers
-from constants import HOURS_PER_YEAR
+from _helpers import (
+    calculate_annuity,
+    ccs_capture_rate,
+    ccs_co2_emissions,
+    configure_logging,
+    load_costs,
+    log_network_schema,
+)
+from add_electricity import VRE_PROFILE_CARRIERS, add_missing_carriers
+from constants import (
+    BECCS_CO2_REMOVAL,
+    GENERATOR_CAPEX_STRATEGIES,
+    HOURS_PER_YEAR,
+    REGIONAL_MULTIPLIER_COL,
+    RENEWABLE_INTERCONNECTION_COL,
+    RENEWABLE_INTERCONNECTION_SHARE_COL,
+    RETROFITS,
+)
 from external_regions import (
     add_external_regions,
     convert_flowgates_to_state,
@@ -16,11 +32,35 @@ from external_regions import (
     load_remote_unit_bundle,
     resolve_trade_costs,
 )
+from regional_cost import (
+    build_bus_multipliers,
+    regional_capital_cost,
+    renewable_interconnection_capital_cost,
+)
 from shapely.geometry import Point
+from tax_credits import check_tax_credit_years
 
 idx = pd.IndexSlice
 
 logger = logging.getLogger(__name__)
+
+# carriers of the plants paying the fuel costs of the cost data: the AEO fuel costs
+# of gas, coal and oil plants, the ATB fuel costs of nuclear and biomass plants
+POWER_FUEL_CARRIERS = [
+    "OCGT",
+    "CCGT",
+    "CCGT-90CCS",
+    "CCGT-95CCS",
+    "CCGT-97CCS",
+    "coal",
+    "coal-95CCS",
+    "coal-99CCS",
+    "oil",
+    "nuclear",
+    "SMR",
+    "biomass",
+    "biomass-95CCS",
+]
 
 
 def add_co2_emissions(n, costs, carriers):
@@ -41,11 +81,12 @@ def add_co2_emissions(n, costs, carriers):
     if any("CCS" in carrier for carrier in carriers):
         ccs_carriers = [carrier for carrier in carriers if "CCS" in carrier]
         for ccs_carrier in ccs_carriers:
+            if ccs_carrier.startswith("biomass"):  # biomass has no base emissions: the removal of the cost data
+                n.carriers.loc[ccs_carrier, "co2_emissions"] = costs.at[ccs_carrier, "co2_emissions"]
+                continue
             base_carrier = ccs_carrier.split("-")[0]
             base_emissions = n.carriers.loc[base_carrier, "co2_emissions"]
-            ccs_level = int(ccs_carrier.split("-")[1].replace("CCS", ""))
-            ccs_emissions = (1 - ccs_level / 100) * base_emissions
-            n.carriers.loc[ccs_carrier, "co2_emissions"] = ccs_emissions
+            n.carriers.loc[ccs_carrier, "co2_emissions"] = ccs_co2_emissions(ccs_carrier, base_emissions)
 
 
 def add_nice_carrier_names(n, config):
@@ -61,7 +102,82 @@ def add_nice_carrier_names(n, config):
     n.carriers["color"] = colors
 
 
-def attach_storageunits(n, costs, elec_opts, investment_year):
+def regional_capital_costs(
+    costs: pd.DataFrame,
+    carriers: pd.Series,
+    buses: pd.Series,
+    bus_multipliers,
+    own_multipliers: pd.Series | None = None,
+) -> pd.Series:
+    """Per-component ``capital_cost`` with the ReEDS regional overnight multiplier.
+
+    ``carriers`` and ``buses`` share one index (the components). Carriers the
+    multiplier table does not map keep the uniform ``annualized_capex_fom``.
+
+    ``own_multipliers`` is the :data:`REGIONAL_MULTIPLIER_COL` column of the
+    components, where they have one. ``add_electricity`` sets it and clustering
+    averages it over the merged generators, so it is the multiplier their
+    ``capital_cost`` holds; where set it is used in place of the county of the bus.
+    """
+    capex = carriers.map(costs["annualized_capex_fom"]).astype(float)
+    if bus_multipliers is None:
+        return capex
+    for carrier in set(carriers.unique()) & set(bus_multipliers.columns) & set(costs.index):
+        members = carriers.index[carriers == carrier]
+        capex.loc[members] = regional_capital_cost(
+            costs,
+            carrier,
+            buses.loc[members],
+            bus_multipliers,
+            own_multiplier=None if own_multipliers is None else own_multipliers.loc[members],
+        )
+    return capex
+
+
+def copy_capex_columns(n: pypsa.Network, source: pd.DataFrame, targets: pd.Index) -> None:
+    """Carry the columns regional capital costs are rebuilt from over to new units.
+
+    ``n.add`` does not take them, and the units added for the expansion of a
+    generator price every later vintage from them.
+    """
+    for column in GENERATOR_CAPEX_STRATEGIES:
+        if column in source.columns:
+            n.generators.loc[targets, column] = source[column].to_numpy()
+
+
+def apply_renewable_interconnection_costs(capex: pd.Series, costs: pd.DataFrame, gens: pd.DataFrame) -> pd.Series:
+    """Reprice wind/solar that carry a ReEDS interconnection cost with this year's costs.
+
+    ``add_electricity`` stores each generator's interconnection cost (overnight
+    USD/MW) in :data:`RENEWABLE_INTERCONNECTION_COL`. Each vintage swaps it for the
+    ATB grid connection of its own investment year, at that year's capital charge rate.
+    Generators without the column keep ``capex``.
+
+    A generator that clustering merged from members with and without a ReEDS site
+    swaps only the share :data:`RENEWABLE_INTERCONNECTION_SHARE_COL` gives; the
+    rest of its capacity keeps the ATB grid connection.
+    """
+    if RENEWABLE_INTERCONNECTION_COL not in gens.columns:
+        return capex
+    interconnection = pd.to_numeric(gens[RENEWABLE_INTERCONNECTION_COL], errors="coerce")
+    share = (
+        pd.to_numeric(gens[RENEWABLE_INTERCONNECTION_SHARE_COL], errors="coerce")
+        if RENEWABLE_INTERCONNECTION_SHARE_COL in gens.columns
+        else pd.Series(np.nan, index=gens.index)
+    )
+    capex = capex.copy()
+    for carrier in set(gens.carrier[interconnection > 0]) & set(costs.index):
+        members = gens.index[(gens.carrier == carrier) & (interconnection > 0)]
+        capex.loc[members] = renewable_interconnection_capital_cost(
+            costs,
+            carrier,
+            interconnection.loc[members],
+            share=share.loc[members],
+        )
+    return capex
+
+
+def attach_storageunits(n, costs, elec_opts, investment_year, bus_multipliers=None):
     carriers = elec_opts["extendable_carriers"]["StorageUnit"]
     carriers = [k for k in carriers if "battery_storage" in k]
 
@@ -80,7 +196,7 @@ def attach_storageunits(n, costs, elec_opts, investment_year):
             bus=buses_i,
             carrier=carrier,
             p_nom_extendable=True,
-            capital_cost=costs.at[carrier, "annualized_capex_fom"],
+            capital_cost=regional_capital_cost(costs, carrier, buses_i, bus_multipliers),
             marginal_cost=0,  # costs.at[carrier, "marginal_cost"], # TODO: FIX THIS ISSUE IN BUILD_COST_DATA
             efficiency_store=costs.at[carrier, "efficiency"] ** roundtrip_correction,
             efficiency_dispatch=costs.at[carrier, "efficiency"] ** roundtrip_correction,
@@ -88,7 +204,7 @@ def attach_storageunits(n, costs, elec_opts, investment_year):
             cyclic_state_of_charge=True,
             cyclic_state_of_charge_per_period=True,  # pypsa v1 flipped this default to False
             build_year=investment_year,
-            lifetime=costs.at[carrier, "cost_recovery_period_years"],
+            lifetime=costs.at[carrier, "lifetime"],
         )
 
 
@@ -211,11 +327,54 @@ def copy_timeseries_for_suffix(
         n.generators_t[attr] = source.join(renamed)
 
 
+def apply_new_build_parameters(
+    n: pypsa.Network,
+    fleet: pd.DataFrame,
+    new_index: pd.Index,
+    costs: pd.DataFrame,
+) -> None:
+    """
+    Gives new units copied from an existing fleet the ATB efficiency and VOM.
+
+    ``new_index[i]`` is the unit copied from ``fleet.iloc[i]``. A new unit keeps
+    the fleet's fuel price per MWh_th, burnt at the ATB efficiency, so static
+    and time varying (dynamic fuel price) marginal costs are converted alike.
+    Units holding existing capacity, and carriers without an ATB heat rate
+    (renewables), keep the fleet's values.
+    """
+    new = pd.DataFrame(
+        {
+            "fleet_eff": fleet.efficiency.to_numpy(),
+            "fleet_vom": fleet.get("vom_cost", pd.Series(np.nan, index=fleet.index)).fillna(0).to_numpy(),
+            "atb_eff": fleet.carrier.map(costs.efficiency).to_numpy(),
+            "atb_vom": fleet.carrier.map(costs.opex_variable_per_mwh).to_numpy(),
+            "atb_heat_rate": fleet.carrier.map(costs.heat_rate_mmbtu_per_mwh).to_numpy(),
+        },
+        index=new_index,
+    )
+    new = new[(new.atb_heat_rate > 0) & (new.atb_eff > 0) & (n.generators.loc[new_index, "p_nom"] == 0)]
+    if new.empty:
+        return
+
+    # $/MWh_el of the fleet -> $/MWh_el of the new unit
+    mc = n.generators.loc[new.index, "marginal_cost"]
+    n.generators.loc[new.index, "marginal_cost"] = (mc - new.fleet_vom) * new.fleet_eff / new.atb_eff + new.atb_vom
+    n.generators.loc[new.index, "efficiency"] = new.atb_eff
+    n.generators.loc[new.index, "vom_cost"] = new.atb_vom
+
+    mc_t = n.generators_t.marginal_cost
+    cols = mc_t.columns.intersection(new.index)
+    if len(cols):
+        p = new.loc[cols]
+        mc_t[cols] = mc_t[cols].sub(p.fleet_vom).mul(p.fleet_eff).div(p.atb_eff).add(p.atb_vom)
+
+
 def split_retirement_gens(
     n: pypsa.Network,
     costs: pd.DataFrame,
     carriers: list[str] | None = None,
     economic: bool = True,
+    new_build_carriers: set[str] | None = None,
 ):
     """
     Seperates extendable conventional generators into existing and new
@@ -237,6 +396,11 @@ def split_retirement_gens(
     economic: bool
         If True, enable economic retirement, else only allow lifetime
         retirement for the new generators
+    new_build_carriers: set[str]
+        Carriers whose new capacity is offered at every bus by
+        attach_multihorizon_new_generators. Their plants are only renamed to
+        "existing" and get no expanding duplicate, which would be a second
+        way to build the same technology at the plant's bus.
     """
     retirement_mask = (
         n.generators["p_nom_extendable"]
@@ -281,32 +445,47 @@ def split_retirement_gens(
         "p_nom_extendable",
     ] = economic  # if economic retirement is true enable extendable
 
+    # time dependent factors added after as not all generators are time dependent
+    copy_timeseries_for_suffix(n, retirement_gens.index, "existing")
+
+    expanding = retirement_gens[~retirement_gens.carrier.isin(new_build_carriers or [])]
+    # plants without an expanding duplicate leave no generator under their old name
+    renamed_only = retirement_gens.index.difference(expanding.index)
+    for attr, series in n.generators_t.items():
+        orphaned = series.columns.intersection(renamed_only)
+        if not orphaned.empty:
+            n.generators_t[attr] = series.drop(columns=orphaned)
+    if expanding.empty:
+        return
+
     # Adding Expanding generators for the first investment period
     # There are generators that exist today and could expand
     # in the first time horizon
     n.add(
         "Generator",
-        retirement_gens.index,
-        carrier=retirement_gens.carrier,
-        bus=retirement_gens.bus,
+        expanding.index,
+        carrier=expanding.carrier,
+        bus=expanding.bus,
         p_nom_min=0,
         p_nom=0,
-        p_nom_max=retirement_gens.p_nom_max,
+        p_nom_max=expanding.p_nom_max,
         p_nom_extendable=True,
-        ramp_limit_up=retirement_gens.ramp_limit_up,
-        ramp_limit_down=retirement_gens.ramp_limit_down,
-        efficiency=retirement_gens.efficiency,
-        marginal_cost=retirement_gens.marginal_cost,
-        capital_cost=retirement_gens.capital_cost,
+        ramp_limit_up=expanding.ramp_limit_up,
+        ramp_limit_down=expanding.ramp_limit_down,
+        efficiency=expanding.efficiency,
+        marginal_cost=expanding.marginal_cost,
+        capital_cost=expanding.capital_cost,
         build_year=n.investment_periods[0],
-        lifetime=retirement_gens.carrier.map(costs.lifetime).fillna(np.inf),
-        p_min_pu=retirement_gens.p_min_pu,
-        p_max_pu=retirement_gens.p_max_pu,
-        land_region=retirement_gens.land_region,
+        lifetime=expanding.carrier.map(costs.lifetime).fillna(np.inf),
+        p_min_pu=expanding.p_min_pu,
+        p_max_pu=expanding.p_max_pu,
+        land_region=expanding.land_region,
     )
+    n.generators.loc[expanding.index, "vom_cost"] = expanding.get("vom_cost", np.nan)
+    # the new units reprice their vintages with the ReEDS regional costs
+    copy_capex_columns(n, expanding, expanding.index)
 
-    # time dependent factors added after as not all generators are time dependent
-    copy_timeseries_for_suffix(n, retirement_gens.index, "existing")
+    apply_new_build_parameters(n, expanding, expanding.index, costs)
 
 
 def attach_multihorizon_existing_generators(
@@ -314,6 +493,7 @@ def attach_multihorizon_existing_generators(
     costs: dict,
     gens: pd.DataFrame,
     investment_year: int,
+    bus_multipliers=None,
 ):
     """
     Adds multiple investment options for generators types that were already
@@ -337,6 +517,11 @@ def attach_multihorizon_existing_generators(
     if gens.empty or len(n.investment_periods) == 1:
         return
 
+    capital_cost = apply_renewable_interconnection_costs(
+        regional_capital_costs(costs, gens.carrier, gens.bus, bus_multipliers, gens.get(REGIONAL_MULTIPLIER_COL)),
+        costs,
+        gens,
+    )
     n.add(
         "Generator",
         gens.index,
@@ -353,14 +538,19 @@ def attach_multihorizon_existing_generators(
         marginal_cost=gens.marginal_cost,
         p_min_pu=gens.p_min_pu,
         p_max_pu=gens.p_max_pu,
-        capital_cost=gens.carrier.map(costs.annualized_capex_fom),
+        capital_cost=capital_cost.to_numpy(),
         build_year=investment_year,
-        lifetime=gens.carrier.map(costs.cost_recovery_period_years),
+        lifetime=gens.carrier.map(costs.lifetime),
         land_region=gens.land_region,
     )
+    vom = gens.get("vom_cost", pd.Series(np.nan, index=gens.index))
+    n.generators.loc[gens.index + f" {investment_year}", "vom_cost"] = vom.to_numpy()
+    copy_capex_columns(n, gens, gens.index + f" {investment_year}")
 
     # time dependent factors added after as not all generators are time dependent
     copy_timeseries_for_suffix(n, gens.index, investment_year)
+
+    apply_new_build_parameters(n, gens, gens.index + f" {investment_year}", costs)
 
 
 def attach_multihorizon_egs(
@@ -427,7 +617,33 @@ def attach_multihorizon_egs(
     )
 
 
-def attach_multihorizon_new_generators(n, costs, carriers, investment_year):
+def get_new_carriers(
+    extendable_carriers: list[str],
+    network_carriers: set[str],
+    site_carriers: set[str],
+    everywhere_carriers: set[str],
+) -> list[str]:
+    """
+    Return the extendable carriers to offer at every bus.
+
+    These are the extendable carriers with no generator in the network, plus
+    ``everywhere_carriers``, which are offered at every bus even when they
+    have existing plants. Carriers in ``site_carriers`` (renewables and EGS)
+    can only be built at resource sites with a profile. If ``add_electricity`` attached none of them, the footprint
+    has no site for them, so they are left out with a warning instead of being
+    added at every bus with ``p_max_pu = 1``.
+    """
+    missing = set(extendable_carriers) - network_carriers
+    no_sites = missing & site_carriers
+    if no_sites:
+        logger.warning(
+            f"Extendable carriers {sorted(no_sites)} have no resource sites in the network; "
+            "no new capacity of them is added.",
+        )
+    return sorted((missing - site_carriers) | everywhere_carriers)
+
+
+def attach_multihorizon_new_generators(n, costs, carriers, investment_year, bus_multipliers=None):
     """
     Attaches generators for carriers which did not previously exist in the
     network (CCS, H2, SMR, etc). These generators do not have spatially resolved
@@ -459,12 +675,9 @@ def attach_multihorizon_new_generators(n, costs, carriers, investment_year):
         p_max_pu_t = None
         if min_years and min_years.get(carrier, 0) > investment_year:
             continue
+        # the fleet of the carrier, where there is one (nuclear), sets availability and ramping
         existing_gens = n.generators[
-            (
-                (n.generators.carrier == carrier)
-                & ~n.generators.index.str.contains("existing")
-                & (n.generators.build_year <= n.investment_periods[0])
-            )
+            (n.generators.carrier == carrier) & (n.generators.build_year <= n.investment_periods[0])
         ].copy()
 
         if not existing_gens.empty:
@@ -478,7 +691,7 @@ def attach_multihorizon_new_generators(n, costs, carriers, investment_year):
             bus=buses_i,
             carrier=carrier,
             p_nom_extendable=True,
-            capital_cost=costs.at[carrier, "annualized_capex_fom"],
+            capital_cost=regional_capital_cost(costs, carrier, buses_i, bus_multipliers),
             marginal_cost=costs.at[carrier, "marginal_cost"],
             efficiency=costs.at[carrier, "efficiency"],
             build_year=investment_year,
@@ -487,51 +700,180 @@ def attach_multihorizon_new_generators(n, costs, carriers, investment_year):
             ramp_limit_up=existing_gens.ramp_limit_up.mean() or 1,
             ramp_limit_down=existing_gens.ramp_limit_down.mean() or 1,
         )
+        n.generators.loc[buses_i + f" {carrier}_{investment_year}", "vom_cost"] = costs.at[
+            carrier,
+            "opex_variable_per_mwh",
+        ]
 
 
-def apply_itc(n, itc_modifier, monitization_cost=0.1):
+def attach_retrofits(n: pypsa.Network, costs_dict: dict[int, pd.DataFrame], retrofit: dict) -> None:
     """
-    Applies investment tax credit to all extendable components in the network.
+    Lets existing gas plants be retrofitted to hydrogen turbines or carbon capture.
 
-    Arguments:
-    n: pypsa.Network,
-    itc_modifier: dict,
-        Dict of ITC modifiers for each carrier
+    ``retrofit`` is ``electricity: retrofit``. ``constants.RETROFITS`` maps each
+    technology there to the technology of the plants it is retrofitted from
+    (e.g. CCHT from CCGT).
+
+    For each enabled technology, every existing plant of its source technology
+    gets, in each investment period the plant is still active in, an extendable
+    retrofit generator at the plant's bus, with ``retrofit_from`` set to the plant.
+    The retrofit:
+
+    - has the plant's efficiency, times the ATB efficiency of the target over that
+      of the source technology;
+    - takes the ATB O&M of the target technology;
+    - runs for the configured ``lifetime``, and annualizes its overnight cost
+      (``retrofit_capex_per_kw``, see build_cost_data) over
+      ``min(lifetime, ATB cost recovery period of the target technology)``;
+    - burns the plant's fuel if it captures carbon, and hydrogen at the fuel
+      cost of the cost data if it is a hydrogen turbine.
+
+    The plant and its retrofits share the plant's fuel input
+    (``opts.retrofit.add_retrofit_constraints``). So the plant becomes extendable
+    down to zero at its fixed O&M. It may retire only with ``electricity:
+    retirement: economic``; otherwise it keeps its fuel input, as the plant or
+    retrofitted. Only existing plants are retrofitted.
     """
-    for carrier in itc_modifier.keys():
-        carrier_mask = n.generators["carrier"] == carrier
-        n.generators.loc[carrier_mask, "capital_cost"] *= 1 - ((1 - monitization_cost) * itc_modifier[carrier])
+    enabled = {target: options for target, options in retrofit.items() if options.get("enable", False)}
+    if not enabled:
+        return
+    # plants are still generators here in every model; add_sectors later converts
+    # them and their retrofits to links, keeping retrofit_from and retrofit_factor
+    plants = n.generators[
+        n.generators.carrier.isin({RETROFITS[target] for target in enabled}) & (n.generators.p_nom > 0)
+    ]
+    if plants.empty:
+        return
 
-        carrier_mask = n.storage_units["carrier"] == carrier
-        n.storage_units.loc[carrier_mask, "capital_cost"] *= 1 - ((1 - monitization_cost) * itc_modifier[carrier])
+    fixed = plants.index[~plants.p_nom_extendable]
+    fom = plants.loc[fixed, "carrier"].map(costs_dict[n.investment_periods[0]].opex_fixed_per_kw) * 1e3
+    n.generators.loc[fixed, "capital_cost"] = fom
+    n.generators.loc[plants.index, "p_nom_extendable"] = True
+    n.generators.loc[plants.index, "p_nom_min"] = 0
+    n.generators.loc[plants.index, "p_nom_max"] = plants.p_nom
+
+    add_missing_carriers(n, list(enabled))
+    plant_vom = plants.get("vom_cost", pd.Series(np.nan, index=plants.index)).fillna(0)
+    for year in n.investment_periods:
+        costs = costs_dict[year]
+        active = plants[(plants.build_year <= year) & (plants.build_year + plants.lifetime > year)]
+        for target, options in enabled.items():
+            source = RETROFITS[target]
+            fleet = active[active.carrier == source]
+            if fleet.empty:
+                continue
+            efficiency = fleet.efficiency * costs.at[target, "efficiency"] / costs.at[source, "efficiency"]
+            vom = costs.at[target, "opex_variable_per_mwh"]
+            if target in POWER_FUEL_CARRIERS:
+                fuel = (fleet.marginal_cost - plant_vom[fleet.index]) * fleet.efficiency
+            else:
+                fuel = costs.at[target, "fuel_cost_real_per_mwhth"]
+            # recovered over the retrofit's lifetime, at most the ATB cost recovery period
+            recovery = min(options["lifetime"], costs.at[target, "cost_recovery_period_years"])
+            annuity = calculate_annuity(recovery, costs.at[target, "wacc_real"])
+            names = fleet.index.str.replace(source, target, n=1).str.replace(" existing", "") + f" retrofit_{year}"
+            n.add(
+                "Generator",
+                names,
+                bus=fleet.bus.to_numpy(),
+                carrier=target,
+                p_nom_extendable=True,
+                p_nom_max=(fleet.p_nom * efficiency / fleet.efficiency).to_numpy(),
+                efficiency=efficiency.to_numpy(),
+                marginal_cost=(fuel / efficiency + vom).to_numpy(),
+                capital_cost=(
+                    annuity * costs.at[target, "retrofit_capex_per_kw"] + costs.at[target, "opex_fixed_per_kw"]
+                )
+                * 1e3,
+                build_year=year,
+                lifetime=options["lifetime"],
+                p_max_pu=fleet.p_max_pu.to_numpy(),
+                ramp_limit_up=fleet.ramp_limit_up.to_numpy(),
+                ramp_limit_down=fleet.ramp_limit_down.to_numpy(),
+                retrofit_from=fleet.index.to_numpy(),
+                retrofit_factor=1,  # of the plant's fuel input
+            )
+            n.generators.loc[names, "vom_cost"] = vom
+            logger.info(f"Added {len(names)} retrofits of existing {source} plants to {target} in {year}")
+
+            renamed = dict(zip(fleet.index, names))
+            p_max_pu = n.generators_t.p_max_pu.filter(items=fleet.index)
+            n.generators_t.p_max_pu = n.generators_t.p_max_pu.join(p_max_pu.rename(columns=renamed))
+            if target in POWER_FUEL_CARRIERS:
+                # USD/MWh_el of the plant -> USD/MWh_th of its fuel -> USD/MWh_el of the retrofit
+                mc = n.generators_t.marginal_cost.filter(items=fleet.index)
+                mc = mc.sub(plant_vom[mc.columns]).mul(fleet.efficiency[mc.columns]).div(efficiency[mc.columns])
+                n.generators_t.marginal_cost = n.generators_t.marginal_cost.join(mc.add(vom).rename(columns=renamed))
 
 
-def apply_ptc(n, ptc_modifier, costs):
+def apply_power_fuel_prices(n: pypsa.Network, costs_dict: dict[int, pd.DataFrame]) -> None:
     """
-    Applies production tax credit to all extendable components in the network.
+    Prices the fuel of plants, existing and new, at the fuel costs of each investment period.
 
-    Arguments:
-    n: pypsa.Network,
-    ptc_modifier: dict,
-        Dict of PTC modifiers for each carrier
+    A plant's marginal cost in a period becomes its VOM plus the fuel cost of its
+    carrier in that period's cost data (``fuel_cost_real_per_mwhth``, see
+    build_cost_data) over its efficiency: the AEO fuel cost of gas, coal and oil
+    plants, the ATB fuel cost of nuclear and biomass plants. This replaces the
+    plant level fuel costs of the existing fleet, which new units copied from it
+    also carry.
     """
+    plants = n.generators[n.generators.carrier.isin(POWER_FUEL_CARRIERS)]
+    if plants.empty:
+        return
 
-    def discount_ptc(ptc, r, financial_lifetime, credit_lifetime=10, monitization_cost_pct=0.1):
-        eff_ptc = (1 - monitization_cost_pct) * ptc
-        pv = eff_ptc * (1 - (1 + r) ** (-1 * credit_lifetime)) / r
-        crf = (r * (1 + r) ** financial_lifetime) / ((1 + r) ** financial_lifetime - 1)
-        return round(pv * crf, 2)
+    vom = plants.get("vom_cost", pd.Series(np.nan, index=plants.index))
+    vom = vom.fillna(plants.carrier.map(costs_dict[n.investment_periods[0]].opex_variable_per_mwh)).fillna(0)
 
-    for carrier in ptc_modifier.keys():
-        ptc = ptc_modifier[carrier]
-        discounted_ptc = discount_ptc(ptc, costs.at[carrier, "wacc_real"], costs.at[carrier, "lifetime"])
-        mask = (n.generators["carrier"] == carrier) & n.generators.p_nom_extendable
-        for build_year in n.investment_periods:
-            mask_by = (n.generators.build_year == build_year) & mask
-            mc = n.get_switchable_as_dense("Generator", "marginal_cost").loc[:, mask_by]
-            mc.loc[build_year:, :] -= discounted_ptc
-            n.generators_t.marginal_cost.loc[:, mask_by] = mc
-            n.generators.loc[mask_by, "marginal_cost"] -= discounted_ptc
+    # USD/MWh_th of each carrier's fuel in each period -> each plant in each snapshot -> USD/MWh_el
+    fuel_cost = pd.DataFrame({period: costs.fuel_cost_real_per_mwhth for period, costs in costs_dict.items()}).T
+    price = fuel_cost.loc[n.snapshots.get_level_values("period"), plants.carrier]
+    price = price.set_axis(n.snapshots).set_axis(plants.index, axis=1)
+    marginal_cost = price.div(plants.efficiency).add(vom)
+
+    n.generators_t.marginal_cost = pd.concat(
+        [n.generators_t.marginal_cost.drop(columns=plants.index, errors="ignore"), marginal_cost],
+        axis=1,
+    )
+    n.generators.loc[plants.index, "marginal_cost"] = marginal_cost.iloc[0]
+    logger.info(f"Priced the fuel of {len(plants)} plants at the fuel costs of the cost data")
+
+
+def apply_ptc(n: pypsa.Network, costs_dict: dict[int, pd.DataFrame]) -> None:
+    """
+    Take the levelized production tax credit off the marginal cost of new builds.
+
+    Each vintage claims the credit of its build year, ``ptc_per_mwh`` of that year's
+    costs: the ATB value of the selected case or the ``costs: ptc_modifier`` override
+    (``tax_credits.resolve_tax_credits``), zero where none is granted. The
+    credit is levelized over the cost recovery period like the capex it offsets, so
+    it applies in every period the vintage operates (a vintage does not operate
+    before its build year). Generators that are not extendable (the existing fleet)
+    get none.
+    """
+    for build_year, costs in costs_dict.items():
+        if "ptc_per_mwh" not in costs.columns:
+            continue
+        ptc = costs["ptc_per_mwh"][costs["ptc_per_mwh"] > 0]
+        mask = (
+            n.generators.p_nom_extendable
+            & (n.generators.build_year == build_year)
+            & n.generators.carrier.isin(ptc.index)
+        )
+        if not mask.any():
+            continue
+        credit = n.generators.loc[mask, "carrier"].map(ptc)
+        n.generators.loc[credit.index, "marginal_cost"] -= credit
+
+        varying = credit.index.intersection(n.generators_t.marginal_cost.columns)
+        if not varying.empty:
+            marginal_cost = n.generators_t.marginal_cost.copy()
+            marginal_cost[varying] = marginal_cost[varying].sub(credit[varying], axis=1)
+            n.generators_t.marginal_cost = marginal_cost
+
+        claimed = ptc[ptc.index.isin(n.generators.loc[mask, "carrier"])]
+        logger.info(
+            f"PTC of {build_year} builds: " + ", ".join(f"{c} {v:.2f} USD/MWh" for c, v in claimed.items()),
+        )
 
 
 def apply_max_annual_growth_rate(n, max_growth):
@@ -701,6 +1043,48 @@ def add_demand_response(
     )
 
 
+@functools.cache
+def pypsa_renames_non_bus_components() -> bool:
+    """
+    Whether pypsa's rename_component_names can rename components other than buses.
+
+    Up to and including pypsa 1.4.0, renaming e.g. a link renames it and its time series, then raises a KeyError
+    while updating the references to it, because it looks for "link0", "link1", ... columns in every other component
+    (PyPSA/PyPSA#2057). PyPSA/PyPSA#2058 fixed this after 1.4.0, but no release includes the fix yet, so rather than
+    guess the version it will ship in, this tries a rename on a tiny network.
+    """
+    n = pypsa.Network()
+    n.add("Bus", ["bus0", "bus1"])
+    n.add("Link", "link", bus0="bus0", bus1="bus1")
+    try:
+        n.rename_component_names("Link", link="renamed")
+    except KeyError:
+        return False
+    return n.links.index.tolist() == ["renamed"]
+
+
+def rename_components(n: pypsa.Network, component: str, names: dict[str, str]) -> None:
+    """
+    Renames components, along with their time series and the references to them in other components.
+
+    Uses pypsa's rename_component_names wherever it works: always for buses, and for every other component once pypsa
+    includes PyPSA/PyPSA#2058 (see pypsa_renames_non_bus_components). With older pypsa versions, this renames the
+    component and its time series itself, which leaves no stale references for the generators and links renamed in
+    this module, since nothing refers to them by name.
+
+    TODO: once the pinned pypsa includes PyPSA/PyPSA#2058, call n.rename_component_names(component, **names) at the
+    call sites and drop this helper and pypsa_renames_non_bus_components.
+    """
+    if component == "Bus" or pypsa_renames_non_bus_components():
+        n.rename_component_names(component, **names)
+        return
+
+    c = n.components[component]
+    c.static = c.static.rename(index=names)
+    for attr, df in c.dynamic.items():
+        c.dynamic[attr] = df.rename(columns=names)
+
+
 def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs: pd.DataFrame, sector: bool):
     """Adds node level CO2 (underground) storage."""
     # get node level CO2 (underground) storage potential and cost from CSV file
@@ -734,112 +1118,80 @@ def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs:
         carrier="co2",
     )
 
-    # add carrier to represent CC only (i.e. without S)
-    carriers = n.carriers.query("Carrier.str.endswith('CCS')")
-    if not carriers.empty:
-        n.add(
-            "Carrier",
-            carriers.index.str.replace("CCS", "CC", regex=True),
-            color=carriers["color"],
-            nice_name=carriers["nice_name"].str.replace("Ccs", "Cc", regex=True),
-        )
-
     # get CO2 intensity for gas and coal
     gas_co2_intensity = costs.loc["gas"]["co2_emissions"]
     coal_co2_intensity = costs.loc["coal"]["co2_emissions"]
 
     if sector:
-        links = n.links.index.str.contains("CCS")
-        if links.any():  # found links equipped with CCS
-            # specify links' bus4 to point to their respective CO2 capture buses
-            n.links.loc[links, "bus4"] = co2_storage.index + " co2 capture"
+        links = n.links.index[n.links.index.str.contains("CCS")]
+        if not links.empty:  # found links equipped with CCS
+            # specify links' bus4 to point to the CO2 capture bus of their node (e.g. "p9 co2 capture"),
+            # registering the port with pypsa first so that links added later leave it unconnected
+            n.add("Link", [], bus0=[], bus1=[], bus4=[])
+            n.links.loc[links, "bus4"] = n.links.loc[links, "bus1"] + " co2 capture"
 
-            # calculate efficiencies
+            # calculate efficiencies, per MWh of fuel the links draw (CO2 of the fuel burnt, emitted or captured)
             efficiency2 = []  # to node or state atmosphere bus (e.g. "p9 pwr atmosphere", "CA pwr atmosphere")
             efficiency4 = []  # to node co2 capture bus (e.g. "p9 co2 capture")
-            for index in n.links.loc[links].index:
-                link_efficiency = n.links.loc[index]["efficiency"]
+            for index in links:
+                if "biomass" in index:  # BECCS: the CO2 captured is removed from the atmosphere
+                    efficiency2.append(-BECCS_CO2_REMOVAL)
+                    efficiency4.append(BECCS_CO2_REMOVAL)
+                    continue
                 if "CCGT" in index:
-                    efficiency = 1 / link_efficiency * gas_co2_intensity
+                    efficiency = gas_co2_intensity
                 elif "coal" in index:
-                    efficiency = 1 / link_efficiency * coal_co2_intensity
+                    efficiency = coal_co2_intensity
                 else:
                     logger.warning(
                         f"Assuming a CO2 intensity equal to 1 given that link '{index}' is not powered by gas or coal",
                     )
-                    efficiency = 1 / link_efficiency * 1
-                cc_level = (
-                    int(index.split("-")[1].split("CC")[0]) / 100
-                )  # extract CC level from index (e.g. index "p1 CCGT-95CCS_2030" returns 0.95)
-                efficiency2.append(efficiency * (1 - cc_level) / cc_level)
-                efficiency4.append(efficiency)
+                    efficiency = 1
+                cc_level = ccs_capture_rate(index)  # e.g. 0.95 for "p1 CCGT-95CCS_2030"
+                efficiency2.append(efficiency * (1 - cc_level))
+                efficiency4.append(efficiency * cc_level)
 
             # set links' bus2 and bus4 efficiencies
             n.links.loc[links, "efficiency2"] = efficiency2
             n.links.loc[links, "efficiency4"] = efficiency4
-
-            # remove storage cost from links' capital cost (given that they do not require technology to store CO2 anymore as this is done underground)
-            n.links.loc[links, "capital_cost"] *= (
-                0.95  # TODO: replace with a concrete storage cost (reducing 5% capital cost for the time being)
-            )
-
-            # replace substring "CCS" with just "CC" in links' names and carriers
-            n.links.loc[links, "carrier"] = n.links.loc[links].carrier.str.replace("CCS", "CC", regex=True)
-            n.links.index = n.links.index.str.replace("CCS", "CC", regex=True)
+            # other links have no fourth output
+            n.links["bus4"] = n.links.bus4.fillna("")
+            n.links["efficiency4"] = n.links.efficiency4.fillna(0)
 
     else:  # sector-less
-        generators = n.generators.index.str.contains("CCS")
-        if generators.any():  # found generators equipped with CCS
-            # remove storage cost from generators' capital cost (given that they do not require technology to store CO2 anymore as this is done underground)
-            n.generators.loc[generators, "capital_cost"] *= (
-                0.95  # TODO: replace with a concrete storage cost (reducing 5% capital cost for the time being)
-            )
-
-            # replace "CCS" with "CC" in generators' indexes/carriers description
-            n.generators.loc[generators, "carrier"] = n.generators.loc[generators].carrier.str.replace(
-                "CCS",
-                "CC",
-                regex=True,
-            )
-            n.generators.index = n.generators.index.str.replace("CCS", "CC", regex=True)
+        generators = n.generators.index[n.generators.index.str.contains("CCS")]
+        if not generators.empty:  # found generators equipped with CCS
+            # the plants keep their CCS name and carrier, so that carrier-keyed policies still apply, and
+            # their capital cost, which excludes CO2 transport and storage (charged by the storage store)
+            indexes = generators
+            nodes = n.generators.loc[indexes, "bus"]  # node level electricity buses (e.g. "p9")
 
             # add buses to represent node level electricity CC generator
-            indexes = n.generators.loc[generators].index
             n.add(
                 "Bus",
                 indexes,
-                carrier=n.generators.loc[generators].carrier,
+                carrier=n.generators.loc[indexes].carrier,
             )
 
             # add buses to represent node level emitted CO2 by different processes
             granularity = config["dac"]["granularity"]
             if granularity == "nation":
-                buses_atmosphere_unique = ["atmosphere"]
-                buses_atmosphere = buses_atmosphere_unique
-            else:
-                if config["model_topology"]["transmission_network"] == "reeds":
-                    elements = 1
-                else:  # TAMU
-                    elements = 2
-                if granularity == "state":
-                    buses = n.buses[["x", "y"]].query("x != 0 and y != 0").copy()
-                    buses["geometry"] = buses.apply(lambda x: Point(x.x, x.y), axis=1)
-                    buses_gdf = gpd.GeoDataFrame(buses, crs="EPSG:4269")
-                    states_gdf = gpd.GeoDataFrame(
-                        gpd.read_file(snakemake.input.county_shapes).dissolve("STUSPS")["geometry"],
-                    )
-                    buses_projected = buses_gdf.to_crs("EPSG:3857")
-                    states_projected = states_gdf.to_crs("EPSG:3857")
-                    states = gpd.sjoin_nearest(buses_projected, states_projected, how="left")["STUSPS"]
-                    buses_atmosphere_unique = states.unique() + " atmosphere"
-                    buses_atmosphere = [
-                        "{} atmosphere".format(states.loc[" ".join(index.split(" ")[:elements])]) for index in indexes
-                    ]
-                else:  # node
-                    buses_atmosphere_unique = [
-                        "{} atmosphere".format(" ".join(index.split(" ")[:elements])) for index in indexes
-                    ]
-                    buses_atmosphere = buses_atmosphere_unique
+                buses_atmosphere = pd.Series("atmosphere", index=indexes)
+            elif granularity == "state":
+                buses = n.buses[["x", "y"]].query("x != 0 and y != 0").copy()
+                buses["geometry"] = buses.apply(lambda x: Point(x.x, x.y), axis=1)
+                buses_gdf = gpd.GeoDataFrame(buses, crs="EPSG:4269")
+                states_gdf = gpd.GeoDataFrame(
+                    gpd.read_file(snakemake.input.county_shapes).dissolve("STUSPS")["geometry"],
+                )
+                buses_projected = buses_gdf.to_crs("EPSG:3857")
+                states_projected = states_gdf.to_crs("EPSG:3857")
+                states = gpd.sjoin_nearest(buses_projected, states_projected, how="left")["STUSPS"]
+                buses_atmosphere = nodes.map(states) + " atmosphere"
+            else:  # node
+                buses_atmosphere = nodes + " atmosphere"
+            # one atmosphere bus per node, state or nation, however many CC generators vent to it
+            buses_atmosphere_unique = buses_atmosphere.unique()
 
             # add buses to represent (air) atmosphere where CO2 emissions are sent to
             n.add(
@@ -848,21 +1200,27 @@ def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs:
                 carrier="co2",
             )
 
-            # add stores to represent (air) atmosphere where CO2 emissions are stored
+            # add stores to represent (air) atmosphere where CO2 emissions are stored,
+            # counted per investment period (as the regional co2 limits read them)
             n.add(
                 "Store",
                 buses_atmosphere_unique,
                 bus=buses_atmosphere_unique,
                 e_nom_extendable=True,
                 e_min_pu=-1,
+                e_initial_per_period=True,
                 carrier="co2",
             )
 
-            # calculate efficiencies
+            # calculate efficiencies, per MWh of electricity (CO2 of the fuel burnt, emitted or captured)
             efficiency2 = []  # to node or state atmosphere bus (e.g. "p9 atmosphere", "CA atmosphere")
             efficiency3 = []  # to node co2 capture bus (e.g. "p9 co2 capture")
             for index in indexes:
                 generator_efficiency = n.generators.loc[index]["efficiency"]
+                if "biomass" in index:  # BECCS: the CO2 captured is removed from the atmosphere
+                    efficiency2.append(-BECCS_CO2_REMOVAL / generator_efficiency)
+                    efficiency3.append(BECCS_CO2_REMOVAL / generator_efficiency)
+                    continue
                 if "CCGT" in index:
                     efficiency = 1 / generator_efficiency * gas_co2_intensity
                 elif "coal" in index:
@@ -872,38 +1230,36 @@ def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs:
                         f"Assuming a CO2 intensity equal to 1 given that generator '{index}' is not powered by gas or coal",
                     )
                     efficiency = 1 / generator_efficiency * 1
-                cc_level = (
-                    int(index.split("-")[1].split("CC")[0]) / 100
-                )  # extract CC level from index (e.g. index "p1 CCGT-95CCS_2030" returns 0.95)
-                efficiency2.append(efficiency)
-                efficiency3.append(efficiency * (1 - cc_level) / cc_level)
+                cc_level = ccs_capture_rate(index)  # e.g. 0.95 for "p1 CCGT-95CCS_2030"
+                efficiency2.append(efficiency * (1 - cc_level))
+                efficiency3.append(efficiency * cc_level)
 
             # add links to represent sending electricity (in MW) to the electricity bus (e.g. "p9" if ReEDS or "p100 0" if TAMU) as well as sending emitted CO2 (by the generator) to both the atmosphere bus and the co2 capture bus
             n.add(
                 "Link",
                 indexes,
                 bus0=indexes,
-                bus1=n.generators.loc[generators]["bus"],
+                bus1=nodes,
                 bus2=buses_atmosphere,
-                bus3=co2_storage.index + " co2 capture",
+                bus3=nodes + " co2 capture",
                 efficiency=1,
                 efficiency2=efficiency2,
                 efficiency3=efficiency3,
                 p_nom_extendable=True,
                 capital_cost=0,
                 marginal_cost=0,
-                carrier=n.generators.loc[generators].carrier,
+                carrier=n.generators.loc[indexes].carrier,
             )
 
             # (re-)attach generators to new buses (that represent node level CC generator)
-            n.generators.loc[generators, "bus"] = indexes
+            n.generators.loc[indexes, "bus"] = indexes
 
 
 def add_co2_network(n: pypsa.Network, config: dict):
     """Adds CO2 (transportation) network."""
     # get electricity connections
     if config["model_topology"]["transmission_network"] == "reeds":
-        connections = n.links.query("carrier == 'AC' and not Link.str.endswith('exp')")
+        connections = n.links[(n.links.carrier == "AC") & ~n.links.index.str.endswith("exp")]
     else:  # TAMU
         connections = n.lines
 
@@ -1070,11 +1426,17 @@ def add_dac(n: pypsa.Network, config: dict, sector: bool):
         n.links.loc[links.index, "bus2"] = buses_atmosphere_all
 
     else:  # sector-less
-        # set buses needed to create DAC links properly afterwards
-        buses_atmosphere = n.links.query("bus2.str.endswith('atmosphere')")["bus2"].values
-        buses_co2_capture = n.buses.query("Bus.str.endswith(' co2 capture')").index
-        buses_ac = buses_co2_capture.str.replace(" co2 capture", "")
-        links_dac = buses_co2_capture.str.replace(" co2 capture", " dac")
+        # set buses needed to create DAC links properly afterwards: one DAC per node with a CC generator, taking
+        # CO2 from the atmosphere bus the generator vents to and sending it to the node's co2 capture bus
+        cc_links = n.links[n.links.bus2.str.endswith("atmosphere") & n.links.bus3.str.endswith(" co2 capture")]
+        cc_links = cc_links.drop_duplicates(subset="bus1")
+        if cc_links.empty:
+            logger.warning("Not adding DAC capabilities given that no CC generator vents to an atmosphere bus")
+            return
+        buses_atmosphere = cc_links.bus2.values
+        buses_co2_capture = cc_links.bus3.values
+        buses_ac = cc_links.bus1.values
+        links_dac = cc_links.bus1.values + " dac"
 
     # add carrier to represent DAC
     n.add(
@@ -1119,21 +1481,28 @@ def main(snakemake) -> None:
         n.investment_periods[i]: load_costs(
             snakemake.input.tech_costs[i],
             snakemake.params.costs,
+            year=n.investment_periods[i],
         )
         for i in range(len(n.investment_periods))
     }
+    check_tax_credit_years(snakemake.params.costs, n.investment_periods)
 
     if any("PHS" in s for s in elec_config["extendable_carriers"]["StorageUnit"]):
         attach_phs_storageunits(n, elec_config, costs_dict[n.investment_periods[0]])
 
-    if snakemake.params.retirement == "economic":
-        economic_retirement_gens = set(elec_config.get("conventional_carriers", None))
-        split_retirement_gens(
-            n,
-            costs_dict[n.investment_periods[0]],
-            economic_retirement_gens,
-            economic=True,
-        )
+    # Nuclear can be built at any bus (attach_multihorizon_new_generators), so
+    # its existing plants get no expanding unit of their own
+    everywhere_carriers = {"nuclear"} & set(elec_config["extendable_carriers"].get("Generator", []))
+
+    # Split conventional generators so expansion is a new unit; with technical
+    # retirement the existing part is fixed and retires on its lifetime
+    split_retirement_gens(
+        n,
+        costs_dict[n.investment_periods[0]],
+        set(elec_config.get("conventional_carriers", None)),
+        economic=snakemake.params.retirement == "economic",
+        new_build_carriers=everywhere_carriers,
+    )
     # Split renewable generators from the first investement period to support lifetime retirement
     split_retirement_gens(
         n,
@@ -1156,24 +1525,34 @@ def main(snakemake) -> None:
     egs_gens = n.generators[n.generators["p_nom_extendable"]]
     egs_gens = egs_gens.loc[egs_gens["carrier"].str.contains("EGS")]
 
-    new_carriers = list(
-        set(elec_config["extendable_carriers"].get("Generator", [])) - set(n.generators.carrier.unique())
-        | set(
-            ["nuclear"] if "nuclear" in elec_config["extendable_carriers"].get("Generator", []) else [],
-        ),
+    new_carriers = get_new_carriers(
+        elec_config["extendable_carriers"].get("Generator", []),
+        set(n.generators.carrier.unique()),
+        set(elec_config["renewable_carriers"]) | set(VRE_PROFILE_CARRIERS) | {"EGS"},
+        everywhere_carriers,
+    )
+
+    # ReEDS county overnight-capex multipliers for new builds (None when disabled,
+    # which leaves every capital cost at its uniform national value)
+    bus_multipliers = build_bus_multipliers(
+        n,
+        snakemake.params.costs.get("regional_multipliers"),
+        snakemake.input.get("reg_cap_cost_diff"),
+        snakemake.input.get("county_shapes"),
     )
 
     for investment_year in n.investment_periods:
         costs = costs_dict[investment_year]
-        attach_storageunits(n, costs, elec_config, investment_year)
+        attach_storageunits(n, costs, elec_config, investment_year, bus_multipliers=bus_multipliers)
         attach_multihorizon_existing_generators(
             n,
             costs,
             multi_horizon_gens,
             investment_year,
+            bus_multipliers=bus_multipliers,
         )
         attach_multihorizon_egs(n, costs, costs_dict, egs_gens, investment_year)
-        attach_multihorizon_new_generators(n, costs, new_carriers, investment_year)
+        attach_multihorizon_new_generators(n, costs, new_carriers, investment_year, bus_multipliers=bus_multipliers)
 
     if not multi_horizon_gens.empty and not len(n.investment_periods) == 1:
         # Remove duplicate generators from first investment period,
@@ -1187,8 +1566,15 @@ def main(snakemake) -> None:
         # and compound across periods.
         n.remove("Generator", egs_gens.index)
 
-    apply_itc(n, snakemake.config["costs"]["itc_modifier"])
-    apply_ptc(n, snakemake.config["costs"]["ptc_modifier"], costs)
+    attach_retrofits(n, costs_dict, elec_config.get("retrofit", {}))
+
+    # gas, coal and oil plants pay the AEO fuel costs, nuclear and biomass plants the ATB
+    # fuel costs, unless dynamic fuel prices are enabled
+    if not snakemake.config["conventional"]["dynamic_fuel_price"].get("enable", False):
+        apply_power_fuel_prices(n, costs_dict)
+
+    # The ITC is in the capital costs already (capital charge rate, load_costs)
+    apply_ptc(n, costs_dict)
     apply_max_annual_growth_rate(n, snakemake.config["costs"]["max_growth"])
     add_nice_carrier_names(n, snakemake.config)
     add_co2_emissions(n, costs_dict[n.investment_periods[0]], n.carriers.index)
@@ -1275,6 +1661,7 @@ def main(snakemake) -> None:
             zone_col,
         )
 
+    # sector coupled models add CO2 storage, transport and DAC in add_sectors
     if snakemake.config["scenario"]["sector"] == "E":
         co2_storage = snakemake.config.get("co2", {}).get("storage", False)
         co2_network_enable = snakemake.config.get("co2", {}).get("network", {}).get("enable", False)

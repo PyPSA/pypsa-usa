@@ -3,29 +3,45 @@
 This module will add a state level copperplate natural gas network to the model.
 Specifically, it will do the following
 
-- Creates capacity constrained pipelines between state gas buses (links)
-- Creates capacity constraind natural gas processing facilites (generators)
-- Creates capacity and energy constrainted underground gas storage facilities
+- Creates capacity constrained pipelines between state gas buses (links), losing
+  compressor fuel and leakage with distance
+- Creates capacity constraind natural gas processing facilites (generators),
+  losing plant liquids and lease and plant fuel between wellhead and pipeline
+- Creates capacity and energy constrainted underground gas storage facilities,
+  losing compressor fuel on injection
 - Creates energy constrained linepack storage (storage units)
 - Creates capacity constrained pipelines to states neighbouring the interconnect
 - Creates capacity and energy constrained import/exports to international connections
 - Adds import/export historical natural gas prices
+- Adds AEO2026 projected supply prices as the gas production marginal cost
 """
 
 import logging
 import math
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from math import pi
 from typing import Any
 
+import duckdb
 import eia
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
 import yaml
-from constants import CODE_2_STATE, EMPTY_STATES, NG_MWH_2_MMCF, STATE_2_CODE, STATES_INTERCONNECT_MAPPER
+from _helpers import get_gas_economic_retirement
+from constants import (
+    CODE_2_STATE,
+    EMPTY_STATES,
+    NG_MWH_2_MMCF,
+    NG_STORAGE_CHARGE_DISCHARGE_RATIO,
+    STATE_2_CODE,
+    STATES_INTERCONNECT_MAPPER,
+    NG_Dol_MMBTU_2_MWH,
+)
+from money import deflator, parse_unit_year
 from pypsa import Network
 
 logger = logging.getLogger(__name__)
@@ -37,7 +53,8 @@ logger = logging.getLogger(__name__)
 
 # for converting everthing into MWh_th
 MWH_2_MMCF = NG_MWH_2_MMCF
-KJ_2_MWH = (1 / 1000) * (1 / 3600)
+
+STORAGE_AGGREGATIONS = ("state", "formation")
 
 ###
 # Geolocation of Assets class
@@ -250,60 +267,94 @@ class GasBuses(GasData):
 
 
 class GasStorage(GasData):
-    """Creator for underground storage."""
+    """
+    Creator for underground storage.
 
-    def __init__(self, year: int, interconnect: str, api: str) -> None:
-        self.api = api
+    Capacities are the reservoir level design values in the latest month of the
+    EIA-191 monthly underground gas storage report (PUDL
+    ``core_eia191__monthly_gas_storage``): total field capacity, working gas
+    capacity and maximum daily delivery. The store spans the total field capacity
+    with the cushion above working gas capacity as its minimum level. Active
+    reservoirs are summed per state, or per state and formation (depleted field,
+    aquifer, salt dome) with ``aggregation="formation"``.
+    """
+
+    def __init__(self, year: int, interconnect: str, pudl_path: str, aggregation: str = "state") -> None:
+        if aggregation not in STORAGE_AGGREGATIONS:
+            raise ValueError(
+                f"Gas storage aggregation must be one of {STORAGE_AGGREGATIONS}; received '{aggregation}'.",
+            )
+        self.pudl_path = pudl_path
+        self.aggregation = aggregation
         super().__init__(year, interconnect)
 
-    def read_data(self):
-        """Read in data from EIA API."""
-        base = eia.Storage("gas", "base", self.year, self.api).get_data()
-        base["storage_type"] = "base_capacity"
-        total = eia.Storage("gas", "total", self.year, self.api).get_data()
-        total["storage_type"] = "total_capacity"
-        working = eia.Storage("gas", "working", self.year, self.api).get_data()
-        working["storage_type"] = "working_capacity"
+    def read_data(self) -> pd.DataFrame:
+        """Read in EIA-191 reservoir data from PUDL."""
+        duckdb.query("INSTALL httpfs;")
+        return duckdb.query(
+            f"""
+            SELECT storage_field_id_eia, report_date, state, field_type, operational_status,
+                base_gas_mcf, working_gas_capacity_mcf, total_field_capacity_mcf, maximum_daily_delivery_mcf
+            FROM read_parquet('{self.pudl_path}/core_eia191__monthly_gas_storage.parquet')
+            """,
+        ).to_df()
 
-        final = pd.concat([base, total, working])
-        final["value"] = pd.to_numeric(final.value)
-        return final
-
-    def format_data(self, data: pd.DataFrame):
+    def format_data(self, data: pd.DataFrame) -> pd.DataFrame:
         """Format storage data."""
         df = data.copy()
-        df["value"] = df.value * MWH_2_MMCF
-        df = (
-            df.reset_index()
-            .drop(columns=["period", "series-description", "units"])  # units in MWh_th
-            .groupby(["state", "storage_type"])
-            .mean()  # get average yearly capacity
-            .reset_index()
-            .rename(columns={"value": "capacity"})
-            .pivot(columns="storage_type", index="state")
-        )
-        df.columns = df.columns.droplevel(0)
-        df.columns.name = ""
-        df = df.reset_index()
-        df = df.rename(
-            columns={
-                "base_capacity": "MIN_CAPACITY_MWH",
-                "total_capacity": "MAX_CAPACITY_MWH",
-                "working_capacity": "WORKING_CAPACITY_MWH",
-                "state": "STATE",
+        df["report_date"] = pd.to_datetime(df.report_date)
+
+        # use the latest month of the report; reservoir IDs change with ownership, so a
+        # reservoir whose last report is older is mostly reported again under a new ID
+        latest = df.report_date.max()
+        logger.info(f"Gas storage capacities from the EIA-191 report of {latest:%Y-%m}")
+        df = df[(df.report_date == latest) & (df.operational_status.str.lower() == "active")]
+
+        # total field and working gas capacity are design values, so the minimum level
+        # is the cushion they imply. Base gas is an end-of-month volume, not additive
+        # with the two, and only fills a missing capacity
+        total = df.total_field_capacity_mcf.fillna(df.base_gas_mcf + df.working_gas_capacity_mcf)
+        working = df.working_gas_capacity_mcf.fillna(total - df.base_gas_mcf)
+
+        mwh_per_mcf = MWH_2_MMCF / 1000
+        df = pd.DataFrame(
+            {
+                "STATE": df.state,
+                "FORMATION": df.field_type.str.lower().str.replace(" ", "-"),
+                "MAX_CAPACITY_MWH": total * mwh_per_mcf,
+                "MIN_CAPACITY_MWH": (total - working).clip(lower=0) * mwh_per_mcf,
+                "WORKING_CAPACITY_MWH": working * mwh_per_mcf,
+                "DISCHARGE_MW": df.maximum_daily_delivery_mcf * mwh_per_mcf / 24,
             },
         )
+        df["CHARGE_MW"] = df.DISCHARGE_MW * NG_STORAGE_CHARGE_DISCHARGE_RATIO
+
+        # the working gas and withdrawal of each formation, whose shares weigh the
+        # costs of retrofitting the storage to hydrogen
+        formations = sorted(df.FORMATION.dropna().unique())
+        for formation in formations:
+            in_formation = df.FORMATION == formation
+            df[f"WORKING_{formation}"] = df.WORKING_CAPACITY_MWH.where(in_formation, 0)
+            df[f"WITHDRAWAL_{formation}"] = df.DISCHARGE_MW.where(in_formation, 0)
+
+        by = ["STATE", "FORMATION"] if self.aggregation == "formation" else ["STATE"]
+        df = df.groupby(by).sum(numeric_only=True).reset_index()
+        for formation in formations:
+            df[f"working_share_{formation}"] = (df.pop(f"WORKING_{formation}") / df.WORKING_CAPACITY_MWH).fillna(0)
+            df[f"withdrawal_share_{formation}"] = (df.pop(f"WITHDRAWAL_{formation}") / df.DISCHARGE_MW).fillna(0)
+        df = df[df.MAX_CAPACITY_MWH > 0]
+        df["NAME"] = df[by].agg(" ".join, axis=1)
+
         # REVIST THIS
         # start storage a 2/3 full
         df["e_initial"] = df.MIN_CAPACITY_MWH + (df.MAX_CAPACITY_MWH - df.MIN_CAPACITY_MWH).div(1.5)
 
-        return self.filter_on_interconnect(df, ["U.S."])
+        return self.filter_on_interconnect(df)
 
     def build_infrastructure(self, n: pypsa.Network, **kwargs):
         """Add pypsa components to network."""
         df = self.filter_on_state(n, self.data)
-        df.index = df.STATE
-        df["state_name"] = df.index.map(self.state_2_name)
+        df.index = df.NAME
 
         if "gas storage" not in n.carriers.index:
             n.add("Carrier", "gas storage", color="#d35050", nice_name="Gas Storage")
@@ -315,18 +366,22 @@ class GasStorage(GasData):
             carrier="gas storage",
             unit="MWh_th",
             interconnect=self.interconnect,
-            country=df.index,
+            country=df.STATE,
         )
 
         cyclic_storage = kwargs.get("cyclic_storage", True)
+        # a storage that may retire has every capacity optimised between zero and the existing one
+        retire = kwargs["economic_retirement"]
         n.add(
             "Store",
             name=df.index,
             suffix=" gas storage",
             bus=df.index + " gas storage",
             carrier="gas storage",
-            e_nom_extendable=False,
+            e_nom_extendable=retire,
             e_nom=df.MAX_CAPACITY_MWH,
+            e_nom_min=0,
+            e_nom_max=df.MAX_CAPACITY_MWH,
             e_cyclic=cyclic_storage,
             e_cyclic_per_period=cyclic_storage,  # pypsa v1 flipped this default to False
             e_min_pu=df.MIN_CAPACITY_MWH / df.MAX_CAPACITY_MWH,
@@ -335,22 +390,32 @@ class GasStorage(GasData):
             marginal_cost=0,  # to update
             lifetime=np.inf,
             build_year=n.investment_periods[0],
+            # the geology, for retrofitting the storage to hydrogen
+            **({"formation": df.FORMATION} if "FORMATION" in df else {}),
+            **{column: df[column] for column in df.columns if "_share_" in column},
         )
 
         # must do two links, rather than a bidirectional one, to constrain charge limits
-        # Right now, chanrge limits are set at being able to drain the reservoir
-        # over one full month
+        # discharge is the maximum daily delivery; charge is a share of it
+        # injection loses a share of the gas, mostly burned by gas-fired compressors.
+        # The injection compressors carry the fixed O&M of the storage facility
+        injection_loss = kwargs["injection_loss"]
+        compressor_fom = kwargs["compressor_fom"]
         n.add(
             "Link",
             name=df.index,
             suffix=" charge gas storage",
             carrier="gas storage",
-            bus0=df.index + " gas",
+            bus0=df.STATE + " gas",
             bus1=df.index + " gas storage",
-            p_nom=(df.MAX_CAPACITY_MWH - df.MIN_CAPACITY_MWH) / (30 * 24),
+            efficiency=1 - injection_loss,
+            capital_cost=compressor_fom,
+            p_nom=df.CHARGE_MW,
+            p_nom_min=0,
+            p_nom_max=df.CHARGE_MW,
             p_min_pu=0,
             p_max_pu=1,
-            p_nom_extendable=False,
+            p_nom_extendable=retire,
             marginal_cost=0,
             lifetime=np.inf,
             build_year=n.investment_periods[0],
@@ -362,11 +427,13 @@ class GasStorage(GasData):
             suffix=" discharge gas storage",
             carrier="gas storage",
             bus0=df.index + " gas storage",
-            bus1=df.index + " gas",
-            p_nom=(df.MAX_CAPACITY_MWH - df.MIN_CAPACITY_MWH) / (30 * 24),
+            bus1=df.STATE + " gas",
+            p_nom=df.DISCHARGE_MW,
+            p_nom_min=0,
+            p_nom_max=df.DISCHARGE_MW,
             p_min_pu=0,
             p_max_pu=1,
-            p_nom_extendable=False,
+            p_nom_extendable=retire,
             marginal_cost=0,
             lifetime=np.inf,
             build_year=n.investment_periods[0],
@@ -407,8 +474,9 @@ class GasProcessing(GasData):
         df = df.set_index("STATE")
         df["bus"] = df.index + " gas"
 
+        # production that may retire is optimised between zero and its existing capacity
         capacity_mult = kwargs.get("capacity_multiplier", 1)
-        p_nom_extendable = False if capacity_mult == 1 else True
+        p_nom_extendable = kwargs["economic_retirement"] or capacity_mult != 1
         p_nom_mult = 1 if capacity_mult >= 1 else capacity_mult
         p_nom_max_mult = capacity_mult
 
@@ -431,11 +499,19 @@ class GasProcessing(GasData):
             STATE=df.index,
         )
 
-        # marginal cost
-        # https://www.aer.ca/providing-information/data-and-reports/statistical-reports/st98/natural-gas/supply-costs
-        # Table S5.6 with Variable Operating Cost average of ~$63 CAD/ 1000 m3
-        # (63 CAD/ 1000 m3) (1 m3 / 35.5 CF) (1,000,000 CF / MMCF) (1 MMCF / 303.5 MWH) (1 USD / 0.75 CAD)
-        # ~7.5 $/MWh
+        # the link takes marketed production at the wellhead and delivers dry gas to
+        # the transmission network (see get_production_efficiency)
+        efficiency = kwargs["efficiency"]
+
+        # marginal cost is the Lower 48 average supply price of the investment
+        # period (see get_production_costs), the same in every state. It is a
+        # wellhead price, so it is paid on the marketed gas the link draws
+        production_costs = kwargs["production_costs"]
+        period_costs = pd.Series(
+            n.snapshots.get_level_values(0).map(production_costs),
+            index=n.snapshots,
+        )
+        marginal_cost = pd.concat({state: period_costs for state in df.index}, axis=1)
 
         n.add(
             "Link",
@@ -445,10 +521,10 @@ class GasProcessing(GasData):
             unit="MW",
             bus0=df.index + " gas production",
             bus1=df.index + " gas",
-            efficiency=1,
+            efficiency=efficiency,
             p_nom_extendable=p_nom_extendable,
-            capital_cost=0.01,  # to update
-            marginal_cost=7.5,
+            capital_cost=kwargs["fom"],
+            marginal_cost=marginal_cost,
             p_nom=(df.p_nom * p_nom_mult).round(2),
             p_nom_min=0,
             p_nom_max=df.p_nom * p_nom_max_mult,
@@ -476,6 +552,59 @@ class GasProcessing(GasData):
             lifetime=np.inf,
             build_year=n.investment_periods[0],
         )
+
+
+def get_production_costs(api: str, investment_periods: Sequence[int], dollar_year: int) -> pd.Series:
+    """
+    Gas production marginal cost of each investment period in $/MWh_th of ``dollar_year``.
+
+    The prices are the AEO2026 Lower 48 average supply price (see
+    ``eia.SupplyCost``) in $/MMBtu of the dollar year named in their unit.
+    Periods outside the AEO years take the price of the nearest year.
+    """
+    df = eia.SupplyCost("gas", api).get_data()
+    units = df.units.unique().tolist()
+    if len(units) != 1:
+        raise ValueError(f"AEO gas supply prices mix units: {units}")
+    source_year, unit = parse_unit_year(units[0])
+    if unit != "$/MMBtu":
+        raise ValueError(f"Expected AEO gas supply prices in $/MMBtu, got {units[0]}")
+    prices = df.value
+
+    periods = pd.Series(list(investment_periods), index=list(investment_periods))
+    years = periods.clip(prices.index.min(), prices.index.max())
+    if not years.equals(periods):
+        logger.warning(
+            f"AEO2026 gas supply prices cover {prices.index.min()}-{prices.index.max()}; "
+            f"using the nearest year for investment periods {periods[years != periods].tolist()}",
+        )
+
+    return years.map(prices) * deflator(source_year, dollar_year) * NG_Dol_MMBTU_2_MWH
+
+
+def get_production_efficiency(api: str, year: int) -> float:
+    """
+    Share of marketed production that enters the transmission network.
+
+    Between the wellhead and the transmission pipeline, processing plants extract
+    natural gas plant liquids (dry production is marketed production less this
+    extraction loss), and lease and processing plant operations burn part of the
+    gas as fuel. Both are read from the EIA natural gas balance of ``year`` as
+    U.S. totals, since lease and plant fuel is not published by state. The totals
+    include Alaska, which is under 1% of marketed production.
+    """
+    volumes = {}
+    for item in ("marketed", "dry", "lease_and_plant_fuel"):
+        df = eia.GasBalance(item, year, api).get_data()
+        if df.empty:
+            raise ValueError(f"No EIA natural gas {item} volume for {year}")
+        if not (df.units == "MMCF").all():
+            raise ValueError(f"Expected EIA natural gas {item} volume in MMCF, got {df.units.unique().tolist()}")
+        volumes[item] = df.value.sum()
+
+    efficiency = (volumes["dry"] - volumes["lease_and_plant_fuel"]) / volumes["marketed"]
+    logger.info(f"Gas production efficiency of {efficiency:.4f} from the EIA {year} natural gas balance")
+    return efficiency
 
 
 class _GasPipelineCapacity(GasData):
@@ -683,7 +812,7 @@ class InterconnectGasPipelineCapacity(_GasPipelineCapacity):
             ]
         return df.reset_index(drop=True)
 
-    def build_infrastructure(self, n: pypsa.Network) -> None:
+    def build_infrastructure(self, n: pypsa.Network, **kwargs) -> None:
         """Add pypsa components to network."""
         df = self.filter_on_state(n, self.data, in_spatial_scope=True)
 
@@ -696,6 +825,24 @@ class InterconnectGasPipelineCapacity(_GasPipelineCapacity):
             n.add("Carrier", "gas pipeline", color="#d35050", nice_name="Gas Pipeline")
 
         df.index = df.STATE_FROM + " " + df.STATE_TO
+        bus0 = df.STATE_FROM + " gas"
+        bus1 = df.STATE_TO + " gas"
+
+        # route length between the state gas buses (state centers). Gas-fired
+        # compressors burn, and the pipeline leaks, a share of the flow per distance.
+        # Fixed O&M is per MW of capacity and km of length
+        length_factor = kwargs["length_factor"]
+        loss_per_1000km = kwargs["loss_per_1000km"]
+        fom_per_km = kwargs["fom_per_km"]
+        # a pipeline that may retire is optimised between zero and its existing capacity
+        retire = kwargs["economic_retirement"]
+        length = (
+            pypsa.geo.haversine_pts(
+                n.buses.loc[bus0, ["x", "y"]].to_numpy(),
+                n.buses.loc[bus1, ["x", "y"]].to_numpy(),
+            )
+            * length_factor
+        )
 
         n.add(
             "Link",
@@ -703,12 +850,17 @@ class InterconnectGasPipelineCapacity(_GasPipelineCapacity):
             suffix=" pipeline",
             carrier="gas pipeline",
             unit="MW",
-            bus0=df.STATE_FROM + " gas",
-            bus1=df.STATE_TO + " gas",
+            bus0=bus0,
+            bus1=bus1,
+            length=length,
+            efficiency=1 - loss_per_1000km * length / 1000,
+            capital_cost=fom_per_km * length,
             p_nom=df.CAPACITY_MW,
+            p_nom_min=0,
+            p_nom_max=df.CAPACITY_MW,
             p_min_pu=0,
             p_max_pu=1,
-            p_nom_extendable=False,
+            p_nom_extendable=retire,
             lifetime=np.inf,
             build_year=n.investment_periods[0],
         )
@@ -800,7 +952,11 @@ class TradeGasPipelineCapacity(_GasPipelineCapacity):
         for invesetment_period in n.investment_periods:
             # reindex to match any tsa
             cost = costs.copy()
+            # snapshots carry no leap day, and Feb 29 has no date in a non-leap period
+            cost = cost[~((cost.index.month == 2) & (cost.index.day == 29))]
             cost.index = cost.index.map(lambda x: x.replace(year=invesetment_period))
+            # EIA monthly data runs to January 1st of the next year, which the year swap duplicates
+            cost = cost[~cost.index.duplicated(keep="first")]
             cost = cost.reindex(n.snapshots.get_level_values(1), method="nearest")
             # set investment periods
             # https://stackoverflow.com/a/56278736/14961492
@@ -1039,6 +1195,7 @@ class TradeGasPipelineCapacity(_GasPipelineCapacity):
 
         marginal_cost = pd.concat([import_costs, export_costs], axis=1)
         marginal_cost = self._expand_costs(n, marginal_cost)
+        marginal_cost = marginal_cost[template.index]  # pypsa 1.x matches columns to names in order
 
         marginal_cost_multiplier = kwargs.get("marginal_cost_multiplier", 1)
         marginal_cost = marginal_cost.mul(marginal_cost_multiplier).round(4)
@@ -1117,6 +1274,31 @@ class TradeGasPipelineCapacity(_GasPipelineCapacity):
         )
 
 
+#: Linepack assumptions per pipeline class, overridden by ``sector: natural_gas:
+#: linepack``. Diameters in inches, pressures in kPa, from
+#: https://publications.anl.gov/anlpubs/2008/02/61034.pdf
+DEFAULT_LINEPACK = {
+    "interstate": {"include": True, "diameter": 36, "max_pressure": 8000, "min_pressure": 4000},
+    "intrastate": {"include": True, "diameter": 24, "max_pressure": 8000, "min_pressure": 4000},
+}
+
+
+def get_linepack_assumptions(options: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """``DEFAULT_LINEPACK`` with the keys given in ``options`` replaced, per pipeline class."""
+    options = options or {}
+    unknown = set(options) - set(DEFAULT_LINEPACK)
+    if unknown:
+        raise ValueError(f"Unknown linepack pipeline class {sorted(unknown)}; use {sorted(DEFAULT_LINEPACK)}")
+    assumptions = {}
+    for pipe_class, defaults in DEFAULT_LINEPACK.items():
+        given = options.get(pipe_class) or {}
+        unknown = set(given) - set(defaults)
+        if unknown:
+            raise ValueError(f"Unknown linepack option {sorted(unknown)} for {pipe_class}; use {sorted(defaults)}")
+        assumptions[pipe_class] = {**defaults, **given}
+    return assumptions
+
+
 class PipelineLinepack(GasData):
     """Creator for linepack infrastructure."""
 
@@ -1126,7 +1308,9 @@ class PipelineLinepack(GasData):
         interconnect: str,
         counties: str,
         pipelines: str,
+        assumptions: dict[str, Any] | None = None,
     ) -> None:
+        self.assumptions = get_linepack_assumptions(assumptions)
         self.counties = StateGeometry(counties)
         self.states = self.counties.states
         self.pipeline_geojson = pipelines
@@ -1141,56 +1325,50 @@ class PipelineLinepack(GasData):
 
     def format_data(self, data: gpd.GeoDataFrame) -> pd.DataFrame:
         """Format linepack data."""
-        gdf = data.copy()
+        gdf = data[data.geometry.notna()].copy()
         states = self.states.copy()
 
-        length_in_state = gpd.sjoin(
-            gdf.to_crs("4269"),
-            states,
-            how="right",
-            predicate="within",
-        ).reset_index()
+        # clip pipelines at state borders so a segment crossing a border is split
+        # between both states, and measure length in an equal-area projection
+        # (the 'Shape__Length' attribute is in web mercator meters)
+        length_in_state = gpd.overlay(
+            gdf[["TYPEPIPE", "geometry"]].to_crs(5070),
+            states.to_crs(5070),
+            how="intersection",
+            keep_geom_type=True,
+        )
+        length_in_state["LENGTH_M"] = length_in_state.length
         length_in_state = (
-            length_in_state[["STATE_NAME", "STATE", "TYPEPIPE", "Shape_Leng", "Shape__Length"]]
-            .rename(columns={"Shape_Leng": "LENGTH_DEG", "Shape__Length": "LENGTH_M"})
+            length_in_state[["STATE_NAME", "STATE", "TYPEPIPE", "LENGTH_M"]]
             .groupby(by=["STATE_NAME", "STATE", "TYPEPIPE"])
             .sum()
             .reset_index()
         )
 
-        # https://publications.anl.gov/anlpubs/2008/02/61034.pdf
-        intrastate_radius = 12 * 0.0254  # inches in meters (24in dia)
-        interstate_radius = 18 * 0.0254  # inches meters (36in dia)
+        # every pipe the EIA does not label "Interstate" is taken as intrastate
+        pipes = length_in_state.copy()
+        pipes["CLASS"] = np.where(pipes.TYPEPIPE == "Interstate", "interstate", "intrastate")
+        included = [pipe_class for pipe_class, values in self.assumptions.items() if values["include"]]
+        pipes = pipes[pipes.CLASS.isin(included)]
 
-        volumne_in_state = length_in_state.copy()
-        volumne_in_state["RADIUS"] = volumne_in_state.TYPEPIPE.map(
-            lambda x: interstate_radius if x == "Interstate" else intrastate_radius,
-        )
-        volumne_in_state["VOLUME_M3"] = volumne_in_state.LENGTH_M * pi * volumne_in_state.RADIUS**2
-        volumne_in_state = volumne_in_state[["STATE_NAME", "STATE", "VOLUME_M3"]]
-        volumne_in_state = volumne_in_state.groupby(by=["STATE_NAME", "STATE"]).sum()
+        def assumed(key: str) -> pd.Series:
+            return pipes.CLASS.map({pipe_class: values[key] for pipe_class, values in self.assumptions.items()})
 
-        # https://publications.anl.gov/anlpubs/2008/02/61034.pdf
-        max_pressure = 8000  # kPa
-        min_pressure = 4000  # kPa
+        radius = assumed("diameter") / 2 * 0.0254  # inches to meters
+        pipes["VOLUME_M3"] = pipes.LENGTH_M * pi * radius**2
 
-        # Energy content calculated using:
-        # E_total = n * Cv * T = (PV/RT) * Cv * T = (PV/R) * Cv
-        # E = PV * (R/Cv)
-        # R = 8.314 J/(mol.K)
-        # Cv_Methane = 35.7 J/(mol.K)
+        # Linepack is the fuel held in the pipe, so its energy is the gas volume at
+        # standard conditions times the same heating value used for MMcf -> MWh.
+        # Ideal gas at the standard temperature: V_std = V * P / P_std
+        std_pressure = 101.56  # kPa (14.73 psia, the EIA reporting basis)
+        m3_2_mmcf = 35.3147 / 1e6
 
-        r_cv = 8.314 / 35.7
+        mwh_per_kpa = pipes.VOLUME_M3 / std_pressure * m3_2_mmcf * MWH_2_MMCF
+        pipes["MAX_ENERGY_MWh"] = mwh_per_kpa * assumed("max_pressure")
+        pipes["MIN_ENERGY_MWh"] = mwh_per_kpa * assumed("min_pressure")
 
-        energy_in_state = volumne_in_state.copy()
-        energy_in_state["MAX_ENERGY_kJ"] = energy_in_state.VOLUME_M3 * max_pressure * r_cv
-        energy_in_state["MIN_ENERGY_kJ"] = energy_in_state.VOLUME_M3 * min_pressure * r_cv
-        energy_in_state["NOMINAL_ENERGY_kJ"] = (energy_in_state.MAX_ENERGY_kJ + energy_in_state.MIN_ENERGY_kJ) / 2
-
-        final = energy_in_state.copy()
-        final["MAX_ENERGY_MWh"] = final.MAX_ENERGY_kJ * KJ_2_MWH
-        final["MIN_ENERGY_MWh"] = final.MIN_ENERGY_kJ * KJ_2_MWH
-        final["NOMINAL_ENERGY_MWh"] = final.NOMINAL_ENERGY_kJ * KJ_2_MWH
+        final = pipes.groupby(by=["STATE_NAME", "STATE"])[["MAX_ENERGY_MWh", "MIN_ENERGY_MWh"]].sum()
+        final["NOMINAL_ENERGY_MWh"] = (final.MAX_ENERGY_MWh + final.MIN_ENERGY_MWh) / 2
 
         final = final[["MAX_ENERGY_MWh", "MIN_ENERGY_MWh", "NOMINAL_ENERGY_MWh"]].reset_index()
         return self.filter_on_interconnect(final)
@@ -1225,18 +1403,11 @@ class PipelineLinepack(GasData):
             e_cyclic_per_period=True,
             p_set=0,
             marginal_cost=0,
-            capital_cost=1,
+            capital_cost=0,
             standing_loss=standing_loss,
             lifetime=np.inf,
             build_year=n.investment_periods[0],
         )
-
-
-def _remove_marginal_costs(n: pypsa.Network):
-    """Removes marginal costs of CCGT and OCGT plants."""
-    links = n.links[n.links.carrier.str.contains("CCGT") | n.links.carrier.str.contains("OCGT")].index
-
-    n.links.loc[links, "marginal_cost"] = 0
 
 
 ###
@@ -1248,6 +1419,9 @@ def build_natural_gas(
     n: pypsa.Network,
     year: int,
     api: str,
+    pudl_path: str,
+    costs: pd.DataFrame,
+    dollar_year: int,
     interconnect: str = "western",
     county_path: str = "../data/counties/cb_2020_us_county_500k.shp",
     pipelines_path: str = "../data/natural_gas/EIA-StatetoStateCapacity_Feb2024.xlsx",
@@ -1255,6 +1429,14 @@ def build_natural_gas(
     options: dict[str, Any] | None = None,
     **kwargs,
 ) -> None:
+    """
+    Add the natural gas network.
+
+    The existing production, pipelines and storage that may retire
+    (``options["economic_retirement"]``) are optimised between zero and their
+    capacity. ``build_hydrogen`` makes the pipelines and storage it retrofits
+    extendable too.
+    """
     if not options:
         options = {}
 
@@ -1262,21 +1444,53 @@ def build_natural_gas(
     standing_loss = options.get("standing_loss", 0)
     marginal_cost_multiplier = options.get("marginal_cost_multiplier", 1)
     capacity_multiplier = options.get("existing_pipeline_multiplier", 1)
+    storage_aggregation = options.get("storage_aggregation", "state")
+    pipeline_length_factor = options.get("pipeline_length_factor", 1.25)
+    retirement = get_gas_economic_retirement({"natural_gas": options})
+
+    # percent rates of the cost table
+    pipeline_loss_per_1000km = (costs.at["gas pipeline", "compressor-fuel"] + costs.at["gas pipeline", "leakage"]) / 100
+    storage_injection_loss = costs.at["gas storage", "injection-loss"] / 100
+    # fixed O&M of existing assets in 2023 USD per year, per MW and per MW-km
+    production_fom = costs.at["gas production", "fixed-om"]
+    pipeline_fom_per_km = costs.at["gas pipeline", "fixed-om"]
+    storage_compressor_fom = costs.at["gas storage compressor", "fixed-om"]
 
     # add state level natural gas processing facilities
 
     production = GasProcessing(year, interconnect, api)
-    production.build_infrastructure(n, capacity_multiplier=1)
+    production_costs = get_production_costs(api, n.investment_periods, dollar_year)
+    production_efficiency = get_production_efficiency(api, year)
+    production.build_infrastructure(
+        n,
+        capacity_multiplier=1,
+        production_costs=production_costs,
+        efficiency=production_efficiency,
+        fom=production_fom,
+        economic_retirement=retirement,
+    )
 
     # add state level gas storage facilities
 
-    storage = GasStorage(year, interconnect, api)
-    storage.build_infrastructure(n, cyclic_storage=cyclic_storage)
+    storage = GasStorage(year, interconnect, pudl_path, aggregation=storage_aggregation)
+    storage.build_infrastructure(
+        n,
+        cyclic_storage=cyclic_storage,
+        injection_loss=storage_injection_loss,
+        compressor_fom=storage_compressor_fom,
+        economic_retirement=retirement,
+    )
 
     # add interconnect pipelines
 
     pipelines = InterconnectGasPipelineCapacity(year, interconnect, pipelines_path, api)
-    pipelines.build_infrastructure(n)
+    pipelines.build_infrastructure(
+        n,
+        length_factor=pipeline_length_factor,
+        loss_per_1000km=pipeline_loss_per_1000km,
+        fom_per_km=pipeline_fom_per_km,
+        economic_retirement=retirement,
+    )
 
     # add pipelines for imports/exports
     # TODO: have trade pipelines share data to only instantiate once
@@ -1300,19 +1514,17 @@ def build_natural_gas(
 
     # add pipeline linepack
 
-    linepack = PipelineLinepack(year, interconnect, county_path, pipeline_shape_path)
+    linepack = PipelineLinepack(year, interconnect, county_path, pipeline_shape_path, options.get("linepack"))
     linepack.build_infrastructure(
         n,
         cyclic_storage=cyclic_storage,
         standing_loss=standing_loss,
     )
 
-    _remove_marginal_costs(n)
-
     if not math.isclose(capacity_multiplier, 1):
+        # the upper bound of contracting pipelines scales with their capacity
         links = n.links[n.links.carrier.isin(["gas pipeline", "gas trade"])].index
-        p_nom = n.links.loc[links, "p_nom"] * capacity_multiplier
-        n.links.loc[links, "p_nom"] = p_nom
+        n.links.loc[links, ["p_nom", "p_nom_max"]] *= capacity_multiplier
 
 
 if __name__ == "__main__":
@@ -1335,4 +1547,13 @@ if __name__ == "__main__":
     )
     # pipelines.build_infrastructure(n)
 
-    build_natural_gas(n=n, year=year, api=api)
+    with open("./../repo_data/config/config.common.yaml") as file:
+        pudl_path = yaml.safe_load(file)["pudl_path"]
+
+    costs = pd.read_csv("../resources/costs/sector_costs_2030.csv").pivot(
+        index="pypsa-name",
+        columns="parameter",
+        values="value",
+    )
+
+    build_natural_gas(n=n, year=year, api=api, pudl_path=pudl_path, costs=costs)
