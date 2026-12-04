@@ -73,15 +73,13 @@ def test_hash_counties_sorts_and_keeps_leading_zeros():
 @pytest.mark.fast
 def test_zone_level_table(reeds):
     table = convert.to_table(convert.read_itls(reeds, "z3", "r"), "interface", ("r", "rr"))
-    assert list(table.columns) == ["interface", "r", "rr", "MW_f0", "MW_r0", "MW_f1", "MW_r1"]
+    assert list(table.columns) == ["interface", "r", "rr", "MW_f0", "MW_r0"]
     assert table.to_dict("list") == {
         "interface": ["p1||p2", "p2||p3"],
         "r": ["p1", "p2"],
         "rr": ["p2", "p3"],
         "MW_f0": [100.0, 50.0],
         "MW_r0": [90.0, 60.0],
-        "MW_f1": [0.0, 0.0],
-        "MW_r1": [0.0, 0.0],
     }
 
 
@@ -94,8 +92,6 @@ def test_group_level_table_hashes_the_member_counties(reeds):
         "transgrpp": ["B"],
         "MW_f0": [40.0],
         "MW_r0": [45.0],
-        "MW_f1": [0.0],
-        "MW_r1": [0.0],
     }
 
 
@@ -130,7 +126,7 @@ def test_interface_without_itl_raises(reeds):
 def test_shipped_tables_keep_the_layout_the_workflow_reads(filename, columns):
     _, _, interface_col, zone_cols = columns
     table = pd.read_csv(TRANSMISSION / filename)
-    assert list(table.columns) == [interface_col, *zone_cols, "MW_f0", "MW_r0", "MW_f1", "MW_r1"]
+    assert list(table.columns) == [interface_col, *zone_cols, "MW_f0", "MW_r0"]
     assert (table[interface_col] == table[zone_cols[0]] + "||" + table[zone_cols[1]]).all()
     assert not table[interface_col].duplicated().any()
     # an interface is listed once, never in both directions

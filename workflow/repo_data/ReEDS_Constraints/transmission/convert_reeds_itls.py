@@ -103,9 +103,8 @@ def to_table(itls: pd.DataFrame, interface_col: str, zone_cols: tuple[str, str])
     Lay the ITLs out in the PyPSA-USA columns.
 
     ReEDS publishes one limit per direction, calculated with n-1 contingency
-    flows. It goes in ``MW_f0`` / ``MW_r0``, the columns the workflow reads.
-    ``MW_f1`` / ``MW_r1`` held a second contingency level in ReEDS-2.0, which
-    ReEDS no longer publishes; they are kept, at 0, so the layout is unchanged.
+    flows: ``MW_f0`` is the limit from ``r`` to ``rr`` and ``MW_r0`` the limit
+    back.
     """
     return pd.DataFrame(
         {
@@ -114,8 +113,6 @@ def to_table(itls: pd.DataFrame, interface_col: str, zone_cols: tuple[str, str])
             zone_cols[1]: itls["rr"],
             "MW_f0": itls["MW_forward"],
             "MW_r0": itls["MW_reverse"],
-            "MW_f1": 0.0,
-            "MW_r1": 0.0,
         },
     )
 
