@@ -117,11 +117,20 @@ For example, if you want a transmission network with 10 nodes and a resource mod
 
 ```yaml
 scenario:
-   clusters: [10m]
+   clusters: [10]
    simpl: [100]
 ```
 
-This setup, using an `m` after the `clusters` wildcard, results in a model with 10 transmission nodes and 100 distinct renewable resource zones, allowing for more granular modeling of renewable resource distribution while keeping the transmission network simplified: only conventional generators are aggregated to the 10 transmission zones, while renewable resources remain at the 100 `simpl` zones. If you use a `c` after the `clusters` wildcard, the reverse applies — conventional resources from the `simpl` step will not be clustered, while all other resources are. If you input an `a` after the `clusters` wildcard, no resources will be clustered beyond the `simpl` level.
+With the default `clustering.resolution` block this results in a model with 10 transmission nodes and 100 distinct renewable resource zones, allowing for more granular modeling of renewable resource distribution while keeping the transmission network simplified: existing thermal plants and storage are aggregated to the 10 transmission zones, while renewable resources remain at the 100 `simpl` zones. The block sets this per asset class; for example
+
+```yaml
+clustering:
+  resolution:
+    existing: {thermal: base, renewable: cluster}
+    new_build: {renewable: cluster}
+```
+
+reverses it — every existing thermal unit keeps its own row while renewables are merged per transmission zone. The levels, the allowed combinations and the deprecated `m`/`s`/`c`/`a` suffix letters they replace are described under {ref}`clustering-resolution`.
 
 ## Configuring Transmission Resolution
 

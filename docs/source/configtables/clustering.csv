@@ -5,8 +5,18 @@ simplify_network:,,,"Settings for the kmeans pre-clustering stage at the ``{simp
 cluster_network:,,,"Settings for the final clustering stage at the ``{clusters}`` wildcard."
 -- weighting_strategy,str,"{population, demand-capacity}","When building multiple networks, use 'population' if you want to ensure the clusters are assigned constant names."
 -- algorithm,str,"{kmeans, modularity}",Clustering algorithm for the final clustering stage (HAC has been removed).
--- exclude_carriers,list,"List of carrier names, e.g. ``[]``",Carriers whose generators are dropped from the network before clustering.
--- consider_efficiency_classes,bool,"{true, false}","If true, bin generators of a carrier into low/medium/high efficiency classes before aggregation so that efficiency spread survives clustering."
+-- exclude_carriers,list,"List of carrier names, e.g. ``[]``","Deprecated: each listed carrier is kept at its native level (``resolution.overrides``). Listing a carrier here and in ``resolution.overrides`` is an error."
+-- consider_efficiency_classes,bool,"{true, false}","If true, bin generators of a carrier into low/medium/high efficiency classes before aggregation so that efficiency spread survives clustering. Applies only to carriers at the ``cluster`` level of ``resolution``."
+resolution:,,,"Spatial resolution of each asset class; replaces the ``{clusters}`` suffix letters. Levels: ``base`` = EIA unit / Breakthrough plant, ``resource_region`` = the ``{simpl}`` region, ``cluster`` = the ``{clusters}`` bus. Partial blocks merge over the defaults, which reproduce the plain integer (formerly ``m``). Rejected cells and reasons: :ref:`clustering-resolution`."
+-- existing --> thermal,str,"{base, resource_region, cluster}","Existing thermal units (CCGT, OCGT, coal, nuclear, oil, biomass, waste, geothermal, ...). Default ``cluster``. ``base`` keeps per-unit rows, and then the new-build copies of extendable units are per unit too (a warning is logged)."
+-- existing --> renewable,str,"{resource_region, cluster}","Existing renewable generators (``renewable_carriers`` minus hydro, plus onwind, offwind, offwind_floating, solar, EGS). Must equal ``new_build.renewable``. Default ``resource_region``."
+-- existing --> hydro,str,"{base, resource_region, cluster}","Breakthrough hydro plants. Default ``base``."
+-- existing --> storage,str,"{base, resource_region, cluster}","Existing storage units (battery, PHS). Default ``cluster``."
+-- new_build --> thermal,str,"{cluster}","New thermal capacity: a copy of each existing extendable thermal row (per cluster bus with the default ``existing.thermal``); carriers without existing plants, and nuclear, are offered at every cluster bus."
+-- new_build --> renewable,str,"{resource_region, cluster}","Renewable candidates; must equal ``existing.renewable``. Default ``resource_region``."
+-- new_build --> storage,str,"{cluster}","Storage candidates per (cluster bus, carrier, investment period)."
+-- load,str,"{cluster}","Fixed: loads on one bus are one load."
+-- overrides --> {carrier},dict,"``{existing: <level>, new_build: <level>}``","Per-carrier levels, either key optional; validated against the carrier's class. A renewable override must leave both axes equal; hydro has no ``new_build``."
 aggregation_strategies:,,,
 -- generators --> {key},str,"{'mean','max','min','capacity_weighted_average','any',etc}","Specify the method of aggregating generator attributes (e.g. ``build_year``, ``ramp_limit_up``, ``heat_rate``) when generators are combined during clustering."
 -- one_ports --> {component} --> {key},str,"{'mean','max','min','capacity_weighted_average','any',etc}","Methods for other one-port components (``Load``, ``StorageUnit``), keyed by component, e.g. ``one_ports: {StorageUnit: {build_year: max}}``. Merged storage units take the capacity-weighted mean ``build_year`` (rounded) and ``lifetime`` unless set here."

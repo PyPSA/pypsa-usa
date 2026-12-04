@@ -51,25 +51,118 @@ ReEDS networks, the zone counts listed on the
 {ref}`spatial configuration page <spatial>` — `cluster_network` reports the correct
 minimum if the value is infeasible).
 
-A plain integer (e.g. `33`) aggregates buses and *conventional* generators only: renewable
-generators are moved to the clustered buses but keep their distinct `{simpl}`-level resource
-zones, so a clustered bus may host several wind or solar generators with different profiles
-and potentials. This preserves resource quality on a coarser transmission grid instead of
-averaging the best and worst sites of a zone into one profile. A letter suffix changes which
-carriers are aggregated:
+A `{clusters}` value is an integer (e.g. `33`) or `all` (one cluster per `{simpl}` bus).
+*Which* assets are merged onto the clustered buses is not part of the wildcard: it is set per
+asset class by the `clustering: resolution` block. The default block is what a plain integer
+has always meant: existing thermal plants and storage are merged per clustered bus, while
+renewable generators are moved to the clustered buses but keep their distinct `{simpl}`-level
+resource zones, so a clustered bus may host several wind or solar generators with different
+profiles and potentials. This preserves resource quality on a coarser transmission grid
+instead of averaging the best and worst sites of a zone into one profile.
 
-| Value  | Behaviour |
-|--------|-----------|
-| `33`   | **Default.** Aggregate only conventional carriers; renewables keep `{simpl}`-level resource zones. |
-| `33m`  | Same as `33` (kept as an alias for older configs). |
-| `33s`  | "Small": aggregate *all* carriers to the clustered buses (one generator per carrier and bus). Cheapest to solve; averages renewable resource classes within a zone. |
-| `33a`  | Aggregate no carriers — all generators keep their `{simpl}`-level resolution. |
-| `33c`  | Aggregate all *except* conventional carriers; conventional plants keep `{simpl}`-level detail. |
-| `all`  | Skip spatial reduction entirely (one cluster per bus). |
+(clustering-resolution)=
+### Spatial resolution of each asset class: `clustering.resolution`
 
-Carriers listed in `clustering: cluster_network: exclude_carriers` are never aggregated.
-For non-aggregated carriers, land-use limits remain enforced at the `{simpl}`-level
-`land_region`, so resource potentials are not artificially merged.
+The block has two axes, `existing` (capacity that is already there) and `new_build`
+(candidates the optimisation may build), and maps each asset class to a *level*:
+
+- `base` — the asset's own row: an EIA unit (thermal, storage) or a Breakthrough plant (hydro);
+- `resource_region` — one row per (`{simpl}` region, carrier);
+- `cluster` — one row per (`{clusters}` bus, carrier).
+
+```yaml
+clustering:
+  resolution:
+    existing:
+      thermal:   cluster           # base | resource_region | cluster
+      renewable: resource_region   # resource_region | cluster
+      hydro:     base              # base | resource_region | cluster
+      storage:   cluster           # base | resource_region | cluster
+    new_build:
+      thermal:   cluster           # cluster: a copy of each existing extendable thermal row; new carriers and nuclear at every bus
+      renewable: resource_region   # must equal existing.renewable
+      storage:   cluster           # cluster: one candidate per cluster bus
+    load:        cluster           # fixed: loads on one bus are one load
+    overrides: {}                  # {carrier: {existing: <level>, new_build: <level>}}, either key optional
+```
+
+These are the defaults (`config.default.yaml`); a partial block in a scenario config merges
+over them. Classes: `storage` is every StorageUnit; `hydro` is the Generator carrier `hydro`;
+`renewable` is `electricity.renewable_carriers` minus `hydro`, plus `onwind`, `offwind`,
+`offwind_floating`, `solar` and `EGS`; `thermal` is every other Generator carrier (CCGT, OCGT,
+the CCS variants, coal, nuclear, oil, biomass, waste, geothermal). `overrides` sets either
+axis for one carrier, e.g. `overrides: {battery: {existing: base}}` keeps existing batteries
+per unit while PHS is merged per cluster bus.
+
+Not every cell is meaningful. The schema accepts the three level names everywhere; the
+cells below are rejected when the workflow starts, with a message naming the cell and the reason:
+
+| class | `existing` allowed | `new_build` allowed | reason for the rejected cells |
+|---|---|---|---|
+| thermal | `base`, `resource_region`, `cluster` | `cluster` | a candidate has no unit identity (`base`); candidates on one cluster bus that differ only in a `{simpl}` label are a degenerate LP (`resource_region`) |
+| renewable | `resource_region`, `cluster` | must equal `existing.renewable` | profiles and `p_nom_max` exist per `{simpl}` region only (use `{simpl}: all` for substation resolution); one generator row carries a region's existing capacity and its potential until `add_extra_components` splits them, so the two axes cannot differ |
+| hydro | `base`, `resource_region`, `cluster` | — (no key: hydro is not extendable) | |
+| storage | `base`, `resource_region`, `cluster` | `cluster` | as for thermal candidates |
+| load | `cluster` only | — | several loads on one bus are mathematically one load |
+
+What the levels do in `cluster_network`: a carrier at its native level (thermal, hydro,
+storage `base`; renewable `resource_region`) keeps its rows and only moves to the cluster bus;
+a thermal, hydro or storage carrier at `resource_region` is first merged per (`{simpl}` bus,
+carrier), with the configured `aggregation_strategies` (remote contracted units behind the
+model boundary are left out), then passed through; a carrier at `cluster` is merged per
+(cluster bus, carrier) by the PyPSA clustering (and `consider_efficiency_classes` applies
+only to these). Carriers that keep a `{simpl}`-level row keep their `land_region`, so
+land-use limits stay at `{simpl}` resolution.
+
+```{note}
+**New thermal capacity is a copy of the existing rows.** `add_extra_components` offers new
+thermal capacity as a copy of each existing extendable thermal row, so `new_build.thermal`
+has one allowed value, `cluster`, which is what it means with the default block. With
+`existing.thermal: base` (or a thermal override at `base`, or the `c` / `a` letters, or
+`all`) those copies are per unit, not one candidate per cluster bus. This is a known issue,
+to be fixed by generic thermal candidates; the workflow logs a warning when it applies.
+```
+
+A thermal carrier that is only extendable (listed under `extendable_carriers: Generator` but
+not under `conventional_carriers`) but has EIA plants gets 0 MW per-plant rows from
+`add_electricity`. The block classes it as thermal, so it follows `existing.thermal`: with the
+default block those rows are merged per cluster bus, where the former wildcard parsing kept
+them per plant. No carrier of the default configuration is affected.
+
+`all` with the default block keeps every asset class at its native level (thermal, hydro and
+storage per unit, renewables per `{simpl}` region): the clustering is the identity, as
+before. `all` with a non-default block is honoured as written, merging the `cluster`-level
+classes per bus.
+
+`cluster_network` stores the resolved block in the network's `meta["clustering_resolution"]`,
+and `add_extra_components` refuses a network clustered under a different block. A changed
+block re-runs `cluster_network` (and everything downstream) even under
+`--rerun-triggers mtime`: the rule reads
+`resources/<run>/clustering_resolution_c{clusters}.yaml`, which is rewritten only when the
+resolved block changes. A dry run writes it too, and with `run.shared_resources: true` two
+runs with different blocks rebuild each other's clustered networks.
+
+(clusters-letters)=
+### Deprecated: suffix letters
+
+For one release `{clusters}` still accepts `<int>` followed by `m`, `s`, `c` or `a`. The letter
+is translated into the block below and a deprecation warning is logged. A letter together with a
+`clustering.resolution` block that differs from the default is an error ("set either the suffix
+or `clustering.resolution`").
+
+| letter | existing thermal / renewable / hydro / storage | new_build thermal / renewable / storage |
+|---|---|---|
+| `m` | cluster / resource_region / base / cluster | cluster / resource_region / cluster (the default block) |
+| `s` | cluster / cluster / cluster / cluster | cluster / cluster / cluster |
+| `c` | base / cluster / cluster / cluster | cluster / cluster / cluster |
+| `a` | base / resource_region / base / cluster | cluster / resource_region / cluster |
+
+Storage is merged per cluster bus under every letter, as it always was. One edge case moved:
+`Na` with `N` equal to the number of `{simpl}` buses used to skip clustering and keep every
+storage unit; it now merges storage per bus like every other `Na`.
+
+`clustering: cluster_network: exclude_carriers` is deprecated too: each listed carrier becomes
+an override at its native level (a carrier both listed there and in `overrides` is an error).
 
 (ll)=
 ## The `{ll}` wildcard
