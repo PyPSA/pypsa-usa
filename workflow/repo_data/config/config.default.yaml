@@ -512,6 +512,24 @@ solving:
       ipm_optimality_tolerance:     1e-4
       parallel: "on"
       random_seed: 123
+    # First-order LP solvers (PDLP). No factorization, so far less memory than
+    # interior point on large networks, at looser tolerances and without a
+    # basic solution. LP only: not for solves with integer variables. The
+    # option names below need HiGHS >= 1.16 (highspy >= 1.16).
+    highs-pdlp:                            # cuPDLP-C
+      threads: 4
+      solver: "pdlp"
+      primal_feasibility_tolerance: 1e-4
+      dual_feasibility_tolerance:   1e-4
+      optimality_tolerance:         1e-4
+      random_seed: 123
+    highs-hipdlp:                          # HiPDLP, the native HiGHS PDLP
+      threads: 4
+      solver: "hipdlp"
+      primal_feasibility_tolerance: 1e-4
+      dual_feasibility_tolerance:   1e-4
+      optimality_tolerance:         1e-4
+      random_seed: 123
     gurobi-default:
       threads: 8
       method: 2                            # 2 = barrier
@@ -525,6 +543,14 @@ solving:
       AggFill: 0
       PreDual: 0
       GURO_PAR_BARDENSETHRESH: 200
+    gurobi-pdhg:                           # first-order PDHG; needs Gurobi >= 13
+      threads: 8
+      method: 6                            # 6 = PDHG (primal-dual hybrid gradient)
+      crossover: 0
+      PDHGConvTol: 1.e-4                   # relative primal-dual objective gap
+      PDHGRelTol:  1.e-4                   # relative primal and dual residuals
+      PDHGAbsTol:  1.e-4                   # absolute primal and dual residuals
+      Seed: 123
     gurobi-numeric-focus:
       name: gurobi
       NumericFocus: 3                      # favor numeric stability over speed
