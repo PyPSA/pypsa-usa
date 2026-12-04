@@ -145,7 +145,9 @@ The footprint is set once, by `model_topology: include: reeds_state: ['CA']` (eq
 `clusters` cannot go below the number of zones in the footprint, which is why the zonal case is
 pinned to 4. The county case is pinned to 58, the number of California counties. The county
 NARIS interface table carries 57 of them: Alpine County (`p06003`) has no interface in the
-ReEDS data, so it has no AC link to its neighbours. `add_extra_components` swaps the flowgate file automatically from
+ReEDS data, so `cluster_network` ties it to Amador County (`p06009`) at its peak demand, about
+2 MW. Del Norte County (`p06015`) has an interface only to Oregon and carries no SERVM load,
+so it stays unconnected inside the footprint. `add_extra_components` swaps the flowgate file automatically from
 `topological_boundaries`; no other key changes. See [Spatial Configuration](spatial) for the
 `simpl`/`clusters` split.
 
