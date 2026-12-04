@@ -40,6 +40,7 @@ from regional_cost import (
     renewable_interconnection_capital_cost,
     renewable_interconnection_enabled,
 )
+from resource_region import CF_SOURCE_MEAN, external_level_columns
 from sklearn.neighbors import BallTree
 
 idx = pd.IndexSlice
@@ -1024,6 +1025,8 @@ def attach_wind_and_solar(
             build_year=n.investment_periods[0],
             lifetime=costs.at[car, "lifetime"],
             p_max_pu=bus_profiles,
+            # the CF rows of this generator are its own {simpl} bus (resource_region.py)
+            cf_source=bus_list,
         )
         if car in interconnection_carriers:
             gens = pd.Index(bus_list) + " " + car
@@ -1443,19 +1446,30 @@ def _remote_vre_profile(n: pypsa.Network, bus: str, carrier: str) -> pd.Series |
     resource with an implicit flat 100 % capacity factor would be worse than
     dropping it.
     """
+    profile, _ = _remote_vre_profile_and_source(n, bus, carrier)
+    return profile
+
+
+def _remote_vre_profile_and_source(n: pypsa.Network, bus: str, carrier: str) -> tuple[pd.Series | None, str]:
+    """:func:`_remote_vre_profile` plus the ``cf_source`` of the branch that fired.
+
+    The source is ``bus`` when the attachment bus's own profile is borrowed,
+    ``CF_SOURCE_MEAN`` for the network-mean fallback and ``""`` when there is no
+    profile at all (the unit is dropped).
+    """
     profiles = n.generators_t.p_max_pu
     same_carrier = n.generators.index[n.generators.carrier == carrier]
     available = [gen for gen in same_carrier if gen in profiles.columns]
     if not available:
-        return None
+        return None, ""
     own = f"{bus} {carrier}"
     if own in available:
-        return profiles[own]
+        return profiles[own], str(bus)
     logger.info(
         f"No {carrier} profile at bus '{bus}'; using the network mean {carrier} profile "
         f"({len(available)} buses) for the remote contracted unit(s) attached there.",
     )
-    return profiles[available].mean(axis=1)
+    return profiles[available].mean(axis=1), CF_SOURCE_MEAN
 
 
 def _apply_remote_seasonal_derates(n: pypsa.Network, derates: pd.DataFrame):
@@ -1686,13 +1700,18 @@ def attach_remote_units(
     conventional_carriers: list,
     unit_commitment: bool,
     profiles: pd.DataFrame | None = None,
+    cf_sources: pd.Series | dict | None = None,
 ) -> list[str]:
     """Add a derived contracted-unit table to the network at ``unit_df['bus']``.
 
     Shared by both import representations: in ``store`` mode the buses are
     California buses and the profiles are derived here; in ``generator`` mode
     ``external_regions`` rewrites ``bus`` to an external bus and supplies the
-    profiles that were borrowed at the pre-clustering stage.
+    profiles that were borrowed at the pre-clustering stage, with their
+    ``cf_sources`` (borrowed ``{simpl}`` bus id or ``CF_SOURCE_MEAN``).
+
+    Every unit gets ``region_level = external`` and an empty
+    ``resource_region`` (resource_region.py).
 
     Returns the ledger names dropped for want of a VRE profile.
     """
@@ -1703,7 +1722,7 @@ def attach_remote_units(
     firm = unit_df.drop(index=batteries.index.union(vre.index))
 
     _attach_remote_firm(n, firm, costs, conventional_carriers, unit_commitment)
-    dropped_vre = _attach_remote_vre(n, vre, costs, profiles=profiles)
+    dropped_vre = _attach_remote_vre(n, vre, costs, profiles=profiles, cf_sources=cf_sources)
     _attach_remote_batteries(n, batteries, costs)
     return dropped_vre
 
@@ -1725,12 +1744,13 @@ def build_remote_unit_bundle(
     cost table the ``n.add`` calls resolve ``capital_cost``/``lifetime`` from.
     """
     vre = unit_df[unit_df["carrier"].isin(VRE_PROFILE_CARRIERS)]
-    profiles, dropped_vre = collect_remote_vre_profiles(n, vre)
+    profiles, cf_sources, dropped_vre = collect_remote_vre_profiles(n, vre)
     unit_df = unit_df.drop(index=[REMOTE_PREFIX + name for name in dropped_vre], errors="ignore")
 
     bundle = {
         "units": unit_df,
         "vre_profiles": pd.DataFrame(profiles) if profiles else pd.DataFrame(index=n.snapshots),
+        "vre_cf_source": pd.Series(cf_sources, dtype=object),
         "costs": costs,
         "conventional_carriers": list(conventional_carriers),
         "unit_commitment": bool(unit_commitment),
@@ -1817,6 +1837,7 @@ def _attach_remote_firm(
         capital_cost=firm["carrier"].map(lambda c: _cost(costs, c, "annualized_capex_fom", 0.0)),
         build_year=firm["build_year"].astype(int),
         lifetime=firm["carrier"].map(lambda c: _cost(costs, c, "lifetime", np.inf)),
+        **external_level_columns("Generator"),
         **kwargs,
     )
     n.generators.loc[firm.index, "vom_cost"] = firm["vom"]
@@ -1826,16 +1847,23 @@ def _attach_remote_firm(
     _apply_remote_seasonal_derates(n, firm[["summer_derate", "winter_derate"]])
 
 
-def collect_remote_vre_profiles(n: pypsa.Network, vre: pd.DataFrame) -> tuple[dict[str, pd.Series], list[str]]:
+def collect_remote_vre_profiles(
+    n: pypsa.Network,
+    vre: pd.DataFrame,
+) -> tuple[dict[str, pd.Series], dict[str, str], list[str]]:
     """Borrow a CF profile per remote VRE unit from its attachment bus.
 
-    Returns ``(profiles, dropped)``; ``dropped`` holds the ledger names for which
-    the network carries no profile of that carrier at all.
+    Returns ``(profiles, cf_sources, dropped)``. ``cf_sources`` records which
+    branch of :func:`_remote_vre_profile` fired per unit: the borrowed
+    ``{simpl}`` bus id, or ``CF_SOURCE_MEAN`` for the network-mean fallback.
+    ``dropped`` holds the ledger names for which the network carries no profile
+    of that carrier at all.
     """
     profiles: dict[str, pd.Series] = {}
+    cf_sources: dict[str, str] = {}
     dropped: list[str] = []
     for name, unit in vre.iterrows():
-        profile = _remote_vre_profile(n, unit["bus"], unit["carrier"])
+        profile, source = _remote_vre_profile_and_source(n, unit["bus"], unit["carrier"])
         if profile is None:
             logger.error(
                 f"Remote contracted unit '{name}' (carrier '{unit['carrier']}', {unit['p_nom']:.1f} MW) dropped: the "
@@ -1844,7 +1872,8 @@ def collect_remote_vre_profiles(n: pypsa.Network, vre: pd.DataFrame) -> tuple[di
             dropped.append(name[len(REMOTE_PREFIX) :])
             continue
         profiles[name] = profile
-    return profiles, dropped
+        cf_sources[name] = source
+    return profiles, cf_sources, dropped
 
 
 def _attach_remote_vre(
@@ -1852,13 +1881,16 @@ def _attach_remote_vre(
     vre: pd.DataFrame,
     costs: pd.DataFrame,
     profiles: pd.DataFrame | None = None,
+    cf_sources: pd.Series | dict | None = None,
 ) -> list[str]:
     """Attach remote wind/solar contracts, borrowing the attachment bus's CF profile.
 
     ``profiles`` short-circuits the borrowing: in ``imports.representation:
     generator`` the units land on an external bus that has no profile of its
     own, so the profiles borrowed before clustering are carried in on the
-    serialized bundle instead.
+    serialized bundle instead, together with their ``cf_sources``. A unit
+    without a recorded source (a bundle written before ``cf_source`` existed)
+    gets ``""``.
 
     Returns the ledger names that had to be dropped for want of any profile.
     """
@@ -1867,13 +1899,17 @@ def _attach_remote_vre(
         return dropped
 
     if profiles is None:
-        profiles, dropped = collect_remote_vre_profiles(n, vre)
+        profiles, cf_sources, dropped = collect_remote_vre_profiles(n, vre)
     else:
         profiles = {name: profiles[name] for name in vre.index if name in profiles.columns}
 
     vre = vre.loc[list(profiles)]
     if vre.empty:
         return dropped
+
+    sources = pd.Series(dict(cf_sources) if cf_sources is not None else {}, dtype=object)
+    region_columns = external_level_columns("Generator")
+    region_columns["cf_source"] = sources.reindex(vre.index).fillna("").astype(object)
 
     p_max_pu = pd.DataFrame(profiles).reindex(columns=vre.index)
     p_max_pu = p_max_pu.set_axis(n.snapshots)
@@ -1891,6 +1927,7 @@ def _attach_remote_vre(
         build_year=vre["build_year"].astype(int),
         lifetime=vre["carrier"].map(lambda c: _cost(costs, c, "lifetime", np.inf)),
         p_max_pu=p_max_pu,
+        **region_columns,
     )
     return dropped
 
@@ -1920,6 +1957,7 @@ def _attach_remote_batteries(n: pypsa.Network, batteries: pd.DataFrame, costs: p
         efficiency_dispatch=efficiency,
         cyclic_state_of_charge=True,
         cyclic_state_of_charge_per_period=True,  # pypsa v1 flipped this default to False
+        **external_level_columns("StorageUnit"),
     )
 
 

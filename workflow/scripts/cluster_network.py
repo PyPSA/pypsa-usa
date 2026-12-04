@@ -41,6 +41,7 @@ from regional_cost import (
     TransmissionCostModel,
     assign_bus_counties,
 )
+from resource_region import assign_pre_clustering_regions
 
 warnings.filterwarnings(action="ignore", category=UserWarning)
 
@@ -1143,6 +1144,14 @@ if __name__ == "__main__":
         n.generators.carrier.isin(non_aggregated_carriers),
         "bus",
     ]
+    # resource_region / region_level / cf_source (resource_region.py); a row PyPSA merges gets the
+    # same values as its group, so consense never disagrees. Only the no-op clustering keeps storage.
+    noop = is_noop_clustering(cluster_wc, n_clusters, len(n.buses), aggregate_carriers, transport_model)
+    assign_pre_clustering_regions(
+        n,
+        all_carriers if noop else non_aggregated_carriers,
+        storage_kept_carriers=set(n.storage_units.carrier) if noop else frozenset(),
+    )
 
     if params.cluster_network.get("consider_efficiency_classes", False):
         carriers = []

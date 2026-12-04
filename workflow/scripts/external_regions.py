@@ -78,6 +78,7 @@ import pypsa
 from add_electricity import add_missing_carriers, attach_remote_units
 from constants import STATE_FIPS_2_CODE
 from eia import FuelCosts
+from resource_region import external_level_columns
 
 logger = logging.getLogger(__name__)
 
@@ -499,6 +500,7 @@ def _add_generic_import_generators(
             p_nom_extendable=False,
             efficiency=1,
             marginal_cost=marginal_cost,
+            **external_level_columns("Generator"),
         )
 
 
@@ -610,6 +612,7 @@ def attach_remote_contracted_units_externally(
         bundle["conventional_carriers"],
         bundle["unit_commitment"],
         profiles=bundle.get("vre_profiles"),
+        cf_sources=bundle.get("vre_cf_source"),
     )
     return units["zone"]
 

@@ -37,6 +37,7 @@ from regional_cost import (
     regional_capital_cost,
     renewable_interconnection_capital_cost,
 )
+from resource_region import cluster_level_columns, fill_region_columns, region_columns_of
 from shapely.geometry import Point
 from tax_credits import check_tax_credit_years
 
@@ -205,6 +206,7 @@ def attach_storageunits(n, costs, elec_opts, investment_year, bus_multipliers=No
             cyclic_state_of_charge_per_period=True,  # pypsa v1 flipped this default to False
             build_year=investment_year,
             lifetime=costs.at[carrier, "lifetime"],
+            **cluster_level_columns("StorageUnit"),
         )
 
 
@@ -303,6 +305,7 @@ def attach_phs_storageunits(n: pypsa.Network, elec_opts, costs: pd.DataFrame):
             max_hours=max_hours / efficiency_dispatch,
             cyclic_state_of_charge=True,
             cyclic_state_of_charge_per_period=True,  # pypsa v1 flipped this default to False
+            **cluster_level_columns("StorageUnit"),
         )
 
 
@@ -480,6 +483,7 @@ def split_retirement_gens(
         p_min_pu=expanding.p_min_pu,
         p_max_pu=expanding.p_max_pu,
         land_region=expanding.land_region,
+        **region_columns_of(expanding),
     )
     n.generators.loc[expanding.index, "vom_cost"] = expanding.get("vom_cost", np.nan)
     # the new units reprice their vintages with the ReEDS regional costs
@@ -542,6 +546,7 @@ def attach_multihorizon_existing_generators(
         build_year=investment_year,
         lifetime=gens.carrier.map(costs.lifetime),
         land_region=gens.land_region,
+        **region_columns_of(gens),
     )
     vom = gens.get("vom_cost", pd.Series(np.nan, index=gens.index))
     n.generators.loc[gens.index + f" {investment_year}", "vom_cost"] = vom.to_numpy()
@@ -597,6 +602,7 @@ def attach_multihorizon_egs(
         capital_cost=capital_cost,
         build_year=investment_year,
         lifetime=lifetime,
+        **region_columns_of(gens),
     )
 
     # time dependent factors added after
@@ -699,6 +705,7 @@ def attach_multihorizon_new_generators(n, costs, carriers, investment_year, bus_
             p_max_pu=p_max_pu_t if p_max_pu_t is not None else 1,
             ramp_limit_up=existing_gens.ramp_limit_up.mean() or 1,
             ramp_limit_down=existing_gens.ramp_limit_down.mean() or 1,
+            **cluster_level_columns("Generator"),
         )
         n.generators.loc[buses_i + f" {carrier}_{investment_year}", "vom_cost"] = costs.at[
             carrier,
@@ -792,6 +799,8 @@ def attach_retrofits(n: pypsa.Network, costs_dict: dict[int, pd.DataFrame], retr
                 ramp_limit_down=fleet.ramp_limit_down.to_numpy(),
                 retrofit_from=fleet.index.to_numpy(),
                 retrofit_factor=1,  # of the plant's fuel input
+                # a retrofit is a plant-level option: it keeps the plant's region (resource_region.py)
+                **{col: values.to_numpy() for col, values in region_columns_of(fleet).items()},
             )
             n.generators.loc[names, "vom_cost"] = vom
             logger.info(f"Added {len(names)} retrofits of existing {source} plants to {target} in {year}")
@@ -1697,6 +1706,9 @@ def main(snakemake) -> None:
     if ucap_config.get("enable", False):
         logger.info("Applying UCAP derating to conventional generators")
         apply_ucap(n, ucap_config)
+
+    # no NaN in the region columns of the export source (resource_region.py)
+    fill_region_columns(n)
 
     n.consistency_check()
     n.meta = dict(snakemake.config, **dict(wildcards=dict(snakemake.wildcards)))
