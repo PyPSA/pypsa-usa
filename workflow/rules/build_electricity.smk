@@ -1265,6 +1265,7 @@ rule build_servm_load_weights:
 rule cluster_network:
     params:
         cluster_network=config_provider("clustering", "cluster_network"),
+        resolution=config_provider("clustering", "resolution", default=None),
         conventional_carriers=config_provider("electricity", "conventional_carriers"),
         renewable_carriers=config_provider("electricity", "renewable_carriers"),
         aggregation_strategies=config_provider("clustering", "aggregation_strategies"),

@@ -1,8 +1,8 @@
 """Cluster_network aggregates the outputs of simplify_network, and transforms the network to a zonal power balance model if specified in the configuration."""
 
 import logging
-import re
 import warnings
+from dataclasses import dataclass, field
 from functools import reduce
 
 import geopandas as gpd
@@ -22,6 +22,14 @@ from _helpers import (
     update_p_nom_max,
 )
 from add_electricity import update_transmission_costs
+from clustering_resolution import (
+    NATIVE_LEVEL,
+    Resolution,
+    carrier_class,
+    deprecation_messages,
+    parse_clusters,
+    resolve_resolution,
+)
 from constants import (
     FWD_SUFFIX,
     GENERATOR_CAPEX_STRATEGIES,
@@ -31,6 +39,7 @@ from constants import (
     STORAGE_UNIT_VINTAGE_STRATEGIES,
 )
 from pypsa.clustering.spatial import (
+    aggregateoneport,
     busmap_by_greedy_modularity,
     busmap_by_kmeans,
     get_clustering_from_busmap,
@@ -41,7 +50,7 @@ from regional_cost import (
     TransmissionCostModel,
     assign_bus_counties,
 )
-from resource_region import assign_pre_clustering_regions
+from resource_region import LEVEL_EXTERNAL, assign_pre_clustering_regions
 
 warnings.filterwarnings(action="ignore", category=UserWarning)
 
@@ -331,7 +340,16 @@ def clustering_for_n_clusters(
     algorithm="kmeans",
     focus_weights=None,
     weighting_strategy=None,
+    aggregate_storage_units=True,
 ):
+    """Cluster ``n`` onto ``n_clusters`` buses (or onto ``custom_busmap``).
+
+    ``aggregate_storage_units=False`` keeps every StorageUnit as its own row and
+    only remaps its bus (used when any storage carrier is not at the ``cluster``
+    level; the main flow then merges the ``cluster``-level carriers itself);
+    otherwise storage units are merged per (cluster bus, carrier). Loads are
+    always merged.
+    """
     if not isinstance(custom_busmap, pd.Series):
         busmap = busmap_for_n_clusters(
             n,
@@ -374,7 +392,7 @@ def clustering_for_n_clusters(
         busmap,
         aggregate_generators_weighted=True,
         aggregate_generators_carriers=aggregate_carriers,
-        aggregate_one_ports=["Load", "StorageUnit"],
+        aggregate_one_ports=["Load", "StorageUnit"] if aggregate_storage_units else ["Load"],
         line_length_factor=line_length_factor,
         line_strategies=line_strategies,
         generator_strategies=generator_strategies,
@@ -647,56 +665,237 @@ def convert_to_transport(
     return clustering
 
 
-def parse_clusters_wildcard(
-    cluster_wc: str,
-    all_carriers: set,
-    conventional_carriers: set,
-    aggregate_carriers: set,
-    n_buses: int,
-) -> tuple[int, set, set]:
-    """Resolve the ``{clusters}`` wildcard into (n_clusters, aggregate, keep).
+@dataclass
+class AggregationPlan:
+    """Carriers per ``clustering.resolution`` level, as ``cluster_network`` applies them.
 
-    ``aggregate_carriers`` arrives already stripped of ``exclude_carriers``.
-    Suffix semantics (default changed 2026-09-06 so that renewable resource
-    zones are preserved unless the user opts into merging them):
-
-    * ``N`` / ``Nm`` — aggregate only conventional carriers; renewables keep
-      their ``{simpl}``-level resource zones. ``m`` is an accepted alias for
-      the plain integer.
-    * ``Na`` — aggregate no carriers at all.
-    * ``Ns`` — "small": aggregate every carrier (one generator per carrier
-      and cluster bus). This was the pre-2026-09 plain-integer behaviour.
-    * ``Nc`` — aggregate all except conventional carriers.
-    * ``all`` — one cluster per bus, every carrier aggregated (no-op merge).
+    ``cluster_*`` carriers are merged per (cluster bus, carrier);
+    ``resource_region_*`` carriers are merged per (``{simpl}`` bus, carrier) by the
+    pre-pass and then passed through; ``kept_*`` carriers are passed through at
+    their native level (EIA unit, Breakthrough plant, or the ``{simpl}`` region of
+    a renewable generator).
     """
-    if cluster_wc == "all":
-        return n_buses, aggregate_carriers, set()
-    m = re.fullmatch(r"(\d+)([msac]?)", str(cluster_wc))
-    if m is None:
-        raise ValueError(f"unrecognised clusters wildcard {cluster_wc!r}; expected <int>[m|s|a|c] or 'all'")
-    n_clusters, suffix = int(m.group(1)), m.group(2)
-    if suffix in ("", "m"):
-        agg = conventional_carriers & aggregate_carriers
-    elif suffix == "s":
-        agg = aggregate_carriers
-    elif suffix == "c":
-        agg = aggregate_carriers - conventional_carriers
-    else:  # "a"
-        agg = set()
-    return n_clusters, agg, all_carriers - agg
+
+    cluster_generators: set[str] = field(default_factory=set)
+    resource_region_generators: set[str] = field(default_factory=set)
+    kept_generators: set[str] = field(default_factory=set)
+    cluster_storage: set[str] = field(default_factory=set)
+    resource_region_storage: set[str] = field(default_factory=set)
+    kept_storage: set[str] = field(default_factory=set)
+
+    @property
+    def non_aggregated_generators(self) -> set[str]:
+        """Generator carriers that keep a row per ``{simpl}`` region or unit through clustering."""
+        return self.kept_generators | self.resource_region_generators
+
+    @property
+    def storage_kept_carriers(self) -> set[str]:
+        """StorageUnit carriers that keep a row per ``{simpl}`` region or unit through clustering."""
+        return self.kept_storage | self.resource_region_storage
+
+    def describe(self) -> str:
+        """One line per level for the log."""
+        parts = []
+        for label, gens, su in (
+            ("cluster", self.cluster_generators, self.cluster_storage),
+            ("resource_region (pre-pass)", self.resource_region_generators, self.resource_region_storage),
+            ("native (passed through)", self.kept_generators, self.kept_storage),
+        ):
+            parts.append(f"{label}: generators {sorted(gens)}, storage {sorted(su)}")
+        return "; ".join(parts)
 
 
-def is_noop_clustering(cluster_wc, n_clusters: int, n_buses: int, aggregate_carriers, transport_model: bool) -> bool:
-    """Whether ``cluster_network`` can return the network unchanged.
+def plan_aggregation(n, resolution: Resolution, renewable_carriers) -> AggregationPlan:
+    """Sort every Generator and StorageUnit carrier of ``n`` into its ``clustering.resolution`` level."""
+    plan = AggregationPlan()
+    renewable_carriers = list(renewable_carriers or [])
+    for component, df, (to_cluster, to_rr, to_keep) in (
+        ("Generator", n.generators, (plan.cluster_generators, plan.resource_region_generators, plan.kept_generators)),
+        ("StorageUnit", n.storage_units, (plan.cluster_storage, plan.resource_region_storage, plan.kept_storage)),
+    ):
+        for carrier in df.carrier.unique():
+            cls = carrier_class(carrier, component, renewable_carriers)
+            level = resolution.existing_level(carrier, cls)
+            if level == "cluster":
+                to_cluster.add(carrier)
+            elif level == NATIVE_LEVEL[cls]:
+                to_keep.add(carrier)
+            elif level == "resource_region":
+                to_rr.add(carrier)
+            else:  # renewable at "base": the validator rejects it at parse time
+                raise ValueError(
+                    f"clustering.resolution: {component} carrier {carrier!r} (class {cls}) cannot be kept at "
+                    f"level {level!r}",
+                )
+    return plan
 
-    Only when the buses stay as they are and no generator has to be merged: with
-    ``all``, or a cluster count equal to the bus count whose suffix aggregates no
-    carrier (``Na``). A plain ``N`` (or ``Nm``/``Ns``/``Nc``) equal to the bus count
-    still merges the generators of its carriers per bus.
+
+def aggregate_rows_by_bus_carrier(
+    n,
+    component: str,
+    carriers: set,
+    strategies: dict,
+    exclude: pd.Series | None = None,
+) -> None:
+    """Merge the rows of ``carriers`` per (bus, carrier) in place, on an identity busmap.
+
+    Uses PyPSA's ``aggregateoneport`` (the same function the clustering uses),
+    so the merged rows follow ``strategies`` exactly as a cluster-level merge
+    would; they are named ``"<bus> <carrier>"``. The source rows are removed and
+    only the merged rows are added back, with their time series. Rows flagged in
+    ``exclude`` (e.g. remote contracted units behind the boundary) are left
+    untouched.
     """
-    if transport_model or n_clusters != n_buses:
-        return False
-    return cluster_wc == "all" or not aggregate_carriers
+    carriers = set(carriers)
+    if not carriers:
+        return
+    static = n.c[component].static
+    if static.empty:
+        return
+    excluded = (
+        exclude.reindex(static.index, fill_value=False).astype(bool)
+        if exclude is not None
+        else pd.Series(False, index=static.index)
+    )
+    selected = static.carrier.isin(carriers) & ~excluded
+    if not selected.any():
+        return
+    n_groups = static.loc[selected].groupby(["bus", "carrier"]).ngroups
+
+    # pypsa stores an averaged build_year as int, truncating: aggregate a float
+    # copy and round it, as clustering_for_n_clusters does
+    strategies = dict(strategies or {})
+    float_year = strategies.get("build_year") is not None and "build_year" in static
+    if float_year:
+        static["build_year_float"] = static.build_year.astype(float)
+        strategies["build_year_float"] = strategies["build_year"]
+
+    # aggregateoneport selects rows by carrier only: hide the excluded rows behind
+    # a carrier label it is not asked to aggregate, and restore them afterwards.
+    hidden = excluded & static.carrier.isin(carriers)
+    original_carrier = static.loc[hidden, "carrier"].copy()
+    if hidden.any():
+        static.loc[hidden, "carrier"] = static.loc[hidden, "carrier"] + "\x00excluded"
+    try:
+        busmap = n.buses.index.to_series()
+        new_static, new_dynamic = aggregateoneport(
+            n,
+            busmap,
+            component,
+            carriers=sorted(carriers),
+            custom_strategies=strategies,
+        )
+    finally:
+        if hidden.any():
+            static.loc[hidden, "carrier"] = original_carrier
+        if float_year:
+            static.drop(columns="build_year_float", inplace=True)
+
+    merged = new_static.iloc[:n_groups].copy()
+    if float_year:
+        merged["build_year"] = merged.pop("build_year_float").round().astype(int)
+    source = static.index[selected]
+    survivors = static.index.difference(source)
+    clash = merged.index.intersection(survivors)
+    if len(clash):
+        raise ValueError(
+            f"aggregate_rows_by_bus_carrier: merged {component} names {list(clash)[:5]} collide with rows that "
+            "are not merged",
+        )
+    merged_dynamic = {
+        attr: df.loc[:, df.columns.intersection(merged.index)]
+        for attr, df in new_dynamic.items()
+        if not df.empty and len(df.columns.intersection(merged.index))
+    }
+
+    n.remove(component, source)
+    n.add(component, merged.index, **merged)
+    for attr, df in merged_dynamic.items():
+        n._import_series_from_df(df, component, attr)
+    logger.info(
+        f"Aggregated {len(source)} {component} rows of {sorted(carriers)} into {len(merged)} rows per (bus, carrier).",
+    )
+
+
+def _strategies(aggregation_strategies: dict | None, component: str) -> dict:
+    """Strategies of ``component``, with the same defaults as the clustering itself."""
+    if component == "Generator":
+        return generator_aggregation_strategies(aggregation_strategies)
+    return dict(one_port_aggregation_strategies(aggregation_strategies).get(component) or {})
+
+
+def prepare_resolution(n, resolution: Resolution, renewable_carriers, aggregation_strategies) -> AggregationPlan:
+    """Everything ``cluster_network`` does to ``n`` for ``clustering.resolution`` before the busmap.
+
+    Plans the levels, merges the ``resource_region``-level carriers per
+    (``{simpl}`` bus, carrier) (remote units behind the boundary excluded), sets
+    ``land_region`` of every carrier that keeps a ``{simpl}``-level row to its
+    bus, and sets the region columns (``assign_pre_clustering_regions``).
+    """
+    plan = plan_aggregation(n, resolution, renewable_carriers)
+    logger.info(f"clustering.resolution ({resolution.source}): {plan.describe()}")
+
+    for component, carriers in (
+        ("Generator", plan.resource_region_generators),
+        ("StorageUnit", plan.resource_region_storage),
+    ):
+        static = n.c[component].static
+        external = (
+            static["region_level"].eq(LEVEL_EXTERNAL)
+            if "region_level" in static.columns
+            else pd.Series(False, index=static.index)
+        )
+        aggregate_rows_by_bus_carrier(
+            n,
+            component,
+            carriers,
+            _strategies(aggregation_strategies, component),
+            exclude=external,
+        )
+
+    non_aggregated = plan.non_aggregated_generators
+    mask = n.generators.carrier.isin(non_aggregated)
+    n.generators.loc[mask, "land_region"] = n.generators.loc[mask, "bus"]
+
+    assign_pre_clustering_regions(
+        n,
+        non_aggregated,
+        storage_kept_carriers=plan.storage_kept_carriers,
+    )
+    return plan
+
+
+def post_aggregate_cluster_level(
+    n,
+    plan: AggregationPlan,
+    aggregate_carriers,
+    aggregation_strategies,
+    *,
+    generators: bool,
+    storage: bool,
+) -> None:
+    """Merge the ``cluster``-level carriers per (cluster bus, carrier) on an already clustered network.
+
+    Used where the PyPSA clustering did not merge them: the fast path (busmap
+    is the identity, so nothing was merged) and, for storage, a block that mixes
+    storage levels (the clustering then keeps every storage row).
+    ``aggregate_carriers`` are the cluster-level generator carriers, with the
+    efficiency-class labels when ``consider_efficiency_classes`` is on.
+    """
+    if generators:
+        aggregate_rows_by_bus_carrier(
+            n,
+            "Generator",
+            set(aggregate_carriers),
+            _strategies(aggregation_strategies, "Generator"),
+        )
+    if storage:
+        aggregate_rows_by_bus_carrier(
+            n,
+            "StorageUnit",
+            plan.cluster_storage,
+            _strategies(aggregation_strategies, "StorageUnit"),
+        )
 
 
 def cluster_regions(busmaps, input=None, output=None):
@@ -1122,36 +1321,26 @@ if __name__ == "__main__":
     transport_model = is_transport_model(params.transmission_network)
     topology_aggregation = params.topology_aggregation
 
-    exclude_carriers = params.cluster_network["exclude_carriers"]
-    all_carriers = set(n.generators.carrier).union(set(n.storage_units.carrier))
-    aggregate_carriers = all_carriers - set(exclude_carriers)
-    conventional_carriers = set(params.conventional_carriers)
+    exclude_carriers = params.cluster_network.get("exclude_carriers") or []
 
-    # Extract cluster information from wildcards
+    # Spatial resolution of each asset class (clustering_resolution.py): the
+    # clustering.resolution block, or the block a deprecated suffix letter stands for.
     cluster_wc = snakemake.wildcards.get("clusters", None) or snakemake.wildcards.get("clusters_hires", None)
-    n_clusters, aggregate_carriers, non_aggregated_carriers = parse_clusters_wildcard(
-        cluster_wc,
-        all_carriers=all_carriers,
-        conventional_carriers=conventional_carriers,
-        aggregate_carriers=aggregate_carriers,
-        n_buses=len(n.buses),
-    )
+    resolution = resolve_resolution(cluster_wc, params.resolution, exclude_carriers)
+    for message in deprecation_messages(resolution, cluster_wc, exclude_carriers):
+        logger.warning(message)
+    n_clusters, _ = parse_clusters(cluster_wc)
+    if n_clusters is None:  # "all"
+        n_clusters = len(n.buses)
 
-    n.generators.loc[
-        n.generators.carrier.isin(non_aggregated_carriers),
-        "land_region",
-    ] = n.generators.loc[
-        n.generators.carrier.isin(non_aggregated_carriers),
-        "bus",
-    ]
-    # resource_region / region_level / cf_source (resource_region.py); a row PyPSA merges gets the
-    # same values as its group, so consense never disagrees. Only the no-op clustering keeps storage.
-    noop = is_noop_clustering(cluster_wc, n_clusters, len(n.buses), aggregate_carriers, transport_model)
-    assign_pre_clustering_regions(
+    plan = prepare_resolution(
         n,
-        all_carriers if noop else non_aggregated_carriers,
-        storage_kept_carriers=set(n.storage_units.carrier) if noop else frozenset(),
+        resolution,
+        params.renewable_carriers,
+        params.aggregation_strategies,
     )
+    aggregate_carriers = set(plan.cluster_generators)
+    aggregate_storage_units = not plan.storage_kept_carriers
 
     if params.cluster_network.get("consider_efficiency_classes", False):
         carriers = []
@@ -1189,8 +1378,9 @@ if __name__ == "__main__":
             voltage_factor=snakemake.config["lines"].get("voltage_factor", False),
         )
 
-    if is_noop_clustering(cluster_wc, n_clusters, len(n.buses), aggregate_carriers, transport_model):
-        # Fast-path if no clustering is necessary
+    if n_clusters == len(n.buses) and not transport_model and not (plan.cluster_generators or plan.cluster_storage):
+        # Fast-path if no clustering is necessary: the buses stay and no carrier is at the
+        # cluster level (`all` with the default block, or a block that keeps every class).
         busmap = n.buses.index.to_series()
         linemap = n.lines.index.to_series()
         clustering = pypsa.clustering.spatial.Clustering(
@@ -1208,7 +1398,7 @@ if __name__ == "__main__":
             custom_busmap.index = custom_busmap.index.astype(str)
             logger.info(f"Imported custom busmap from {snakemake.input.custom_busmap}")
         elif n_clusters == len(n.buses) and not transport_model:
-            # keep every bus; only merge the generators of the aggregated carriers
+            # keep every bus; only merge the cluster-level carriers per bus
             custom_busmap = n.buses.index.to_series()
             logger.info(
                 f"Keeping all {n_clusters} buses and aggregating the generators of {sorted(aggregate_carriers)}."
@@ -1295,7 +1485,18 @@ if __name__ == "__main__":
             params.cluster_network["algorithm"],
             params.focus_weights,
             weighting_strategy=params.cluster_network.get("weighting_strategy", None),
+            aggregate_storage_units=aggregate_storage_units,
         )
+        if not aggregate_storage_units:
+            # mixed storage levels: merge the cluster-level carriers after the fact
+            post_aggregate_cluster_level(
+                clustering.n,
+                plan,
+                aggregate_carriers,
+                params.aggregation_strategies,
+                generators=False,
+                storage=True,
+            )
 
         # add interconnect information back to clustered network
         if topological_boundaries == "state":
@@ -1395,6 +1596,9 @@ if __name__ == "__main__":
         snakemake.config,
         **dict(wildcards=dict(snakemake.wildcards)),
     )
+    # The resolved block: add_extra_components refuses a network whose block differs
+    # from the one it resolves.
+    clustering.n.meta["clustering_resolution"] = resolution.to_dict()
 
     clustering.n.set_investment_periods(
         periods=snakemake.params.planning_horizons,
