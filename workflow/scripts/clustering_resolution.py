@@ -1,0 +1,603 @@
+"""Spatial resolution of each asset class: the ``clustering.resolution`` block.
+
+The block replaces the letters of the ``{clusters}`` wildcard (``4m``, ``4s``,
+``4c``, ``4a``). It has two axes, ``existing`` and ``new_build``, each mapping an
+asset class to a *level*:
+
+``base``
+    The asset's own row: an EIA unit (thermal, storage) or a Breakthrough plant
+    (hydro).
+``resource_region``
+    The ``{simpl}`` region: one row per (``{simpl}`` bus, carrier).
+``cluster``
+    The ``{clusters}`` bus: one row per (cluster bus, carrier).
+
+``overrides`` sets either axis for one carrier. ``load`` is fixed at ``cluster``
+(several loads on one bus are mathematically one load); it stays in the block so
+the block documents the whole network.
+
+During one release the letters are still accepted: :data:`LEGACY_SUFFIX_RESOLUTION`
+translates each letter into a full block and a deprecation warning is logged.
+A plain integer means the configured block; the default block is what ``m``
+meant. ``all`` with the default block keeps every asset class at its native
+level (:data:`LEGACY_ALL_RESOLUTION`), as the no-op clustering did.
+
+New thermal capacity is offered as a copy of each existing extendable thermal
+row, so ``new_build.thermal`` has one allowed value, ``cluster``. With
+``existing.thermal: base`` those copies are per unit (known issue, fixed by the
+generic-candidate follow-up); :func:`validate_clustering_resolution` warns.
+
+Imported at Snakemake parse time by ``workflow/rules/common.smk``, so it uses the
+standard library only.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DEFAULT_RESOLUTION",
+    "EXISTING_CLASSES",
+    "LEGACY_ALL_RESOLUTION",
+    "LEGACY_SUFFIX_RESOLUTION",
+    "LEVELS",
+    "NATIVE_LEVEL",
+    "NEW_BUILD_CLASSES",
+    "PROFILE_CARRIERS",
+    "Resolution",
+    "carrier_class",
+    "check_network_resolution",
+    "deprecation_messages",
+    "keeps_resource_regions",
+    "legacy_suffix_of",
+    "merge_block",
+    "parse_clusters",
+    "resolution_problems",
+    "resolve_resolution",
+    "thermal_base_messages",
+    "validate_clustering_resolution",
+    "write_if_changed",
+]
+
+LEVELS = ("base", "resource_region", "cluster")
+EXISTING_CLASSES = ("thermal", "renewable", "hydro", "storage")
+NEW_BUILD_CLASSES = ("thermal", "renewable", "storage")
+NATIVE_LEVEL = {"thermal": "base", "renewable": "resource_region", "hydro": "base", "storage": "base"}
+
+#: Generator carriers with a weather profile and a ``p_nom_max`` per ``{simpl}``
+#: region. Always class ``renewable``, whatever ``electricity.renewable_carriers`` says.
+PROFILE_CARRIERS = frozenset({"onwind", "offwind", "offwind_floating", "solar", "EGS"})
+
+#: StorageUnit carriers present without being listed as extendable.
+BASE_STORAGE_CARRIERS = frozenset({"battery", "PHS"})
+
+
+def _legacy(existing: tuple[str, str, str, str], new_build: tuple[str, str, str]) -> dict:
+    return {
+        "existing": dict(zip(EXISTING_CLASSES, existing)),
+        "new_build": dict(zip(NEW_BUILD_CLASSES, new_build)),
+        "load": "cluster",
+        "overrides": {},
+    }
+
+
+#: Translation of the deprecated ``{clusters}`` letters into a full block. Derived
+#: from the former ``parse_clusters_wildcard``; storage is merged per cluster bus
+#: under every letter (``StorageUnit`` was always aggregated, ``a`` included).
+#: ``new_build.thermal`` is ``cluster`` in all four: new thermal capacity is a copy
+#: of each existing extendable row, which is per unit where ``existing.thermal`` is
+#: ``base`` (``c``, ``a``).
+LEGACY_SUFFIX_RESOLUTION: dict[str, dict] = {
+    "m": _legacy(
+        ("cluster", "resource_region", "base", "cluster"),
+        ("cluster", "resource_region", "cluster"),
+    ),
+    "s": _legacy(
+        ("cluster", "cluster", "cluster", "cluster"),
+        ("cluster", "cluster", "cluster"),
+    ),
+    "c": _legacy(
+        ("base", "cluster", "cluster", "cluster"),
+        ("cluster", "cluster", "cluster"),
+    ),
+    "a": _legacy(
+        ("base", "resource_region", "base", "cluster"),
+        ("cluster", "resource_region", "cluster"),
+    ),
+}
+
+#: The ``clustering.resolution`` block of ``config.default.yaml`` (a test pins the two equal):
+#: what the plain integer and the ``m`` letter meant before the block existed.
+DEFAULT_RESOLUTION: dict = copy.deepcopy(LEGACY_SUFFIX_RESOLUTION["m"])
+
+#: ``{clusters}: all`` with the default block: every asset class at its native level
+#: (thermal, hydro and storage per unit, renewables per ``{simpl}`` region), as the
+#: former no-op clustering kept them. A non-default block with ``all`` is honoured as written.
+LEGACY_ALL_RESOLUTION: dict = _legacy(
+    ("base", "resource_region", "base", "base"),
+    ("cluster", "resource_region", "cluster"),
+)
+
+# Allowed levels per (axis, class) and the reason a rejected level is rejected.
+_ALLOWED = {
+    ("existing", "thermal"): LEVELS,
+    ("existing", "renewable"): ("resource_region", "cluster"),
+    ("existing", "hydro"): LEVELS,
+    ("existing", "storage"): LEVELS,
+    ("new_build", "thermal"): ("cluster",),
+    ("new_build", "renewable"): ("resource_region", "cluster"),
+    ("new_build", "storage"): ("cluster",),
+}
+
+_REASON_RENEWABLE_BASE = (
+    "renewable profiles and p_nom_max exist per {simpl} region only, and existing renewable capacity is "
+    "already summed per region; for substation resolution use {simpl}: all"
+)
+_REASON_CANDIDATE_BASE = "a candidate has no unit identity; candidates are offered per cluster bus"
+_REASON_CANDIDATE_RR = (
+    "candidates on one cluster bus that differ only in a {simpl} label are identical (a degenerate LP); "
+    "there is no information below the cluster bus"
+)
+_REASON_RENEWABLE_AXES = (
+    "one generator row carries a region's existing capacity and its expansion potential until "
+    "add_extra_components splits them after clustering, so PyPSA cannot aggregate the two axes differently"
+)
+_REASON_HYDRO_NEW_BUILD = "hydro is not extendable; it has no new_build axis"
+_REASON_LOAD = "several loads on one bus are mathematically one load; load is fixed at cluster"
+
+_CLUSTERS_RE = re.compile(r"^(\d+)([msac]?)$")
+
+_SUFFIX_DEPRECATION = (
+    "The {{clusters}} suffix letter {letter!r} (wildcard {wc!r}) is deprecated and will be removed after "
+    "one release; it is translated into clustering.resolution = {block}. Set clusters to the integer and "
+    "write the block instead."
+)
+_THERMAL_BASE_WARNING = (
+    "scenario.clusters {wc!r}: {cells} keep existing thermal units per unit (level 'base'). New thermal "
+    "capacity is offered as a copy of each existing extendable thermal row, so these carriers get "
+    "per-unit thermal expansion copies, not one candidate per cluster bus (known issue, fixed by the "
+    "generic thermal candidates follow-up)."
+)
+_EXCLUDE_DEPRECATION = (
+    "clustering.cluster_network.exclude_carriers is deprecated: {carriers} are translated into "
+    "clustering.resolution.overrides at their native level. Write the overrides instead."
+)
+
+
+def _reason(axis: str, cls: str, level: str) -> str:
+    if axis == "existing" and cls == "renewable" and level == "base":
+        return _REASON_RENEWABLE_BASE
+    if axis == "new_build" and level == "base":
+        return _REASON_RENEWABLE_BASE if cls == "renewable" else _REASON_CANDIDATE_BASE
+    if axis == "new_build" and level == "resource_region":
+        return _REASON_CANDIDATE_RR
+    return f"allowed levels are {list(_ALLOWED[(axis, cls)])}"
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """A resolved ``clustering.resolution`` block (defaults, letter and overrides applied)."""
+
+    existing: Mapping[str, str]
+    new_build: Mapping[str, str]
+    load: str
+    overrides: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    source: str = "config"  # "config" | "suffix:<letter>" | "all"
+
+    def existing_level(self, carrier: str, cls: str) -> str:
+        """Level of the existing rows of ``carrier`` (of class ``cls``)."""
+        override = self.overrides.get(carrier) or {}
+        return override.get("existing", self.existing[cls])
+
+    def new_build_level(self, carrier: str, cls: str) -> str | None:
+        """Level of the candidates of ``carrier``; ``None`` for hydro (not extendable)."""
+        if cls == "hydro":
+            return None
+        override = self.overrides.get(carrier) or {}
+        return override.get("new_build", self.new_build[cls])
+
+    def to_dict(self) -> dict:
+        """Plain, YAML/JSON-serialisable form with sorted keys (stamp file, ``n.meta``, manifest)."""
+        return {
+            "existing": dict(sorted(self.existing.items())),
+            "load": self.load,
+            "new_build": dict(sorted(self.new_build.items())),
+            "overrides": {c: dict(sorted(v.items())) for c, v in sorted(self.overrides.items())},
+            "source": self.source,
+        }
+
+
+def parse_clusters(wc: str | int) -> tuple[int | None, str]:
+    """Split the ``{clusters}`` wildcard into (count, deprecated letter).
+
+    ``"4a"`` -> ``(4, "a")``, ``"4"`` / ``4`` -> ``(4, "")``, ``"all"`` -> ``(None, "")``.
+    Raises ``ValueError`` on anything else.
+    """
+    if isinstance(wc, bool):
+        raise ValueError(f"unrecognised clusters wildcard {wc!r}; expected <int>, 'all' or <int>[m|s|c|a]")
+    if isinstance(wc, int):
+        if wc < 1:
+            raise ValueError(f"clusters wildcard must be a positive integer, got {wc!r}")
+        return wc, ""
+    text = str(wc)
+    if text == "all":
+        return None, ""
+    match = _CLUSTERS_RE.fullmatch(text)
+    if match is None:
+        raise ValueError(f"unrecognised clusters wildcard {wc!r}; expected <int>, 'all' or <int>[m|s|c|a]")
+    return int(match.group(1)), match.group(2)
+
+
+def carrier_class(carrier: str, component: str, renewable_carriers: Iterable[str]) -> str:
+    """Asset class of a carrier: ``storage``, ``hydro``, ``renewable`` or ``thermal``.
+
+    Every ``StorageUnit`` is ``storage``; Generator ``hydro`` is ``hydro``; the
+    renewable carriers (minus ``hydro``) and :data:`PROFILE_CARRIERS` are
+    ``renewable``; every other Generator carrier is ``thermal``. ``Load`` is ``load``.
+    """
+    if component == "StorageUnit":
+        return "storage"
+    if component == "Load":
+        return "load"
+    if component != "Generator":
+        raise ValueError(f"carrier_class: unsupported component {component!r}")
+    if carrier == "hydro":
+        return "hydro"
+    if carrier in PROFILE_CARRIERS or carrier in set(renewable_carriers):
+        return "renewable"
+    return "thermal"
+
+
+def _is_storage_carrier(carrier: str, storage_carriers: Iterable[str]) -> bool:
+    return (
+        carrier in set(storage_carriers)
+        or carrier in BASE_STORAGE_CARRIERS
+        or carrier.endswith("battery_storage")
+        or "PHS" in carrier
+    )
+
+
+def _override_class(carrier: str, renewable_carriers: Iterable[str], storage_carriers: Iterable[str] = ()) -> str:
+    if _is_storage_carrier(carrier, storage_carriers):
+        return "storage"
+    return carrier_class(carrier, "Generator", renewable_carriers)
+
+
+def merge_block(block: Mapping | None) -> dict:
+    """:data:`DEFAULT_RESOLUTION` deep-updated with a (possibly partial) block.
+
+    Unknown keys are kept, so :func:`resolution_problems` can name them.
+    """
+    merged = copy.deepcopy(DEFAULT_RESOLUTION)
+    if not block:
+        return merged
+    for key, value in block.items():
+        if key in ("existing", "new_build") and isinstance(value, Mapping):
+            merged[key].update(value)
+        elif key == "overrides":
+            overrides = merged["overrides"]
+            for carrier, axes in (value or {}).items():
+                overrides.setdefault(carrier, {}).update(dict(axes or {}))
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _exclude_overrides(exclude_carriers: Iterable[str]) -> dict[str, dict[str, str]]:
+    """``exclude_carriers`` entries as native-level overrides.
+
+    A renewable carrier gets both axes at ``resource_region`` (its axes must be
+    equal); every other carrier gets ``existing: base``.
+    """
+    overrides: dict[str, dict[str, str]] = {}
+    for carrier in exclude_carriers or ():
+        if carrier in PROFILE_CARRIERS:
+            overrides[carrier] = {"existing": "resource_region", "new_build": "resource_region"}
+        else:
+            overrides[carrier] = {"existing": "base"}
+    return overrides
+
+
+def resolve_resolution(cluster_wc, block: Mapping | None, exclude_carriers: Iterable[str] = ()) -> Resolution:
+    """Resolve the wildcard, the configured block and ``exclude_carriers`` into a :class:`Resolution`.
+
+    A deprecated letter is translated by :data:`LEGACY_SUFFIX_RESOLUTION`; ``all``
+    with the default block becomes :data:`LEGACY_ALL_RESOLUTION` (``source="all"``).
+
+    Raises
+    ------
+    ValueError
+        On an unparseable wildcard, a deprecated letter together with a block
+        that differs from :data:`DEFAULT_RESOLUTION`, or a carrier that is both
+        in ``exclude_carriers`` and in ``overrides``.
+    """
+    _, letter = parse_clusters(cluster_wc)
+    merged = merge_block(block)
+    if letter:
+        if merged != DEFAULT_RESOLUTION:
+            raise ValueError(
+                f"scenario.clusters {cluster_wc!r} carries the deprecated suffix letter {letter!r} and "
+                "clustering.resolution differs from the default block: set either the suffix or "
+                "clustering.resolution, not both.",
+            )
+        merged = copy.deepcopy(LEGACY_SUFFIX_RESOLUTION[letter])
+        source = f"suffix:{letter}"
+    elif str(cluster_wc) == "all" and merged == DEFAULT_RESOLUTION:
+        merged = copy.deepcopy(LEGACY_ALL_RESOLUTION)
+        source = "all"
+    else:
+        source = "config"
+
+    exclude = list(exclude_carriers or ())
+    clash = sorted(set(exclude) & set(merged["overrides"]))
+    if clash:
+        raise ValueError(
+            f"carriers {clash} are both in clustering.cluster_network.exclude_carriers and in "
+            "clustering.resolution.overrides; keep only the override.",
+        )
+    merged["overrides"].update(_exclude_overrides(exclude))
+
+    return Resolution(
+        existing=dict(merged.get("existing", {})),
+        new_build=dict(merged.get("new_build", {})),
+        load=merged.get("load", "cluster"),
+        overrides={c: dict(v) for c, v in merged["overrides"].items()},
+        source=source,
+    )
+
+
+def _check_level(cell: str, axis: str, cls: str, level, problems: list[str]) -> None:
+    if level not in LEVELS:
+        problems.append(f"{cell} = {level!r} is not a level; use one of {list(LEVELS)}.")
+        return
+    if level not in _ALLOWED[(axis, cls)]:
+        problems.append(f"{cell} = {level!r} is not allowed: {_reason(axis, cls, level)}.")
+
+
+def resolution_problems(
+    resolution: Resolution,
+    *,
+    known_carriers: set[str],
+    renewable_carriers: Iterable[str],
+    storage_carriers: Iterable[str] = (),
+) -> list[str]:
+    """Every rejected cell of ``resolution``, each message naming the cell and the reason (spec D2)."""
+    renewable_carriers = list(renewable_carriers)
+    prefix = "clustering.resolution"
+    problems: list[str] = []
+
+    for key in sorted(set(resolution.existing) - set(EXISTING_CLASSES)):
+        problems.append(f"{prefix}.existing.{key} is not an asset class; use one of {list(EXISTING_CLASSES)}.")
+    for key in sorted(set(resolution.new_build) - set(NEW_BUILD_CLASSES)):
+        reason = _REASON_HYDRO_NEW_BUILD if key == "hydro" else f"use one of {list(NEW_BUILD_CLASSES)}"
+        problems.append(f"{prefix}.new_build.{key} is not allowed: {reason}.")
+
+    for cls in EXISTING_CLASSES:
+        if cls in resolution.existing:
+            _check_level(f"{prefix}.existing.{cls}", "existing", cls, resolution.existing[cls], problems)
+        else:
+            problems.append(f"{prefix}.existing.{cls} is missing.")
+    for cls in NEW_BUILD_CLASSES:
+        if cls in resolution.new_build:
+            _check_level(f"{prefix}.new_build.{cls}", "new_build", cls, resolution.new_build[cls], problems)
+        else:
+            problems.append(f"{prefix}.new_build.{cls} is missing.")
+    if resolution.existing.get("renewable") != resolution.new_build.get("renewable"):
+        problems.append(
+            f"{prefix}.new_build.renewable = {resolution.new_build.get('renewable')!r} must equal "
+            f"existing.renewable = {resolution.existing.get('renewable')!r}: {_REASON_RENEWABLE_AXES}.",
+        )
+    if resolution.load != "cluster":
+        problems.append(f"{prefix}.load = {resolution.load!r} is not allowed: {_REASON_LOAD}.")
+
+    for carrier, axes in sorted(resolution.overrides.items()):
+        cell = f"{prefix}.overrides.{carrier}"
+        if carrier not in known_carriers:
+            problems.append(
+                f"{cell}: unknown carrier {carrier!r}; overrides name a carrier of electricity."
+                "conventional_carriers, renewable_carriers or extendable_carriers.",
+            )
+            continue
+        axes = dict(axes or {})
+        if not axes:
+            problems.append(f"{cell} is empty; set existing and/or new_build.")
+            continue
+        for key in sorted(set(axes) - {"existing", "new_build"}):
+            problems.append(f"{cell}.{key} is not an axis; use existing and/or new_build.")
+        cls = _override_class(carrier, renewable_carriers, storage_carriers)
+        if "existing" in axes:
+            _check_level(f"{cell}.existing", "existing", cls, axes["existing"], problems)
+        if "new_build" in axes:
+            if cls == "hydro":
+                problems.append(f"{cell}.new_build is not allowed: {_REASON_HYDRO_NEW_BUILD}.")
+            else:
+                _check_level(f"{cell}.new_build", "new_build", cls, axes["new_build"], problems)
+        if cls == "renewable":
+            existing = resolution.existing_level(carrier, cls)
+            new_build = resolution.new_build_level(carrier, cls)
+            if existing != new_build:
+                problems.append(
+                    f"{cell}: existing = {existing!r} and new_build = {new_build!r} must be equal for a "
+                    f"renewable carrier: {_REASON_RENEWABLE_AXES}.",
+                )
+    return problems
+
+
+def _get(config: Mapping, *keys, default=None):
+    node = config
+    for key in keys:
+        if not isinstance(node, Mapping) or key not in node:
+            return default
+        node = node[key]
+    return node
+
+
+def _known_carriers(config: Mapping) -> tuple[set[str], list[str], set[str]]:
+    elec = config.get("electricity") or {}
+    renewable = list(elec.get("renewable_carriers") or [])
+    extendable = elec.get("extendable_carriers") or {}
+    storage = set(extendable.get("StorageUnit") or []) | BASE_STORAGE_CARRIERS
+    known = (
+        set(elec.get("conventional_carriers") or [])
+        | set(renewable)
+        | set(extendable.get("Generator") or [])
+        | storage
+        | {"EGS"}
+    )
+    return known, renewable, storage
+
+
+def deprecation_messages(resolution: Resolution, cluster_wc, exclude_carriers: Iterable[str] = ()) -> list[str]:
+    """Deprecation warnings that apply to one resolved wildcard (letter, ``exclude_carriers``)."""
+    messages = []
+    if resolution.source.startswith("suffix:"):
+        letter = resolution.source.split(":", 1)[1]
+        block = {k: v for k, v in resolution.to_dict().items() if k != "source"}
+        messages.append(_SUFFIX_DEPRECATION.format(letter=letter, wc=str(cluster_wc), block=block))
+    exclude = list(exclude_carriers or ())
+    if exclude:
+        messages.append(_EXCLUDE_DEPRECATION.format(carriers=exclude))
+    return messages
+
+
+def thermal_base_messages(
+    resolution: Resolution,
+    cluster_wc,
+    renewable_carriers: Iterable[str] = (),
+    storage_carriers: Iterable[str] = (),
+) -> list[str]:
+    """Warning when existing thermal rows stay per unit (``base``), so expansion copies are per unit.
+
+    Covers ``existing.thermal`` and every override of a thermal carrier (including
+    those translated from ``exclude_carriers``) whose ``existing`` level is ``base``.
+    """
+    renewable_carriers = list(renewable_carriers)
+    cells = []
+    if resolution.existing.get("thermal") == "base":
+        cells.append("clustering.resolution.existing.thermal")
+    for carrier, axes in sorted(resolution.overrides.items()):
+        if (axes or {}).get("existing") != "base":
+            continue
+        if _override_class(carrier, renewable_carriers, storage_carriers) == "thermal":
+            cells.append(f"clustering.resolution.overrides.{carrier}.existing")
+    if not cells:
+        return []
+    return [_THERMAL_BASE_WARNING.format(wc=str(cluster_wc), cells=", ".join(cells))]
+
+
+def validate_clustering_resolution(config: Mapping) -> None:
+    """Parse-time check of ``clustering.resolution`` against every ``scenario.clusters`` entry.
+
+    Logs the deprecation warnings (suffix letters, ``exclude_carriers``) and the
+    per-unit thermal expansion warning (:func:`thermal_base_messages`).
+
+    Raises
+    ------
+    ValueError
+        Listing every problem at once.
+    """
+    block = _get(config, "clustering", "resolution")
+    exclude = _get(config, "clustering", "cluster_network", "exclude_carriers", default=[]) or []
+    clusters = _get(config, "scenario", "clusters", default=[])
+    if isinstance(clusters, str | int):
+        clusters = [clusters]
+    known, renewable, storage = _known_carriers(config)
+
+    problems: list[str] = []
+    warnings: list[str] = []
+    for entry in clusters or []:
+        try:
+            resolution = resolve_resolution(entry, block, exclude)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        for problem in resolution_problems(
+            resolution,
+            known_carriers=known | set(exclude),
+            renewable_carriers=renewable,
+            storage_carriers=storage,
+        ):
+            problems.append(f"scenario.clusters {entry!r}: {problem}")
+        warnings.extend(deprecation_messages(resolution, entry, exclude))
+        warnings.extend(thermal_base_messages(resolution, entry, renewable, storage))
+
+    for message in dict.fromkeys(warnings):
+        logger.warning(message)
+
+    if problems:
+        problems = list(dict.fromkeys(problems))
+        bullets = "\n".join(f"  ({i + 1}) {p}" for i, p in enumerate(problems))
+        raise ValueError(f"Invalid clustering.resolution — {len(problems)} problem(s):\n{bullets}")
+
+
+def keeps_resource_regions(resolution: Resolution, carriers: Iterable[str]) -> bool:
+    """True when every carrier in ``carriers`` keeps its ``{simpl}`` resource regions on both axes."""
+    for carrier in carriers:
+        cls = carrier_class(carrier, "Generator", ())
+        if resolution.existing_level(carrier, cls) != "resource_region":
+            return False
+        if cls != "hydro" and resolution.new_build_level(carrier, cls) != "resource_region":
+            return False
+    return True
+
+
+def legacy_suffix_of(resolution: Resolution) -> str | None:
+    """The deprecated letter whose block equals ``resolution`` (overrides ignored if empty), else ``None``."""
+    if resolution.overrides:
+        return None
+    current = {k: v for k, v in resolution.to_dict().items() if k != "source"}
+    for letter, block in LEGACY_SUFFIX_RESOLUTION.items():
+        if current == {k: (dict(sorted(v.items())) if isinstance(v, dict) else v) for k, v in block.items()}:
+            return letter
+    return None
+
+
+def check_network_resolution(meta: Mapping | None, expected: Resolution | Mapping, consumer: str) -> dict:
+    """Raise unless ``meta["clustering_resolution"]`` equals ``expected``; return the stored block.
+
+    ``cluster_network`` writes the block into ``n.meta``; every consumer resolves
+    the block from its own params and calls this, so a network clustered under
+    another block is never silently reused (e.g. a stale file under
+    ``--rerun-triggers mtime``). Compared as ``json.dumps(..., sort_keys=True)``.
+    """
+    expected = expected.to_dict() if isinstance(expected, Resolution) else dict(expected)
+    stored = (meta or {}).get("clustering_resolution")
+    if stored is None:
+        raise ValueError(
+            f"{consumer}: the network carries no meta['clustering_resolution'] (built before the "
+            "clustering.resolution block existed); re-run cluster_network.",
+        )
+    if json.dumps(stored, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(
+            f"{consumer}: the network was clustered with clustering.resolution {stored}, but this rule "
+            f"resolves {expected}; re-run cluster_network.",
+        )
+    return dict(stored)
+
+
+def write_if_changed(path: str | Path, text: str) -> bool:
+    """Write ``text`` to ``path`` unless the file already holds exactly that; True when written.
+
+    Leaves the mtime of an unchanged file alone, so the stamp only triggers a
+    rebuild under ``--rerun-triggers mtime`` when the resolved block changed.
+    """
+    path = Path(path)
+    if path.exists():
+        try:
+            if path.read_text() == text:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+    return True
