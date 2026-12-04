@@ -482,6 +482,24 @@ rule docs_simpl_resolutions:
         "scripts/plot_docs_figures.py"
 
 
+rule docs_figures_demand:
+    message:
+        "Rendering the demand-source comparison into docs/source/_static/generated/."
+    input:
+        efs=expand(
+            DATA + "nrel_efs/EFSLoadProfile_{efs_case}_{efs_speed}.csv",
+            efs_case=["Reference", "Medium", "High"],
+            efs_speed=["Slow", "Moderate", "Rapid"],
+        ),
+        eer=expand(DATA + "eer/{eer_file}", eer_file=EER_DEMAND_FILES),
+    output:
+        national="../docs/source/_static/generated/demand_sources_national.png",
+    resources:
+        mem_mb=32000,
+    script:
+        "scripts/plot_demand_sources.py"
+
+
 rule docs_rec_trading_zones:
     message:
         "Rendering the REC trading zone map into docs/source/_static/generated/."

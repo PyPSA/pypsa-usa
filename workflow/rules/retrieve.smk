@@ -67,9 +67,9 @@ rule retrieve_seismic_risk_mask:
 
 
 def efs_databundle(wildcards):
-    return {
-        "EFS": f"https://data.nlr.gov/system/files/126/EFSLoadProfile_{wildcards.efs_case}_{wildcards.efs_speed}.zip"
-    }
+    # One of the nine NREL zips held in Catalyst Cooperative's (PUDL) Zenodo
+    # archive of the EFS data; see EFS_ARCHIVE_URL in retrieve_databundles.py.
+    return {"EFS": f"EFSLoadProfile_{wildcards.efs_case}_{wildcards.efs_speed}.zip"}
 
 
 rule retrieve_nrel_efs_data:
