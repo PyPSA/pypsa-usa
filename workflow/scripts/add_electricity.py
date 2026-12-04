@@ -1229,11 +1229,24 @@ def attach_battery_storage(
     )
 
 
+#: Discharge hours of an existing pumped hydro plant missing from the ReEDS fleet data.
+DEFAULT_PHS_HOURS = 24.0
+
+
 def attach_phs_storage(
     n: pypsa.Network,
     plants: pd.DataFrame,
+    cap_existing_psh: str | None = None,
+    plant_counties: str | None = None,
 ):
-    """Attach existing pumped hydro storage from EIA prime mover PS units."""
+    """Attach existing pumped hydro storage from EIA prime mover PS units.
+
+    ``cap_existing_psh`` is ReEDS' existing fleet by county (``r``, operational
+    capacity [MW], max energy [MWh]) and ``plant_counties`` maps each EIA plant to
+    its ReEDS county. A plant discharges for its county's ``max_energy_MWh /
+    operational_capacity_MW`` hours, as ReEDS does with ``GSw_HydroPSHDurData``;
+    plants without one take :data:`DEFAULT_PHS_HOURS`.
+    """
     efficiency_dispatch = 0.894427191
     plants_filt = plants.query(
         "prime_mover_code == 'PS' and bus_assignment in @n.buses.index",
@@ -1243,8 +1256,27 @@ def attach_phs_storage(
         logger.info("No PHS storage units found in powerplants.csv.")
         return
 
+    hours = pd.Series(np.nan, index=plants_filt.index)
+    if cap_existing_psh is not None:
+        fleet = pd.read_csv(cap_existing_psh).groupby("r")[["operational_capacity_MW", "max_energy_MWh"]].sum()
+        county = pd.read_csv(plant_counties).set_index("plant_id_eia").r
+        hours = plants_filt.plant_id_eia.map(county).map(fleet.max_energy_MWh / fleet.operational_capacity_MW)
+    if hours.isna().any():
+        missing = plants_filt[hours.isna()].groupby("plant_name_eia").p_nom.sum()
+        logger.warning(
+            "No ReEDS storage duration for %d PHS plant(s) (%.0f MW); using %.0f h:\n%s",
+            len(missing),
+            missing.sum(),
+            DEFAULT_PHS_HOURS,
+            missing.to_string(),
+        )
+    hours = hours.fillna(DEFAULT_PHS_HOURS)
+
     logger.info(
-        f"Added PHS as Storage Units to the network.\n{np.round(plants_filt.p_nom.sum() / 1000, 2)} GW Power Capacity",
+        "Added PHS as Storage Units to the network: %.2f GW, %.1f GWh (%.1f h on average).",
+        plants_filt.p_nom.sum() / 1e3,
+        (plants_filt.p_nom * hours).sum() / 1e3,
+        (plants_filt.p_nom * hours).sum() / plants_filt.p_nom.sum(),
     )
 
     n.add(
@@ -1256,7 +1288,8 @@ def attach_phs_storage(
         p_nom_extendable=False,
         build_year=plants_filt.build_year.astype(int),
         lifetime=np.inf,
-        max_hours=24.0 / efficiency_dispatch,
+        # max_hours is stored energy over p_nom; the ReEDS hours are discharge energy
+        max_hours=hours / efficiency_dispatch,
         efficiency_store=efficiency_dispatch,
         efficiency_dispatch=efficiency_dispatch,
         cyclic_state_of_charge=True,
@@ -2284,6 +2317,8 @@ def main(snakemake):
     attach_phs_storage(
         n,
         plants,
+        snakemake.input.cap_existing_psh,
+        snakemake.input.existing_psh_counties,
     )
 
     interconnection_carriers = attach_wind_and_solar(

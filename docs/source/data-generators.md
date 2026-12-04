@@ -143,7 +143,7 @@ profile per technology to `resources/profiles/{interconnect}/profile_{technology
 
 **Enhanced Geothermal (EGS) and Pumped Hydro Storage (PHS)**: These resources require more complex modeling due to subsurface and surface characteristics. Regional supply curves for these resources, including capital costs and technical capacity, are incorporated from specialized datasets.
 
-- **PHS**: Uses data from the [NREL Closed-Loop PHS dataset](https://www2.nrel.gov/gis/psh-supply-curves).
+- **PHS**: Uses data from the [NREL Closed-Loop PHS dataset](https://www2.nrel.gov/gis/psh-supply-curves). Existing pumped hydro (EIA prime mover `PS`) takes the storage duration of its county in the ReEDS fleet data (`repo_data/psh/cap_existing_psh.csv`, from ORNL HydroSource), max energy over operational capacity; durations range from 4 h to over 100 h. Plants without ReEDS data keep 24 h.
 - **EGS**: Availability data is sourced from [FGEM](https://fgem.readthedocs.io/en/latest/), with further details to be provided in a forthcoming paper.
 
 

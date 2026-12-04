@@ -1020,6 +1020,8 @@ rule add_electricity:
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore_s{simpl}.geojson",
         reeds_shapes=GEOSPATIAL + "{interconnect}/reeds_shapes.geojson",
         powerplants="resources/powerplants/powerplants.csv",
+        cap_existing_psh="repo_data/psh/cap_existing_psh.csv",
+        existing_psh_counties="repo_data/psh/existing_psh_reeds_county.csv",
         plants_breakthrough=DATA + "breakthrough_network/base_grid/plant.csv",
         hydro_breakthrough=DATA + "breakthrough_network/base_grid/hydro.csv",
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
