@@ -13,10 +13,12 @@ No seeding step: ``workflow/Snakefile`` reads its whole layered base and the
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 WORKFLOW_DIR = Path(__file__).resolve().parents[2] / "workflow"
 
@@ -53,6 +55,14 @@ LOCAL_MIRROR_OVERRIDE = ["godeeep_cf_registry={local_root: /path/to/godeeep_mirr
             "cluster_network",
             CALIFORNIA_COUNTY_OVERRIDE + LOCAL_MIRROR_OVERRIDE,
         ),
+        # clustering.resolution: a numeric {clusters} with a non-default block,
+        # and a deprecated letter (translated into its block, with a warning).
+        (
+            "repo_data/config/config.test.yaml",
+            "cluster_network",
+            ["clustering={resolution: {existing: {thermal: base, storage: base}}}"],
+        ),
+        ("repo_data/config/config.test.yaml", "cluster_network", ["scenario={clusters: ['4a']}"]),
     ],
     ids=lambda v: "+".join(v) if isinstance(v, list) else v,
 )
@@ -116,6 +126,98 @@ def test_mirror_only_year_without_local_root_fails_at_parse_time():
     assert "2019" in output
     assert "config/config.site.yaml" in output
     assert "GODEEEP_LOCAL_ROOT" in output
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        (["clustering={resolution: {new_build: {thermal: base}}}"], "clustering.resolution.new_build.thermal"),
+        (
+            ["scenario={clusters: ['4m']}", "clustering={resolution: {existing: {thermal: resource_region}}}"],
+            "set either the suffix or",
+        ),
+    ],
+)
+def test_bad_resolution_block_fails_at_parse_time(overrides, message):
+    result = subprocess.run(
+        ["snakemake", "-n", "--configfile", "repo_data/config/config.test.yaml", "--quiet", "--config", *overrides],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert message in result.stdout + result.stderr
+
+
+STAMP_RUN = "pytest-resolution-stamp"
+
+
+@pytest.fixture
+def stamp_dir():
+    """The run's resources folder, removed before and after (the stamp is written by a dry run)."""
+    path = WORKFLOW_DIR / "resources" / STAMP_RUN
+    shutil.rmtree(path, ignore_errors=True)
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _dryrun_cluster_network(block):
+    overrides = [f"run={{name: {STAMP_RUN}}}"]
+    if block:
+        overrides.append(f"clustering={{resolution: {block}}}")
+    result = subprocess.run(
+        [
+            "snakemake",
+            "-n",
+            "--configfile",
+            "repo_data/config/config.test.yaml",
+            "--until",
+            "cluster_network",
+            "--rerun-triggers",
+            "mtime",
+            "--config",
+            *overrides,
+        ],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr + "\n".join(result.stdout.splitlines()[-50:])
+    return result.stdout
+
+
+@pytest.mark.fast
+def test_resolution_stamp_changes_only_with_the_block(stamp_dir):
+    """cluster_network reads a stamp of the resolved block, rewritten only when the block changes,
+    so under ``--rerun-triggers mtime`` a changed block re-runs cluster_network and an unchanged one
+    does not.
+    """
+    stamp = stamp_dir / "clustering_resolution_c4.yaml"
+
+    out = _dryrun_cluster_network(None)
+    match = re.search(r"^rule cluster_network:\n\s*input: (.*)$", out, re.MULTILINE)
+    assert match and f"resources/{STAMP_RUN}/clustering_resolution_c4.yaml" in match.group(1)
+    default = yaml.safe_load(stamp.read_text())
+    assert default["existing"] == {
+        "hydro": "base",
+        "renewable": "resource_region",
+        "storage": "cluster",
+        "thermal": "cluster",
+    }
+    assert default["source"] == "config"
+
+    mtime = stamp.stat().st_mtime_ns
+    os.utime(stamp, ns=(mtime - 10**9, mtime - 10**9))  # an old stamp, so a rewrite would show
+    mtime = stamp.stat().st_mtime_ns
+    _dryrun_cluster_network(None)
+    assert stamp.stat().st_mtime_ns == mtime
+
+    _dryrun_cluster_network("{existing: {thermal: base}}")
+    assert stamp.stat().st_mtime_ns > mtime
+    assert yaml.safe_load(stamp.read_text())["existing"]["thermal"] == "base"
 
 
 @pytest.mark.fast

@@ -16,6 +16,7 @@ from _helpers import (
     log_network_schema,
 )
 from add_electricity import VRE_PROFILE_CARRIERS, add_missing_carriers
+from clustering_resolution import check_network_resolution, resolve_resolution
 from constants import (
     BECCS_CO2_REMOVAL,
     GENERATOR_CAPEX_STRATEGIES,
@@ -1483,6 +1484,15 @@ def add_dac(n: pypsa.Network, config: dict, sector: bool):
 def main(snakemake) -> None:
     """Add the extra extendable components to the clustered network."""
     n = pypsa.Network(snakemake.input.network)
+    # The clustered network must have been built with the block resolved now
+    # (the stamp input of cluster_network normally guarantees it).
+    resolution = resolve_resolution(
+        snakemake.wildcards.clusters,
+        snakemake.params.resolution,
+        snakemake.params.exclude_carriers or (),
+    )
+    clustering_resolution = check_network_resolution(n.meta, resolution, "add_extra_components")
+
     schema_entry = log_network_schema(n, stage="entry")
     elec_config = snakemake.config["electricity"]
 
@@ -1712,6 +1722,7 @@ def main(snakemake) -> None:
 
     n.consistency_check()
     n.meta = dict(snakemake.config, **dict(wildcards=dict(snakemake.wildcards)))
+    n.meta["clustering_resolution"] = clustering_resolution
     log_network_schema(n, stage="exit", baseline=schema_entry)
     n.export_to_netcdf(snakemake.output[0])
 

@@ -108,6 +108,15 @@ def test_default_block_equals_m():
     assert legacy_suffix_of(resolve_resolution(4, {})) == "m"
 
 
+def test_config_default_block_equals_the_constant():
+    """``config.default.yaml`` carries the default block verbatim (the constant is only the fallback)."""
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "repo_data", "config", "config.default.yaml")
+    with open(path) as fh:
+        config = yaml.safe_load(fh)
+    assert config["clustering"]["resolution"] == DEFAULT_RESOLUTION
+    validate_clustering_resolution(config)
+
+
 def test_plain_integer_takes_the_configured_block():
     block = {"existing": {"thermal": "base"}}
     res = resolve_resolution("4", block)

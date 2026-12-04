@@ -1282,6 +1282,7 @@ rule cluster_network:
         s_max_pu=config_provider("lines", "s_max_pu", default=0.7),
     input:
         network=NETWORKS + "{interconnect}/elec_s{simpl}_l_pp.pkl",
+        resolution_stamp=clustering_resolution_stamp,
         regions_onshore=GEOSPATIAL + "{interconnect}/regions_onshore_s{simpl}.geojson",
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore_s{simpl}.geojson",
         custom_busmap=(
@@ -1373,6 +1374,10 @@ rule add_extra_components:
         ),
         transmission_network=config_provider("model_topology", "transmission_network"),
         costs=config_provider("costs"),
+        resolution=config_provider("clustering", "resolution", default=None),
+        exclude_carriers=config_provider(
+            "clustering", "cluster_network", "exclude_carriers", default=[]
+        ),
     output:
         NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}_ec.nc",
     log:

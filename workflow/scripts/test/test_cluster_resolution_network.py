@@ -329,3 +329,52 @@ def test_post_aggregate_merges_cluster_level_carriers_on_a_clustered_network():
     assert ccgt.at["s1 CCGT", "p_nom"] == pytest.approx(600.0)
     assert (ccgt.region_level == LEVEL_CLUSTER).all()
     assert set(clustering.n.storage_units.index) == {"1001_B1", "1002_B1", "2001"}  # storage base
+
+
+# --------------------------------------------------------------------------- n.meta check
+
+
+def _add_extra_components_snakemake(network_path, clusters, block=None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        input=SimpleNamespace(network=str(network_path)),
+        wildcards=SimpleNamespace(clusters=clusters),
+        params=SimpleNamespace(resolution=block, exclude_carriers=[]),
+    )
+
+
+@pytest.mark.parametrize(
+    "stored,expected_message",
+    [
+        ({"existing": {"thermal": "base"}}, "was clustered with clustering.resolution"),
+        (None, "carries no meta['clustering_resolution']"),
+    ],
+)
+def test_add_extra_components_rejects_stale_meta(tmp_path, stored, expected_message):
+    """A network clustered under another block (or before the block existed) is refused before any work."""
+    import add_extra_components as aec
+
+    n = cluster_with(unit_network(), "1")
+    if stored is None:
+        n.meta = {}
+    else:
+        n.meta = {"clustering_resolution": resolve_resolution("1", stored).to_dict()}
+    path = tmp_path / "elec_s3_c1.nc"
+    n.export_to_netcdf(path)
+
+    with pytest.raises(ValueError, match=re.escape(expected_message)):
+        aec.main(_add_extra_components_snakemake(path, "1"))
+
+
+def test_resolved_block_survives_netcdf_and_passes_the_check(tmp_path):
+    from clustering_resolution import check_network_resolution
+
+    n = cluster_with(unit_network(), "1")
+    n.meta = {"clustering_resolution": resolve_resolution("1", None).to_dict()}
+    path = tmp_path / "elec_s3_c1.nc"
+    n.export_to_netcdf(path)
+    stored = check_network_resolution(pypsa.Network(path).meta, resolve_resolution("1", {}), "test")
+    assert stored == resolve_resolution("1", None).to_dict()
+    with pytest.raises(ValueError):
+        check_network_resolution(pypsa.Network(path).meta, resolve_resolution("1m", None), "test")

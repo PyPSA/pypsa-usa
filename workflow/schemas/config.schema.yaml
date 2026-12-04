@@ -72,7 +72,17 @@ properties:
       planning_horizons:
         type: array
         items: {type: integer}
-      clusters: {type: array}
+      clusters:
+        description: >
+          Final cluster count per scenario: an integer or "all". The suffix letters
+          m/s/c/a are deprecated (one release) and translated into a
+          clustering.resolution block; drop [msac]? from the pattern when the
+          deprecation ends.
+        type: array
+        items:
+          anyOf:
+            - {type: integer, minimum: 1}
+            - {type: string, pattern: "^([0-9]+[msac]?|all)$"}
       simpl: {type: array}
       ll: {type: array}
       opts: {type: array}
@@ -507,6 +517,41 @@ properties:
           exclude_carriers: {type: array}
           consider_efficiency_classes: {type: boolean}
           feature: {type: string}
+      resolution:
+        description: >
+          Spatial resolution of each asset class (replaces the {clusters} suffix
+          letters). Partial blocks merge over the default in
+          scripts/clustering_resolution.py; the cells the schema admits but the
+          model cannot honour are rejected at parse time by
+          clustering_resolution.validate_clustering_resolution.
+        type: object
+        additionalProperties: false
+        properties:
+          existing:
+            type: object
+            additionalProperties: false
+            properties:
+              thermal: {enum: [base, resource_region, cluster]}
+              renewable: {enum: [base, resource_region, cluster]}
+              hydro: {enum: [base, resource_region, cluster]}
+              storage: {enum: [base, resource_region, cluster]}
+          new_build:
+            type: object
+            additionalProperties: false
+            properties:
+              thermal: {enum: [base, resource_region, cluster]}
+              renewable: {enum: [base, resource_region, cluster]}
+              storage: {enum: [base, resource_region, cluster]}
+          load: {enum: [cluster]}
+          overrides:
+            type: [object, "null"]
+            additionalProperties:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                existing: {enum: [base, resource_region, cluster]}
+                new_build: {enum: [base, resource_region, cluster]}
       aggregation_strategies: {type: object}
       temporal:
         type: object
