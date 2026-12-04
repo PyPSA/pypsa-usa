@@ -860,6 +860,29 @@ def test_rps_and_ces_in_one_zone_and_year_get_one_constraint_each(policy_network
     assert sorted(names) == ["GlobalConstraint-CA_2030_ces_limit", "GlobalConstraint-CA_2030_rps_limit"]
 
 
+def test_rps_requirement_is_not_overwritten_by_a_ces_row_with_the_same_label(policy_network, tmp_path):
+    """The RPS and CES tables both start at label 0; each standard keeps its own requirement (#996)."""
+    from opts.policy import add_RPS_constraints
+
+    (tmp_path / "rps.csv").write_text("t,st,rps_all,rps_solar,rps_wind\n2030,CA,0.5,0,0\n")
+    (tmp_path / "ces.csv").write_text("*t,st,Value\n2030,TX,0.2\n")
+    (tmp_path / "custom.csv").write_text("planning_horizon,region,carrier,pct\n")
+    config = {"electricity": {"portfolio_standards": str(tmp_path / "custom.csv")}}
+    inputs = {"rps_reeds": str(tmp_path / "rps.csv"), "ces_reeds": str(tmp_path / "ces.csv")}
+    snakemake = type("MockSnakemake", (), {"input": type("Input", (), inputs)})
+
+    n = policy_network
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints(n, config, snakemake=snakemake)
+
+    def demand(state):
+        buses = n.buses.index[n.buses.reeds_state == state]
+        return n.loads_t.p_set.loc[2030, n.loads.index[n.loads.bus.isin(buses)]].sum().sum()
+
+    assert float(n.model.constraints["GlobalConstraint-CA_2030_rps_limit"].rhs) == int(0.5 * demand("CA"))
+    assert float(n.model.constraints["GlobalConstraint-TX_2030_ces_limit"].rhs) == int(0.2 * demand("TX"))
+
+
 def test_tct_existing_target_on_a_string_csv(policy_network, tmp_path):
     """A ``max: existing`` row, read by pandas 3 as a str row, gets a numeric max constraint."""
     from opts.policy import add_technology_capacity_target_constraints
