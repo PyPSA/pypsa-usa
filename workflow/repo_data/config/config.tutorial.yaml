@@ -35,7 +35,7 @@ run:
 scenario:
   interconnect: [western]                # pinned: the tutorial is a CA slice of the Western Interconnect
   planning_horizons: [2050]              # single horizon keeps the solve small
-  clusters: [4]                          # 4 clusters; renewables keep simpl-level resource zones (default, formerly 4m)
+  clusters: [4]                          # 4 clusters; every generator and storage unit merged per cluster bus (clustering.resolution below)
   scope: "total"                         # demand scope; urban | rural | total
 
 
@@ -45,6 +45,26 @@ scenario:
 model_topology:
   include:
     reeds_state: ['CA']                  # restrict the network to California REeDS zones
+
+
+# ====================================================================
+# CLUSTERING — one generator per bus and carrier
+# ====================================================================
+# Every asset class merged per cluster bus (the former `4s`): the smallest
+# tutorial network. The default (`config.default.yaml`) keeps renewables per
+# {simpl} region.
+clustering:
+  resolution:
+    existing:
+      thermal:   cluster
+      renewable: cluster
+      hydro:     cluster
+      storage:   cluster
+    new_build:
+      thermal:   cluster
+      renewable: cluster                 # must equal existing.renewable
+      storage:   cluster
+    load:        cluster
 
 
 # ====================================================================

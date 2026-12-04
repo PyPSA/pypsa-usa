@@ -48,6 +48,9 @@
   - Generators and storage units carry three new string columns, `resource_region`,
     `region_level` and `cf_source`, naming the `{simpl}` region and the capacity-factor rows
     of each row ({doc}`model-components`). No value the model reads changes.
+  - The tutorial merges every asset class per cluster bus (an explicit block, the former
+    `4s`), which makes its network smaller than before: renewables are merged per cluster
+    bus instead of being kept per `{simpl}` region.
 
 ## v1.1.0 (2026-12-05)
 
