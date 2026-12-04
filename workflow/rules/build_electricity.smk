@@ -1294,6 +1294,7 @@ rule cluster_network:
         itl_trans_grp="repo_data/ReEDS_Constraints/transmission/itl_NARIS_transgrp.csv",
         itl_costs_reeds_zone="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_ba.csv",
         itl_costs_county="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_county.csv",
+        itl_adjacency_county="repo_data/ReEDS_Constraints/transmission/r_rr_adj_county.csv",
         itl_state="repo_data/ReEDS_Constraints/transmission/itl_NARIS_state.csv",
         itl_costs_state="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_state.csv",
         transmission_basecost="repo_data/ReEDS_Constraints/transmission/rev_transmission_basecost.csv",
