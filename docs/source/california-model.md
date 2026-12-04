@@ -54,7 +54,7 @@ Scenario settings as shipped: `interconnect: western`, `simpl: 75`, `clusters: 4
 | **Unit-commitment parameters** | WECC Anchor Data Set thermal tables, merged onto the EIA fleet and clamped to per-carrier bounds | `merge_ads_data` → `sanitize_uc_parameters` | `workflow/repo_data/plants/`, `UC_BOUNDS` in `build_powerplants.py` |
 | **Renewable profiles** | [GODEEEP](https://www.pnnl.gov/projects/godeeep) capacity factors, weighted by NREL reV land-access availability | `renewable: dataset: godeeep`, `renewable_land_access: reference` | Zenodo (see [Weather years](ca-weather-years)) |
 | **Transmission backbone** | ReEDS/NARIS zonal network | `model_topology: transmission_network: reeds` | `workflow/repo_data/ReEDS_Constraints/transmission/` |
-| **Trade capacity** | NARIS AC flowgate ratings on the footprint boundary | `imports/exports: capacity_limit: true` | `transmission_capacity_init_AC_ba_NARIS2024.csv` (or `..._county_...` at county resolution) |
+| **Trade capacity** | NARIS AC flowgate ratings on the footprint boundary | `imports/exports: capacity_limit: true` | `itl_NARIS_ba.csv` (or `..._county_...` at county resolution) |
 | **Trade interface caps** | CPUC RESOLVE aggregate CAISO interface limits | `model_topology: interface_transmission_limits: true` | `config/policy_constraints/transmission_interface_limits.csv` |
 | **Trade prices** | Imports: flat \$60/MWh. Exports: EIA wholesale electricity prices for the weather year (`wholesale` is available for imports too, but is retail-priced — [#807](https://github.com/PyPSA/pypsa-usa/issues/807)) | `imports: costs: 60`; `exports: costs: wholesale` | flat value in the config; EIA API (`config/config.api.yaml`) for exports |
 | **Out-of-state contracts** | CPUC ledger of physically out-of-state units serving California load (75 rows, 11,173 MW) | `electricity: remote_contracted_resources: enable: true` | `workflow/repo_data/CPUC/servm_out_of_state_units.csv` |
@@ -139,8 +139,8 @@ The footprint is set once, by `model_topology: include: reeds_state: ['CA']` (eq
 
 | `topological_boundaries` | `clusters` | `simpl` | NARIS flowgate file |
 | --- | --- | --- | --- |
-| `reeds_zone` (shipped default) | `4` — the four California ReEDS zones | `75` | `transmission_capacity_init_AC_ba_NARIS2024.csv` |
-| `county` | `58` — the 58 California counties | `'county'` (county-FIPS fast path) or any number ≥ 58 | `transmission_capacity_init_AC_county_NARIS2024.csv` |
+| `reeds_zone` (shipped default) | `4` — the four California ReEDS zones | `75` | `itl_NARIS_ba.csv` |
+| `county` | `58` — the 58 California counties | `'county'` (county-FIPS fast path) or any number ≥ 58 | `itl_NARIS_county.csv` |
 
 `clusters` cannot go below the number of zones in the footprint, which is why the zonal case is
 pinned to 4. The county case is pinned to 58 because the county NARIS interface table carries

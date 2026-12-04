@@ -74,7 +74,7 @@ model_topology:
 ```
 
 `add_extra_components` switches from the balancing-area NARIS flowgate file to the county one
-(`transmission_capacity_init_AC_county_NARIS2024.csv`) automatically when
+(`itl_NARIS_county.csv`) automatically when
 `topological_boundaries` is `county` — no other key needs changing. `config.california.yaml`
 carries this same block as a commented alternative.
 

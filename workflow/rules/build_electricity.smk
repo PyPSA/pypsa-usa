@@ -1289,12 +1289,12 @@ rule cluster_network:
             else []
         ),
         tech_costs=COSTS + f"costs_{config['scenario']['planning_horizons'][0]}.csv",
-        itl_reeds_zone="repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_ba_NARIS2024.csv",
-        itl_county="repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_county_NARIS2024.csv",
-        itl_trans_grp="repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_transgrp_NARIS2024.csv",
+        itl_reeds_zone="repo_data/ReEDS_Constraints/transmission/itl_NARIS_ba.csv",
+        itl_county="repo_data/ReEDS_Constraints/transmission/itl_NARIS_county.csv",
+        itl_trans_grp="repo_data/ReEDS_Constraints/transmission/itl_NARIS_transgrp.csv",
         itl_costs_reeds_zone="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_ba.csv",
         itl_costs_county="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_county.csv",
-        itl_state="repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_state_NARIS2024.csv",
+        itl_state="repo_data/ReEDS_Constraints/transmission/itl_NARIS_state.csv",
         itl_costs_state="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_state.csv",
         transmission_basecost="repo_data/ReEDS_Constraints/transmission/rev_transmission_basecost.csv",
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
@@ -1322,9 +1322,9 @@ def flowgates_for_extra_components(wildcards):
     if not config["model_topology"]["transmission_network"] == "reeds":
         return []
     if config["model_topology"]["topological_boundaries"] == "county":
-        return "repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_county_NARIS2024.csv"
+        return "repo_data/ReEDS_Constraints/transmission/itl_NARIS_county.csv"
     else:  # bas and states use the same flowgates
-        return "repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_ba_NARIS2024.csv"
+        return "repo_data/ReEDS_Constraints/transmission/itl_NARIS_ba.csv"
 
 
 rule add_extra_components:
