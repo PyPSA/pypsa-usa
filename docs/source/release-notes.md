@@ -1,6 +1,139 @@
 (release-notes)=
 # Release Notes
 
+## v1.1.0 (2026-12-04)
+
+v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
+costs, and moves the cost inputs to the 2025 NREL ATB, AEO2026 and PUDL `v2026.10.0`. It
+also fixes a large set of bugs found since v1.0.0, several of which change results. If you
+are migrating a configuration from v1.0.0, start with the breaking changes below: a few
+values that v1.0.0 accepted now fail schema validation when the config is parsed.
+
+### Breaking changes
+
+- **`costs: atb: model_case` takes the 2025 ATB cases.** Valid values are `R&D`,
+  `R&D + TC`, `Exp` and `Exp + TC` (`TC` = with tax credits). `Market` is no longer
+  published and now fails validation. The default is `R&D + TC`. See {doc}`data-costs`.
+- **`costs: aeo: scenario` takes AEO2026 case names.** `reference` is kept (it maps to the
+  AEO2026 Counterfactual Baseline); `high` and `low` are replaced by the AEO2026 cases, such
+  as `high_oil_and_gas_supply` and `low_oil_and_gas_supply`.
+- **Tax credits come from the ATB case by default.** The shipped `itc_modifier` and
+  `ptc_modifier` tables (30% ITC, 27.50 USD/MWh PTC) are gone; both default to `null`, and a
+  `+ TC` case carries ATB's ITC and levelized PTC. Either key can still be set per carrier,
+  now as one number or as `{build year: value}` per vintage. A positive value you set
+  replaces the ATB credits for that carrier.
+- **`hydrogen_ct` is replaced by `OCHT` and `CCHT`** (hydrogen-fired combustion turbine and
+  combined cycle). Rename it in `electricity: extendable_carriers: Generator` and in
+  `costs: min_year`.
+- **ReEDS RPS and CES files must be in long format.** The bundled
+  `policy_constraints/reeds/` files are updated to ReEDS release `2026.09.21`. A custom
+  `rps_fraction.csv` or `ces_fraction.csv` in the old wide layout (`st, 2010, ..., 2050`)
+  now raises an error; convert it to the `t,st,...` layout of the bundled files.
+- **`sector: service_sector: water_heating` (`simple_storage`, `n_hours`) was removed.**
+  Storage water heaters are now always modelled as a heater charging a tank sized by the
+  unit's energy-to-power ratio. Delete the block.
+
+### New features
+
+- **Hydrogen sector (`H` in the `sector` wildcard: `E-H`, `E-G-H`).** State hydrogen buses
+  with EER ADP 2024 non-power demand (`sector: hydrogen: demand_scenario`), electrolysis and
+  SMR with and without CCS, new underground storage and pipelines between states, and
+  optional retrofits of gas pipelines and storage to hydrogen
+  (`sector: natural_gas: retrofit`). See {doc}`data-hydrogen`.
+- **Gas-plant retrofits** (`electricity: retrofit`): existing OCGT to OCHT, CCGT to CCHT or
+  to 90% carbon capture (`CCGT-90CCS`). Off by default.
+- **ReEDS renewable resources** (`renewable: dataset: reeds`): onshore wind, offshore wind
+  and solar from the ReEDS supply curves and hourly capacity factors, for one weather year in
+  2007-2013 or 2016-2023. The land-access variant follows `renewable_land_access`.
+- **Regional capital costs from ReEDS** (`costs: regional_multipliers`, on by default):
+  new generators and storage take the ReEDS county overnight-capex multipliers. The optional
+  `renewable_interconnection` switch prices wind and solar grid connection per site; it is
+  off by default until the supply curves are binned (issue #849).
+- **Regional transmission costs** (`lines: regional_costs`, on by default): new AC lines and
+  HVDC links are priced by the ReEDS county-pair route cost instead of one national cost per
+  km. `lines: voltage_factor` optionally scales AC costs by voltage class.
+- **Biomass with 95% carbon capture** (`biomass-95CCS`).
+- **One dollar year for all costs** (`costs: dollar_year: 2023`). Inputs in other dollar
+  years or currencies are converted on the way in.
+
+### Data updates
+
+- **2025 NREL ATB and PUDL `v2026.10.0`** for candidate-resource costs; nuclear, SMR and
+  biomass fuel costs now come from the ATB as well.
+- **AEO2026 fuel prices for every gas, coal and oil plant**, existing and new, per
+  investment period (replacing the plant-level EIA-923 fuel costs, unless
+  `conventional: dynamic_fuel_price` is on). Gas production is priced at the AEO2026 Lower 48
+  supply price.
+- **Natural gas supply chain**: production and pipeline losses, fixed O&M, optional
+  economic retirement (`sector: natural_gas: economic_retirement`), underground storage sized
+  from EIA-191 reservoir capacities, and linepack sized per pipeline class (new
+  `sector: natural_gas: linepack` settings). See {doc}`data-naturalgas`.
+- **EFS demand profiles are downloaded from the Zenodo archive** of the NREL EFS data,
+  because the NREL data catalog is offline. Extraction no longer needs `unzip` or `tar`.
+- **ReEDS state policy inputs** updated to release `2026.09.21`.
+
+### Correctness fixes
+
+These change results for the runs they affect.
+
+- **`eia` and `ferc` demand growth was double-counted.** The AEO scaler summed two AEO
+  editions; demand growth from 2022 to 2050 falls from 2.70x to 1.22x.
+- **States split across interconnects now get only their share of demand**, instead of the
+  whole state's demand in each interconnect.
+- **RPS and CES constraints are weighted by `snapshot_weightings`**, so they hold for
+  energy under time aggregation, and a zone's RPS and CES in one year are now separate
+  constraints instead of colliding.
+- **CO2 and fuel supply limits apply per investment period** in multi-period runs, not to
+  all periods combined. This also fixes a `REM` `KeyError` in multi-period runs.
+- **Existing batteries retire.** Clustered storage units now keep their build year and
+  lifetime, and new batteries and later generator vintages use technical lifetimes rather
+  than cost-recovery periods.
+- **Investment period weightings survive `average_every_nhours`** (the `Nh` option), so
+  discounting is correct in resampled multi-period runs.
+- **Renewables without resource sites are no longer offered at every bus** with unlimited
+  potential; nuclear is no longer offered twice at buses with an existing plant.
+- **Transmission costs**: DC link pairs pay the corridor cost once instead of twice, and
+  ReEDS backfill lines are priced per MW.
+- **TAMU transformer impedances** are now on the transformer's own rating.
+- **CEMS heat rates are screened for outliers** before they replace the PUDL heat rates.
+- **Generator VOM is the plant value**, and new builds take ATB parameters.
+- **CCS plants keep their names and capital costs** with CO2 storage, so RPS, CES and
+  capacity targets still count them, and `co2: storage: true` runs under PyPSA 1.x.
+- **Sector models**: the `E-G` build and sector CO2 limits run under PyPSA 1.x and
+  pandas 3; service-sector heating and cooling loads are converted to useful energy; sector
+  demand profiles are aligned in time (UTC); heating, cooling and water-heater costs are
+  corrected; natural gas trade limits are scaled to the modelled hours.
+- **Leap years** are laid onto the model calendar the same way for every input.
+
+### Workflow
+
+- **Clustering no longer needs Gurobi or Ipopt.** Clusters are distributed among regions
+  with a linopy quadratic program, so a `uv` install with HiGHS can cluster.
+- **`{clusters}` equal to the bus count now merges generators** per bus (unless the `a`
+  suffix is used), shrinking the model.
+- **HiGHS runs crossover by default** (`run_crossover: "on"`), fixing `unknown` statuses on
+  sector networks and negative dispatch in the production chart.
+- **Inland footprints build**: an empty offshore region no longer fails clustering or
+  profile building, and `topological_boundaries: state` works with regional constraints and
+  `plot_statistics`.
+- **`demand: profile: eia` builds again** after substation aggregation.
+- **`simpl: county` splits clusters at interconnection seams**, so `usa` runs cluster.
+- **Parse-time warnings for carriers in the wrong `extendable_carriers` list.**
+- **`config.sector.yaml` is seeded by `init_pypsa_usa.sh`** and loaded as a per-user
+  overlay, like `config.api.yaml` and `config.slurm.yaml`.
+- **The Slurm driver is site-agnostic.** `run_slurm.sh` takes ordinary snakemake arguments,
+  and account, partition and mail come from `SBATCH_ACCOUNT`, `SBATCH_PARTITION` and
+  `SBATCH_MAIL_USER`. See "Running on HPC Cluster" in {doc}`about-usage`.
+- Emission charts draw one panel per investment period, and `add_demand` requests far less
+  memory.
+
+### Documentation
+
+- The ERL transmission paper is now the recommended citation.
+- New and restructured pages on electricity demand ({doc}`data-demand`), hydrogen
+  ({doc}`data-hydrogen`), the conventional config section, and AI use in contributions
+  ({doc}`ai-use`).
+
 ## v1.0.0 (2026-10-05)
 
 v1.0.0 restructures the workflow around **early spatial
