@@ -182,6 +182,7 @@ costs:
   regional_multipliers:
     enable: false
     renewable_interconnection: false
+    renewable_interconnection_reinforcement: false
     column_to_tech:
   min_year:
     hydrogen_ct: 2040

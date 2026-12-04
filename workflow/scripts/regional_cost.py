@@ -47,8 +47,9 @@ clustered buses no longer carry a reliable ``county``.
 Wind and solar interconnection cost (site)
 ------------------------------------------
 ``reg_cap_cost_diff`` has no wind or UPV column. Wind and solar instead get the
-ReEDS per-site interconnection cost (spur line + point of interconnection +
-network reinforcement), capacity-weighted per bus in ``build_renewable_profiles``
+ReEDS per-site interconnection cost (spur line + point of interconnection, plus
+the export cable offshore; network reinforcement only on request, see
+``reeds_vre.load_interconnection_costs``), capacity-weighted per bus in ``build_renewable_profiles``
 and stored in the profile as ``constants.RENEWABLE_INTERCONNECTION_COL``. It replaces
 the ATB's uniform ``capex_grid_connection_per_kw``, which ``annualized_capex_fom``
 already holds, so the generic connection cost is not counted twice. It is switched
@@ -625,7 +626,7 @@ def renewable_interconnection_capital_cost(
     ``annualized_capex_fom`` is ``rate * (overnight + grid connection +
     construction finance) * 1e3 + FOM * 1e3`` with ``rate`` the carrier's capital
     charge rate, so this swaps only the ATB's generic
-    grid connection for the site-resolved spur/POI/reinforcement cost; overnight
+    grid connection for the site-resolved interconnection cost; overnight
     capex, construction finance and FOM are untouched. ``interconnection_capex`` is
     overnight USD/MW of the same dollar year as ``costs`` (a Series, one value per
     component). A missing or non-positive value keeps the uniform ATB cost.

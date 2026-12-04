@@ -1,6 +1,22 @@
 (release-notes)=
 # Release Notes
 
+## Upcoming release (in development)
+
+### Correctness fixes
+
+These change results for the runs they affect.
+
+- **The ReEDS wind and solar interconnection cost leaves out network reinforcement**
+  (issue #1015). With `costs: regional_multipliers: renewable_interconnection: true` the
+  per-site cost is now spur line + point of interconnection (plus the radial export cable
+  offshore) instead of ReEDS's total. Reinforcement prices upgrades of the existing grid
+  between the point of interconnection and a load centre, which the model's own expandable
+  lines already represent, and ReEDS drops it at county resolution. On land it is most of
+  the total: the median site falls from about 453,000 to 63,000 USD/MW (2023 USD). The new
+  `renewable_interconnection_reinforcement: true` (default `false`) adds it back. Profiles
+  built before this change keep the old cost until `build_renewable_profiles` is rerun.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional

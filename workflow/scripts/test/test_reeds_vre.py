@@ -267,6 +267,99 @@ def test_shipped_interconnection_tables_convert_dollar_year(tech):
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(
+    ("tech", "kind", "extra"),
+    [
+        ("onwind", "land", []),
+        ("solar", "land", []),
+        ("offwind", "offshore", ["cost_export_usd_per_mw|radial"]),
+        ("offwind_floating", "offshore", ["cost_export_usd_per_mw|radial"]),
+    ],
+)
+def test_interconnection_cost_leaves_out_reinforcement_by_default(tmp_path, tech, kind, extra):
+    """Default is spur + POI (+ offshore export); reinforcement only on request, then equal to the ReEDS total."""
+    columns = {
+        "cost_spur_usd_per_mw": [10.0, 20.0],
+        "cost_poi_usd_per_mw": [1.0, 2.0],
+        "cost_reinforcement_usd_per_mw": [100.0, 200.0],
+        "cost_export_usd_per_mw|radial": [1000.0, 2000.0],
+        "cost_export_usd_per_mw|meshed": [5000.0, 5000.0],
+        "dist_spur_km": [3.0, 4.0],
+    }
+    path = tmp_path / f"interconnection_{kind}.h5"
+    with tables.open_file(path, "w") as h5:
+        group = h5.create_group("/", "data")
+        group._v_attrs["dollaryear"] = 2023
+        h5.create_array(group, "sc_point_gid", np.array([7, 9], dtype=np.int64))
+        for name, values in columns.items():
+            h5.create_array(group, name, np.array(values))
+
+    base = load_interconnection_costs(str(path), tech, dollar_year=2023)
+    full = load_interconnection_costs(str(path), tech, dollar_year=2023, include_reinforcement=True)
+
+    expected = np.array([11.0, 22.0]) + (np.array([1000.0, 2000.0]) if extra else 0.0)
+    assert list(base.index) == [7, 9]
+    assert base["interconnection_cost"].to_numpy() == pytest.approx(expected)
+    assert full["interconnection_cost"].to_numpy() == pytest.approx(expected + np.array([100.0, 200.0]))
+    assert base["dist_spur_km"].tolist() == [3.0, 4.0]
+
+
+class _Named(dict):
+    """Stand-in for snakemake's input/params objects: attribute access plus ``get``."""
+
+    __getattr__ = dict.__getitem__
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(("flag", "expected"), [(None, 11.0), (False, 11.0), (True, 111.0)])
+def test_rule_param_switches_reinforcement_in_load_reeds_sites(tmp_path, flag, expected):
+    """The rule's ``interconnection_reinforcement`` param reaches the cost reader; absent means off."""
+    from build_renewable_profiles import load_reeds_sites
+
+    pd.DataFrame({"sc_point_gid": [7], "capacity": [5.0], "cf": [0.3]}).to_csv(tmp_path / "sc.csv", index=False)
+    pd.DataFrame({"sc_point_gid": [7], "latitude": [40.0], "longitude": [-110.0]}).to_csv(
+        tmp_path / "sitemap.csv",
+        index=False,
+    )
+    with tables.open_file(tmp_path / "interconnection_land.h5", "w") as h5:
+        group = h5.create_group("/", "data")
+        group._v_attrs["dollaryear"] = 2023
+        h5.create_array(group, "sc_point_gid", np.array([7], dtype=np.int64))
+        h5.create_array(group, "cost_spur_usd_per_mw", np.array([10.0]))
+        h5.create_array(group, "cost_poi_usd_per_mw", np.array([1.0]))
+        h5.create_array(group, "cost_reinforcement_usd_per_mw", np.array([100.0]))
+        h5.create_array(group, "dist_spur_km", np.array([3.0]))
+    inputs = _Named(
+        reeds_sc=str(tmp_path / "sc.csv"),
+        reeds_sitemap=str(tmp_path / "sitemap.csv"),
+        reeds_interconnection=str(tmp_path / "interconnection_land.h5"),
+    )
+    params = _Named(dollar_year=2023)
+    if flag is not None:
+        params["interconnection_reinforcement"] = flag
+
+    sites = load_reeds_sites("onwind", inputs, params, {})
+
+    assert sites["interconnection_cost"].tolist() == pytest.approx([expected])
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("tech", ["onwind", "solar", "offwind", "offwind_floating"])
+def test_shipped_interconnection_components_add_up_to_reeds_total(tech):
+    """With reinforcement the summed components reproduce ReEDS's own total column."""
+    kind = "offshore" if tech.startswith("offwind") else "land"
+    path = REPO_COSTS / f"interconnection_{kind}.h5"
+    total_field = "cost_total_trans_usd_per_mw" + ("|radial" if kind == "offshore" else "")
+    with tables.open_file(path, "r") as h5:
+        total = h5.get_node(f"/data/{total_field}")[:].astype(float)
+        reinforcement = h5.get_node("/data/cost_reinforcement_usd_per_mw")[:].astype(float)
+    full = load_interconnection_costs(str(path), tech, dollar_year=2023, include_reinforcement=True)
+    base = load_interconnection_costs(str(path), tech, dollar_year=2023)
+    np.testing.assert_allclose(full["interconnection_cost"].to_numpy(), total, rtol=1e-5, atol=1.0)
+    np.testing.assert_allclose(base["interconnection_cost"].to_numpy(), total - reinforcement, rtol=1e-5, atol=1.0)
+
+
+@pytest.mark.fast
 def test_interconnection_replaces_atb_grid_connection_only():
     costs = _costs()
     annuity = calculate_annuity(30, costs.at["onwind", "wacc_real"])

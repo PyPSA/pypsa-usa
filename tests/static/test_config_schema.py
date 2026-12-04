@@ -112,6 +112,7 @@ def test_typo_in_closed_subtree_is_rejected(schema):
         (("renewable_land_access",), "refrence"),
         (("renewable", "dataset"), "reed"),
         (("costs", "regional_multipliers", "renewable_interconnection"), "yes"),
+        (("costs", "regional_multipliers", "renewable_interconnection_reinforcement"), "yes"),
     ],
 )
 def test_bad_enum_values_are_rejected(path, bad_value, schema):

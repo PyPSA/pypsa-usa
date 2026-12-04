@@ -408,6 +408,12 @@ rule build_renewable_profiles:
         mapping_cache_dir=PROFILES + "{interconnect}/nrel_mapping_cache",
         transmission_network=config_provider("model_topology", "transmission_network"),
         dollar_year=config_provider("costs", "dollar_year"),
+        interconnection_reinforcement=config_provider(
+            "costs",
+            "regional_multipliers",
+            "renewable_interconnection_reinforcement",
+            default=False,
+        ),
     input:
         # NREL caps are keyed by BE substation; on the HIFLD grid each entry
         # moves to the substation region holding it (build_renewable_profiles)
