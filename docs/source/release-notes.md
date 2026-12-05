@@ -1,7 +1,7 @@
 (release-notes)=
 # Release Notes
 
-## v1.1.0 (2026-12-04)
+## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
 costs, and moves the cost inputs to the 2025 NREL ATB, AEO2026 and PUDL `v2026.10.0`. It
@@ -52,6 +52,10 @@ values that v1.0.0 accepted now fail schema validation when the config is parsed
 - **Regional transmission costs** (`lines: regional_costs`, on by default): new AC lines and
   HVDC links are priced by the ReEDS county-pair route cost instead of one national cost per
   km. `lines: voltage_factor` optionally scales AC costs by voltage class.
+- **A base grid built from HIFLD** (`model_topology: transmission_network: hifld`): a
+  power-flow grid like `tamu`, built from HIFLD's surveyed transmission lines instead of the
+  synthetic TAMU corridors. It is not calibrated to the ReEDS interface capacities. See
+  {doc}`data-transmission`.
 - **Biomass with 95% carbon capture** (`biomass-95CCS`).
 - **One dollar year for all costs** (`costs: dollar_year: 2023`). Inputs in other dollar
   years or currencies are converted on the way in.
@@ -82,7 +86,9 @@ These change results for the runs they affect.
   whole state's demand in each interconnect.
 - **RPS and CES constraints are weighted by `snapshot_weightings`**, so they hold for
   energy under time aggregation, and a zone's RPS and CES in one year are now separate
-  constraints instead of colliding.
+  constraints instead of colliding. When several standards were collapsed together, one
+  could overwrite another's requirement (a CA RPS could take a TX CES requirement); each
+  now keeps its own.
 - **CO2 and fuel supply limits apply per investment period** in multi-period runs, not to
   all periods combined. This also fixes a `REM` `KeyError` in multi-period runs.
 - **Existing batteries retire.** Clustered storage units now keep their build year and
@@ -90,6 +96,9 @@ These change results for the runs they affect.
   than cost-recovery periods.
 - **Investment period weightings survive `average_every_nhours`** (the `Nh` option), so
   discounting is correct in resampled multi-period runs.
+- **Merged renewables are no longer frozen by clustering.** Generators without a ramp
+  limit got a ramp limit of 0 when merged, which fixed their output; a missing limit now
+  counts as unlimited in the capacity-weighted mean.
 - **Renewables without resource sites are no longer offered at every bus** with unlimited
   potential; nuclear is no longer offered twice at buses with an existing plant.
 - **Transmission costs**: DC link pairs pay the corridor cost once instead of twice, and
