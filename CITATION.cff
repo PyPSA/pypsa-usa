@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software, please cite the article below."
 title: "PyPSA-USA: An Open-Source Energy System Optimization Model for the United States"
 version: 1.1.0
-date-released: 2026-12-04
+date-released: 2026-12-05
 repository: https://github.com/PyPSA/pypsa-usa
 license: MIT
 type: software
