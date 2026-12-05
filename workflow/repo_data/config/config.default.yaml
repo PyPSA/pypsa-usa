@@ -86,7 +86,7 @@ foresight: 'perfect'                     # multi-horizon solve mode; perfect (mo
 # ====================================================================
 # docs : MODEL_TOPOLOGY
 model_topology:
-  transmission_network: 'reeds'          # transmission dataset; reeds | tamu
+  transmission_network: 'reeds'          # transmission dataset; reeds | tamu | hifld (power-flow grid built from HIFLD lines, not calibrated to ReEDS)
   topological_boundaries: 'reeds_zone'   # post-cluster zone type; county | reeds_zone | state
   interface_transmission_limits: false   # apply NARIS2024 inter-region transfer caps (requires reeds backbone)
   # KEEP THIS NULL, not {}. build_base_network treats "not None" as "the user
@@ -445,7 +445,7 @@ clustering:
       start_up_cost:   sum                          # aggregate acts as one unit: starting it starts the members; cap-weighted average understates cycling cost ~N-fold
       min_up_time:     'capacity_weighted_average'
       min_down_time:   'capacity_weighted_average'
-      ramp_limit_up:   capacity_weighted_average    # max would make the cluster as flexible as its single nimblest member
+      ramp_limit_up:   capacity_weighted_average    # no limit (NaN) counts as 1; max would make the cluster as flexible as its single nimblest member
       ramp_limit_down: capacity_weighted_average
       committable:     any
       vom_cost:        capacity_weighted_average    # matches marginal_cost, which carries it
