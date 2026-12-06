@@ -18,9 +18,7 @@ PyPSA-USA builds on and leverages the work of
 [PyPSA-EUR](https://pypsa-eur.readthedocs.io/en/latest/index.html) developed by TU
 Berlin. PyPSA-USA is actively developed by the
 [INES Research Group](https://ines.stanford.edu) at
-[Stanford University](https://www.stanford.edu/) and the
-[ΔE+ Research Group](https://www.sfu.ca/see/research/delta-e.html) at
-[Simon Fraser University](https://www.sfu.ca/).
+[Stanford University](https://www.stanford.edu/).
 
 ```{note}
 If you would like to discuss collaboration, model development, or using the model,

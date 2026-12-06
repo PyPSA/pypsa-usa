@@ -18,7 +18,7 @@ PyPSA-USA provides a versatile toolkit that allows you to customize both the **d
 
 You can create and export a data model to use in your own homebrewed optimization model OR you can use the built-in PyPSA-USA optimization features to layer on additional policy and operational constraints. For planning studies, we've integrated data on regional Renewable Portfolio Standards (RPS), emissions constraints, and other state-level policy constraints. We're actively building this model so more features are on the way!
 
-PyPSA-USA builds on and leverages the work of [PyPSA-EUR](https://pypsa-eur.readthedocs.io/en/latest/index.html) developed by TU Berlin. PyPSA-USA is actively developed by the [INES Research Group](https://ines.stanford.edu) at [Stanford University](https://www.stanford.edu/) and the [ΔE+ Research Group](https://www.sfu.ca/see/research/delta-e.html) at [Simon Fraser University](https://www.sfu.ca/).
+PyPSA-USA builds on and leverages the work of [PyPSA-EUR](https://pypsa-eur.readthedocs.io/en/latest/index.html) developed by TU Berlin. PyPSA-USA is actively developed by the [INES Research Group](https://ines.stanford.edu) at [Stanford University](https://www.stanford.edu/).
 
 ```{note}
 If you would like to discuss collaboration, model development, or using the model, please reach out to Kamran Tehranchi (**ktehranchi@stanford.edu**), Trevor Barnes (**trevor.barnes@ucl.ac.uk**), and Professor Inês Azevedo (**iazevedo@stanford.edu**).
