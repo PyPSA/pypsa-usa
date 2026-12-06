@@ -12,13 +12,22 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
-from _helpers import configure_logging, get_snapshots, load_costs, log_network_schema
+from _helpers import (
+    ccs_co2_emissions,
+    configure_logging,
+    get_gas_economic_retirement,
+    get_gas_retrofit,
+    get_snapshots,
+    load_costs,
+    log_network_schema,
+)
 from add_electricity import sanitize_carriers
 from add_extra_components import add_co2_network, add_co2_storage, add_dac
 from build_electricity_sector import build_electricty
 from build_emission_tracking import build_ch4_tracking, build_co2_tracking
 from build_heat import build_heat
-from build_natural_gas import StateGeometry, build_natural_gas
+from build_hydrogen import build_hydrogen
+from build_natural_gas import InterconnectGasPipelineCapacity, StateGeometry, build_natural_gas
 from build_stock_data import (
     add_industrial_brownfield,
     add_road_transport_brownfield,
@@ -30,9 +39,10 @@ from build_stock_data import (
     scale_existing_stock,
 )
 from build_transportation import build_transportation
-from constants import CODE_2_STATE, NG_MWH_2_MMCF, STATE_2_CODE, STATES_INTERCONNECT_MAPPER
+from constants import BECCS_CO2_REMOVAL, CODE_2_STATE, NG_MWH_2_MMCF, STATE_2_CODE, STATES_INTERCONNECT_MAPPER
 from constants_sector import RoadTransport
 from eia import FuelCosts
+from money import dollar_year_from_config
 from shapely.geometry import Point
 
 logger = logging.getLogger(__name__)
@@ -94,6 +104,8 @@ def add_sector_foundation(
     elif carrier == "lpg":
         carrier_kwargs = {"color": "#d35050", "nice_name": "Liquid Petroleum Gas"}
         co2_carrier = "oil"
+    elif carrier == "biomass":
+        carrier_kwargs = {"color": "#0c6013", "nice_name": "Biomass"}
     else:
         raise ValueError(f"Unknown carrier of {carrier}")
 
@@ -183,12 +195,130 @@ def add_sector_foundation(
             e_min_pu=-1,
             e_max_pu=0,
             e_cyclic_per_period=False,
+            # the supply limit applies to each period, rather than accumulating over all of them
+            e_initial_per_period=True,
             carrier=carrier,
             unit="MWh_th",
             marginal_cost=marginal_cost,
             lifetime=np.inf,
             build_year=n.investment_periods[0],
         )
+
+
+def get_plant_fuel_price(n: pypsa.Network, carrier: str, plant_carriers: list[str]) -> pd.Series:
+    """
+    Price (USD/MWh_th) of the state level buses of a fuel, by bus.
+
+    For sector models without natural gas, whose power plants keep buying their
+    fuel at the price of the electricity only model: the capacity weighted
+    ``fuel_cost`` of the plants burning it in the state, else in the network.
+    """
+    buses = n.buses[n.buses.carrier == carrier]
+
+    fuel_cost = n.generators.get("fuel_cost", pd.Series(np.nan, index=n.generators.index))
+    plants = n.generators[n.generators.carrier.isin(plant_carriers) & (fuel_cost > 0)]
+    if plants.empty:
+        logger.warning(f"No {plant_carriers} plants with a fuel cost to price {carrier}; supplying it for free")
+        return pd.Series(0.0, index=buses.index)
+
+    weight = plants.p_nom if plants.p_nom.sum() > 0 else pd.Series(1.0, index=plants.index)
+    state = plants.bus.map(n.buses.STATE)
+    cost = fuel_cost[plants.index] * weight
+    state_price = cost.groupby(state).sum() / weight.groupby(state).sum()
+    price = buses.STATE.map(state_price.dropna()).fillna(cost.sum() / weight.sum())
+    return price * 3.412  # USD/MMBtu -> USD/MWh_th
+
+
+def get_period_fuel_price(
+    n: pypsa.Network,
+    carrier: str,
+    costs: dict[int, pd.DataFrame],
+    cost_carrier: str,
+) -> pd.DataFrame:
+    """
+    Price (USD/MWh_th) of the state level buses of a fuel, by snapshot and bus.
+
+    For power plants of sector models that keep buying their fuel at the price of
+    the electricity only model: the fuel cost of ``cost_carrier`` in each
+    investment period's cost data (``fuel_cost_real_per_mwhth``, the AEO fuel
+    cost of gas, coal and oil, the ATB fuel cost of biomass), as in
+    ``add_extra_components.apply_power_fuel_prices``.
+    """
+    prices = pd.Series({period: costs[period].at[cost_carrier, "fuel_cost_real_per_mwhth"] for period in costs})
+    if prices.isna().any():
+        raise ValueError(
+            f"No fuel cost of {cost_carrier} for investment periods {prices.index[prices.isna()].tolist()}"
+        )
+
+    period_price = n.snapshots.get_level_values("period").map(prices)
+    buses = n.buses.index[n.buses.carrier == carrier]
+    return pd.DataFrame({bus: period_price for bus in buses}, index=n.snapshots)
+
+
+def add_biomass_supply(n: pypsa.Network, marginal_cost: pd.DataFrame) -> None:
+    """
+    Adds an unlimited biomass supply to the state biomass buses, priced at ``marginal_cost`` (USD/MWh_th by bus).
+
+    Like the gas production of ``build_natural_gas``, the supply is a store on a
+    state 'biomass supply' bus feeding the state biomass bus through a link. The
+    store holds the supply limit of each investment period, which is not binding;
+    there is no biomass supply curve.
+    """
+    buses = n.buses[n.buses.carrier == "biomass"]
+    if buses.empty:
+        return
+
+    supply = buses.index + " supply"
+    location = ["x", "y", "interconnect", "country", "STATE", "STATE_NAME"]
+    n.add(
+        "Bus",
+        supply,
+        carrier="biomass supply",
+        unit="MWh_th",
+        **{attr: buses[attr].values for attr in location if attr in buses},
+    )
+    n.add(
+        "Store",
+        supply,
+        bus=supply,
+        carrier="biomass supply",
+        e_nom=1e9,
+        e_min_pu=-1,
+        e_max_pu=0,
+        e_cyclic_per_period=False,
+        # the supply limit applies to each period, rather than accumulating over all of them
+        e_initial_per_period=True,
+        lifetime=np.inf,
+        build_year=n.investment_periods[0],
+    )
+    n.add(
+        "Link",
+        supply,
+        bus0=supply,
+        bus1=buses.index,
+        carrier="biomass supply",
+        p_nom=1e7,
+        marginal_cost=marginal_cost.set_axis(supply, axis=1),
+        lifetime=np.inf,
+        build_year=n.investment_periods[0],
+    )
+
+
+def add_fuel_supply(n: pypsa.Network, carrier: str, marginal_cost: pd.Series | pd.DataFrame) -> None:
+    """Adds an unlimited supply, at ``marginal_cost`` (USD/MWh_th by bus), to the state level buses of a fuel."""
+    buses = n.buses.index[n.buses.carrier == carrier]
+    if buses.empty:
+        return
+
+    n.add(
+        "Generator",
+        buses,
+        suffix=" supply",
+        bus=buses,
+        carrier=f"{carrier} supply",
+        p_nom=1e7,
+        marginal_cost=marginal_cost,
+    )
 
 
 def get_dynamic_marginal_costs(
@@ -383,8 +513,8 @@ def convert_generators_2_links(
     Links bus1 are the bus the generator is attached to. Links bus0 are state
     level followed by the suffix (ie. "WA gas" if " gas" is the bus0_suffix)
 
-    If eia api is provided, dynamic marginal costs are brought in from the API. This will
-    match the method end-use techs bring in dynamic marginal costs.
+    Fuel is priced on the state level bus, so the link only carries the plant's
+    VOM ('vom_cost' of the generator).
     """
     plants = n.generators[n.generators.carrier == carrier].copy()
 
@@ -393,18 +523,23 @@ def convert_generators_2_links(
 
     plants["STATE"] = plants.bus.map(n.buses.STATE)
 
+    # VOM is per MWh_el, while link costs apply to the fuel drawn (p0)
+    vom = plants.get("vom_cost", pd.Series(np.nan, index=plants.index))
+    if vom.isna().any():
+        logger.warning(f"No VOM for {vom.isna().sum()} {carrier} generators; using 0 $/MWh")
+    vom = vom.fillna(0)
+
     pnl = {}
 
     # copy over pnl parameters
     for c in [n.components["Generator"]]:
         for param, df in c.dynamic.items():
-            # skip result vars
+            # skip result vars, and marginal_cost as it holds fuel costs
             if param not in (
                 "p_min_pu",
                 "p_max_pu",
                 "p_set",
                 "q_set",
-                "marginal_cost",
                 "marginal_cost_quadratic",
                 "efficiency",
                 "stand_by_cost",
@@ -429,12 +564,15 @@ def convert_generators_2_links(
         ramp_limit_down=plants.ramp_limit_down,
         efficiency=plants.efficiency,
         efficiency2=co2_intensity,
-        marginal_cost=0,
-        # marginal_cost = plants.marginal_cost * plants.efficiency, # fuel costs rated at delievered
+        marginal_cost=vom * plants.efficiency,
         capital_cost=plants.capital_cost * plants.efficiency,  # links rated on input capacity
         lifetime=plants.lifetime,
         build_year=plants.build_year,
     )
+    # retrofits of existing plants keep the plant they are retrofitted from
+    for attr in ("retrofit_from", "retrofit_factor"):
+        if attr in plants:
+            n.links.loc[plants.index, attr] = plants[attr]
 
     for param, df in pnl.items():
         n.links_t[param] = n.links_t[param].join(df, how="inner")
@@ -482,8 +620,6 @@ def get_pwr_co2_intensity(carrier: str, costs: pd.DataFrame) -> float:
     Separate function, as there is some odd logic to account for
     different names in translation to a sector study.
     """
-    # the ccs case are a hack solution
-
     match carrier:
         case "gas":
             return 0
@@ -491,14 +627,10 @@ def get_pwr_co2_intensity(carrier: str, costs: pd.DataFrame) -> float:
             return costs.at["gas", "co2_emissions"]
         case "lpg":
             return costs.at["oil", "co2_emissions"]
-        case "CCGT-95CCS" | "CCGT-97CCS":
-            base = costs.at["gas", "co2_emissions"]
-            ccs_level = int(carrier.split("-")[1].replace("CCS", ""))
-            return (1 - ccs_level / 100) * base
+        case "CCGT-90CCS" | "CCGT-95CCS" | "CCGT-97CCS":
+            return ccs_co2_emissions(carrier, costs.at["gas", "co2_emissions"])
         case "coal-95CCS" | "coal-99CCS":
-            base = costs.at["gas", "co2_emissions"]
-            ccs_level = int(carrier.split("-")[1].replace("CCS", ""))
-            return (1 - ccs_level / 100) * base
+            return ccs_co2_emissions(carrier, costs.at["coal", "co2_emissions"])
         case _:
             return costs.at[carrier, "co2_emissions"]
 
@@ -561,28 +693,56 @@ if __name__ == "__main__":
     sns = get_snapshots(snakemake.params.snapshots)
 
     costs = load_costs(snakemake.input.tech_costs)
+    costs_by_year = {
+        year: load_costs(path, snakemake.params.costs)
+        for year, path in zip(snakemake.params.planning_horizons, snakemake.input.tech_costs_by_year)
+    }
 
     ###
     # Sector addition starts here
     ###
 
     # add sector specific emission tracking
-    build_co2_tracking(n)
+    co2_sectors = ["pwr"]
+    if "G" in sectors:
+        co2_sectors += ["trn", "res", "com", "ind"]
+    if "H" in sectors:
+        co2_sectors.append("h2")
+    build_co2_tracking(n, sectors=co2_sectors)
 
     # break out loads into sector specific buses
-    split_loads_by_carrier(n)
+    if "G" in sectors:
+        split_loads_by_carrier(n)
 
     # add primary energy carriers for each state
-    center_points = StateGeometry(snakemake.input.county).state_center_points.set_index(
-        "STATE",
-    )
-    # oil in this context is heating_oil
-    for carrier in ("oil", "lpg", "coal", "gas"):
-        add_supply = False if carrier == "gas" else True  # gas added in build_ng()
-        api = None if carrier == "gas" else eia_api  # ng cost endogenously defined
-        add_sector_foundation(n, carrier, add_supply, costs, center_points, api)
+    state_geometry = StateGeometry(snakemake.input.county)
+    center_points = state_geometry.state_center_points.set_index("STATE")
+    if "G" in sectors:
+        # oil in this context is heating_oil
+        for carrier in ("oil", "lpg", "coal", "gas"):
+            add_supply = False if carrier == "gas" else True  # gas added in build_ng()
+            api = None if carrier == "gas" else eia_api  # ng cost endogenously defined
+            add_sector_foundation(n, carrier, add_supply, costs, center_points, api)
+    else:
+        # gas, coal and oil are bought, by power plants and hydrogen production
+        # alike, at the price the power plants pay in the electricity only model:
+        # the AEO electric power fuel costs of each period, or their own fuel costs
+        # with dynamic fuel prices
+        dynamic_fuel_price = snakemake.config["conventional"]["dynamic_fuel_price"].get("enable", False)
+        fuel_plants = {
+            "gas": ["OCGT", "CCGT", "CCGT-90CCS", "CCGT-95CCS", "CCGT-97CCS"],
+            "coal": ["coal"],
+            "lpg": ["oil"],
+        }
+        for carrier, plants in fuel_plants.items():
+            add_sector_foundation(n, carrier, False, costs, center_points)
+            if dynamic_fuel_price:
+                price = get_plant_fuel_price(n, carrier, plants)
+            else:
+                price = get_period_fuel_price(n, carrier, costs_by_year, plants[0])
+            add_fuel_supply(n, carrier, price)
 
-    for carrier in ("OCGT", "CCGT", "CCGT-95CCS", "CCGT-97CCS"):
+    for carrier in ("OCGT", "CCGT", "CCGT-90CCS", "CCGT-95CCS", "CCGT-97CCS"):
         co2_intensity = get_pwr_co2_intensity(carrier, costs)
         convert_generators_2_links(n, carrier, " gas", co2_intensity)
 
@@ -595,190 +755,239 @@ if __name__ == "__main__":
         co2_intensity = get_pwr_co2_intensity(carrier, costs)
         convert_generators_2_links(n, carrier, " lpg", co2_intensity)
 
-    ng_options = snakemake.params.sector["natural_gas"]
+    # biomass power with carbon capture draws biomass from the state, at the fuel
+    # cost of the electricity only model; the CO2 it removes counts towards the power
+    # sector, whose emissions may then be net negative
+    if (n.generators.carrier == "biomass-95CCS").any():
+        add_sector_foundation(n, "biomass", False, costs, center_points)
+        add_biomass_supply(n, get_period_fuel_price(n, "biomass", costs_by_year, "biomass-95CCS"))
+        convert_generators_2_links(n, "biomass-95CCS", " biomass", -BECCS_CO2_REMOVAL)
+        n.stores.loc[n.stores.index.str.endswith(" pwr-co2"), "e_min_pu"] = -1
 
-    # add natural gas infrastructure and data
-    build_natural_gas(
-        n=n,
-        year=sns[0].year,
-        api=eia_api,
-        interconnect=snakemake.wildcards.interconnect,
-        county_path=snakemake.input.county,
-        pipelines_path=snakemake.input.pipeline_capacity,
-        pipeline_shape_path=snakemake.input.pipeline_shape,
-        options=ng_options,
-    )
+    # natural gas comes with the end-use sectors (service, transport, industry)
+    if "G" in sectors:
+        ng_options = snakemake.params.sector["natural_gas"]
 
-    pop_layout_path = snakemake.input.clustered_pop_layout
-    cop_ashp_path = snakemake.input.cop_air_total
-    cop_gshp_path = snakemake.input.cop_soil_total
-
-    split_res_com = snakemake.params.sector["service_sector"].get(
-        "split_res_com",
-        False,
-    )
-
-    # add electricity infrastructure
-    # transport added seperatly to account for different mode demands
-    elec_sectors = ["res", "com", "ind"] if split_res_com else ["srv", "ind"]
-    for elec_sector in elec_sectors:
-        if elec_sector in ["res", "com"]:
-            options = snakemake.params.sector["service_sector"]
-            build_electricty(
-                n=n,
-                sector=elec_sector,
-                pop_layout_path=pop_layout_path,
-                options=options,
+        # the gas infrastructure has its own retirement switch; flag when it differs from the power plants'
+        gas_retirement = get_gas_economic_retirement(snakemake.params.sector)
+        plant_retirement = snakemake.config["electricity"].get("retirement", "technical")
+        if gas_retirement != (plant_retirement == "economic"):
+            retiring, kept = ("gas production, pipelines and storage", "power plants")
+            if not gas_retirement:
+                retiring, kept = kept, retiring
+            logger.warning(
+                f"sector: natural_gas: economic_retirement is {str(gas_retirement).lower()} but electricity: "
+                f"retirement is {plant_retirement}, so existing {retiring} may retire while existing {kept} may not",
             )
-        else:
-            options = snakemake.params.sector["industrial_sector"]
-            build_electricty(n=n, sector=elec_sector, options=options)
 
-    dynamic_cost_year = sns.year.min()
-
-    # add heating and cooling
-    heat_sectors = ["res", "com", "ind"] if split_res_com else ["srv", "ind"]
-    for heat_sector in heat_sectors:
-        if heat_sector == "srv":
-            raise NotImplementedError
-        elif heat_sector in ["res", "com"]:
-            options = snakemake.params.sector["service_sector"]
-        elif heat_sector == "ind":
-            options = snakemake.params.sector["industrial_sector"]
-        else:
-            logger.warning(f"No config options found for {heat_sector}")
-            options = {}
-
-        build_heat(
+        # add natural gas infrastructure and data
+        build_natural_gas(
             n=n,
+            year=sns[0].year,
+            api=eia_api,
+            pudl_path=snakemake.params.pudl_path,
             costs=costs,
-            sector=heat_sector,
-            pop_layout_path=pop_layout_path,
-            cop_ashp_path=cop_ashp_path,
-            cop_gshp_path=cop_gshp_path,
-            options=options,
-            eia=eia_api,
-            year=dynamic_cost_year,
+            dollar_year=dollar_year_from_config(snakemake.config),
+            interconnect=snakemake.wildcards.interconnect,
+            county_path=snakemake.input.county,
+            pipelines_path=snakemake.input.pipeline_capacity,
+            pipeline_shape_path=snakemake.input.pipeline_shape,
+            options=ng_options,
         )
 
-    # add transportation
-    trn_options = snakemake.params.sector["transport_sector"]
-    must_run_evs = trn_options.get("must_run_evs", True)
-    dr_config = trn_options.get("demand_response", {})
-    build_transportation(
-        n=n,
-        costs=costs,
-        must_run_evs=must_run_evs,
-        dr_config=dr_config,
-    )
+        pop_layout_path = snakemake.input.clustered_pop_layout
+        cop_ashp_path = snakemake.input.cop_air_total
+        cop_gshp_path = snakemake.input.cop_soil_total
 
-    # check for end-use brownfield requirements
+        split_res_com = snakemake.params.sector["service_sector"].get(
+            "split_res_com",
+            False,
+        )
 
-    if all(n.investment_periods > 2023):
-        # this is quite crude assumption and should get updated
-        # assume a 0.5% energy growth per year
-        # https://www.eia.gov/todayinenergy/detail.php?id=56040
-        base_year = 2023
-        growth_multiplier = 1 - (min(n.investment_periods) - 2023) * (0.005)
-    else:
-        base_year = min(n.investment_periods)
-        growth_multiplier = 1
-
-    if snakemake.params.sector["transport_sector"]["brownfield"]:
-        ratios = get_transport_stock(snakemake.params.api["eia"], base_year)
-        for vehicle in RoadTransport:
-            add_road_transport_brownfield(
-                n,
-                vehicle.value,
-                growth_multiplier,
-                ratios,
-                costs,
-            )
-
-    if snakemake.params.sector["service_sector"]["brownfield"]:
-        res_stock_dir = snakemake.input.residential_stock
-        com_stock_dir = snakemake.input.commercial_stock
-
-        scale_exising_stock = snakemake.params.sector["service_sector"].get("scale_exising_stock", True)
-
-        if snakemake.params.sector["service_sector"]["water_heating"]["split_space_water"]:
-            fuels = ["space_heating", "water_heating", "cooling"]
-        else:
-            fuels = ["heating", "cooling"]
-        for fuel in fuels:
-            if fuel == "water_heating":
-                simple_storage = snakemake.params.sector["service_sector"]["water_heating"].get("simple_storage", False)
+        # add electricity infrastructure
+        # transport added seperatly to account for different mode demands
+        elec_sectors = ["res", "com", "ind"] if split_res_com else ["srv", "ind"]
+        for elec_sector in elec_sectors:
+            if elec_sector in ["res", "com"]:
+                options = snakemake.params.sector["service_sector"]
+                build_electricty(
+                    n=n,
+                    sector=elec_sector,
+                    pop_layout_path=pop_layout_path,
+                    options=options,
+                )
             else:
-                simple_storage = None
+                options = snakemake.params.sector["industrial_sector"]
+                build_electricty(n=n, sector=elec_sector, options=options)
 
-            # residential sector
-            ratios = get_residential_stock(res_stock_dir, fuel)
-            ratios.index = ratios.index.map(STATE_2_CODE)
-            ratios = ratios.dropna()  # na is USA
+        dynamic_cost_year = sns.year.min()
+
+        # add heating and cooling
+        heat_sectors = ["res", "com", "ind"] if split_res_com else ["srv", "ind"]
+        for heat_sector in heat_sectors:
+            if heat_sector == "srv":
+                raise NotImplementedError
+            elif heat_sector in ["res", "com"]:
+                options = snakemake.params.sector["service_sector"]
+            elif heat_sector == "ind":
+                options = snakemake.params.sector["industrial_sector"]
+            else:
+                logger.warning(f"No config options found for {heat_sector}")
+                options = {}
+
+            build_heat(
+                n=n,
+                costs=costs,
+                sector=heat_sector,
+                pop_layout_path=pop_layout_path,
+                cop_ashp_path=cop_ashp_path,
+                cop_gshp_path=cop_gshp_path,
+                options=options,
+                eia=eia_api,
+                year=dynamic_cost_year,
+            )
+
+        # add transportation
+        trn_options = snakemake.params.sector["transport_sector"]
+        must_run_evs = trn_options.get("must_run_evs", True)
+        dr_config = trn_options.get("demand_response", {})
+        build_transportation(
+            n=n,
+            costs=costs,
+            must_run_evs=must_run_evs,
+            dr_config=dr_config,
+        )
+
+        # check for end-use brownfield requirements
+
+        if all(n.investment_periods > 2023):
+            # this is quite crude assumption and should get updated
+            # assume a 0.5% energy growth per year
+            # https://www.eia.gov/todayinenergy/detail.php?id=56040
+            base_year = 2023
+            growth_multiplier = 1 - (min(n.investment_periods) - 2023) * (0.005)
+        else:
+            base_year = min(n.investment_periods)
+            growth_multiplier = 1
+
+        if snakemake.params.sector["transport_sector"]["brownfield"]:
+            ratios = get_transport_stock(snakemake.params.api["eia"], base_year)
+            for vehicle in RoadTransport:
+                add_road_transport_brownfield(
+                    n,
+                    vehicle.value,
+                    growth_multiplier,
+                    ratios,
+                    costs,
+                )
+
+        if snakemake.params.sector["service_sector"]["brownfield"]:
+            res_stock_dir = snakemake.input.residential_stock
+            com_stock_dir = snakemake.input.commercial_stock
+
+            scale_exising_stock = snakemake.params.sector["service_sector"].get("scale_exising_stock", True)
+
+            if snakemake.params.sector["service_sector"]["split_space_water_heating"]:
+                fuels = ["space_heating", "water_heating", "cooling"]
+            else:
+                fuels = ["heating", "cooling"]
+            # existing water heater tanks lose heat like new ones
+            technologies = snakemake.params.sector["service_sector"].get("technologies", {})
+            standing_losses = technologies.get("standing_losses", {})
+            water_standing_loss = standing_losses.get("water", 0)
+            for fuel in fuels:
+                # residential sector
+                ratios = get_residential_stock(res_stock_dir, fuel)
+                ratios.index = ratios.index.map(STATE_2_CODE)
+                ratios = ratios.dropna()  # na is USA
+                if scale_exising_stock:
+                    ratios = scale_existing_stock(ratios)
+                add_service_brownfield(
+                    n=n,
+                    sector="res",
+                    fuel=fuel,
+                    growth_multiplier=growth_multiplier,
+                    ratios=ratios,
+                    costs=costs,
+                    standing_loss=water_standing_loss,
+                )
+
+                # commercial sector
+                ratios = get_commercial_stock(com_stock_dir, fuel)
+                ratios.index = ratios.index.map(STATE_2_CODE)
+                ratios = ratios.dropna()  # na is USA
+                if scale_exising_stock:
+                    ratios = scale_existing_stock(ratios)
+                add_service_brownfield(
+                    n=n,
+                    sector="com",
+                    fuel=fuel,
+                    growth_multiplier=growth_multiplier,
+                    ratios=ratios,
+                    costs=costs,
+                    standing_loss=water_standing_loss,
+                )
+
+        if snakemake.params.sector["industrial_sector"]["brownfield"]:
+            mecs_file = snakemake.input.industrial_stock
+            ratios = get_industrial_stock(mecs_file)
             if scale_exising_stock:
                 ratios = scale_existing_stock(ratios)
-            add_service_brownfield(
-                n=n,
-                sector="res",
-                fuel=fuel,
-                growth_multiplier=growth_multiplier,
-                ratios=ratios,
-                costs=costs,
-                simple_storage=simple_storage,
-            )
+            fuels = ["heat"]
 
-            # commercial sector
-            ratios = get_commercial_stock(com_stock_dir, fuel)
-            ratios.index = ratios.index.map(STATE_2_CODE)
-            ratios = ratios.dropna()  # na is USA
-            if scale_exising_stock:
-                ratios = scale_existing_stock(ratios)
-            add_service_brownfield(
-                n=n,
-                sector="com",
-                fuel=fuel,
-                growth_multiplier=growth_multiplier,
-                ratios=ratios,
-                costs=costs,
-                simple_storage=simple_storage,
-            )
-
-    if snakemake.params.sector["industrial_sector"]["brownfield"]:
-        mecs_file = snakemake.input.industrial_stock
-        ratios = get_industrial_stock(mecs_file)
-        if scale_exising_stock:
-            ratios = scale_existing_stock(ratios)
-        fuels = ["heat"]
-
-        for fuel in fuels:
-            ratio = ratios.loc[fuel]
-            add_industrial_brownfield(
-                n=n,
-                fuel=fuel,
-                growth_multiplier=growth_multiplier,
-                ratios=ratio,
-                costs=costs,
-            )
-
-    # add methane tracking - if leakage rate is included
-    # this must happen after all technologies and nat gas is built
-    methane_options = snakemake.params.sector["methane"]
-    upstream_leakage_rate = methane_options.get("upstream_leakage_rate", 0)
-    downstream_leakage_rate = methane_options.get("downstream_leakage_rate", 0)
-    gwp = methane_options.get("gwp", 0)
-    build_ch4_tracking(n, gwp, upstream_leakage_rate, downstream_leakage_rate)
-
-    # Needed as loads may be split off to urban/rural
-    sanitize_carriers(n, snakemake.config)
+            for fuel in fuels:
+                ratio = ratios.loc[fuel]
+                add_industrial_brownfield(
+                    n=n,
+                    fuel=fuel,
+                    growth_multiplier=growth_multiplier,
+                    ratios=ratio,
+                    costs=costs,
+                )
 
     co2_storage = snakemake.config.get("co2", {}).get("storage", False)
     co2_network_enable = snakemake.config.get("co2", {}).get("network", {}).get("enable", False)
     dac_enable = snakemake.config.get("dac", {}).get("enable", False)
 
-    # add node level CO2 (underground) storage
+    # add node level CO2 (underground) storage, before the hydrogen production capturing CO2
     if co2_storage:
         logger.info("Adding node level CO2 (underground) storage")
         add_co2_storage(n, snakemake.config, snakemake.input.co2_storage, costs, True)
+
+    if "H" in sectors:
+        build_hydrogen(
+            n=n,
+            costs=costs_by_year,
+            demand_path=snakemake.input.h2_demand,
+            storage_sites_path=snakemake.input.h2_storage_sites,
+            # the natural gas pipelines between states, as the natural gas sector builds them
+            gas_pipelines=InterconnectGasPipelineCapacity(
+                sns[0].year,
+                snakemake.wildcards.interconnect,
+                snakemake.input.pipeline_capacity,
+                eia_api,
+            ).data,
+            states_geometry=state_geometry.states,
+            center_points=center_points,
+            options=snakemake.params.sector["hydrogen"],
+            retrofit=get_gas_retrofit(snakemake.params.sector),
+        )
+
+        # hydrogen turbines draw from the state hydrogen buses
+        for carrier in ("OCHT", "CCHT"):
+            convert_generators_2_links(n, carrier, " H2")
+
+    if "G" in sectors:
+        # add methane tracking - if leakage rate is included
+        # this must happen after all technologies and nat gas is built, hydrogen production included
+        methane_options = snakemake.params.sector["methane"]
+        upstream_leakage_rate = methane_options.get("upstream_leakage_rate", 0)
+        downstream_leakage_rate = methane_options.get("downstream_leakage_rate", 0)
+        gwp = methane_options.get("gwp", 0)
+        build_ch4_tracking(n, gwp, upstream_leakage_rate, downstream_leakage_rate)
+
+    # Needed as loads may be split off to urban/rural
+    sanitize_carriers(n, snakemake.config)
 
     # add CO2 (transportation) network
     if co2_network_enable:

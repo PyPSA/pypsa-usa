@@ -67,9 +67,9 @@ rule retrieve_seismic_risk_mask:
 
 
 def efs_databundle(wildcards):
-    return {
-        "EFS": f"https://data.nlr.gov/system/files/126/EFSLoadProfile_{wildcards.efs_case}_{wildcards.efs_speed}.zip"
-    }
+    # One of the nine NREL zips held in Catalyst Cooperative's (PUDL) Zenodo
+    # archive of the EFS data; see EFS_ARCHIVE_URL in retrieve_databundles.py.
+    return {"EFS": f"EFSLoadProfile_{wildcards.efs_case}_{wildcards.efs_speed}.zip"}
 
 
 rule retrieve_nrel_efs_data:
@@ -101,6 +101,16 @@ rule retrieve_eer_demand_data:
         "logs/retrieve/retrieve_eer_{eer_file}.log",
     script:
         "../scripts/retrieve_eer_data.py"
+
+
+rule retrieve_epri_load_shapes:
+    output:
+        DATA + "industry_load/epri_load_shapes.csv",
+    log:
+        "logs/retrieve/retrieve_epri_load_shapes.log",
+    retries: 2
+    script:
+        "../scripts/retrieve_epri_load_shapes.py"
 
 
 CPUC_SERVM_URL = "https://files.cpuc.ca.gov/energy/modeling/2026_servm_updates/"
@@ -154,7 +164,6 @@ sector_datafiles = [
     "natural_gas/pipelines.geojson",
     # industrial demand
     "industry_load/2014_update_20170910-0116.csv",
-    "industry_load/epri_industrial_loads.csv",
     "industry_load/fips_codes.csv",
     "industry_load/table3_2.xlsx",
 ]
@@ -230,7 +239,6 @@ rule retrieve_res_eulp:
         save_dir=DATA + "eulp/res",
     output:
         expand(DATA + "eulp/res/{{state}}/{profile}.csv", profile=RESSTOCK_FILES),
-        DATA + "eulp/res/{state}.csv",
     script:
         "../scripts/retrieve_eulp.py"
 
@@ -245,9 +253,20 @@ rule retrieve_com_eulp:
         save_dir=DATA + "eulp/com",
     output:
         expand(DATA + "eulp/com/{{state}}/{profile}.csv", profile=COMSTOCK_FILES),
-        DATA + "eulp/com/{state}.csv",
     script:
         "../scripts/retrieve_eulp.py"
+
+
+rule retrieve_comstock_metadata:
+    wildcard_constraints:
+        state="[A-Z]{2}",
+    log:
+        "logs/retrieve/retrieve_comstock_metadata/{state}.log",
+    retries: 3
+    output:
+        DATA + "eulp/com/{state}/baseline_metadata_and_annual_results.parquet",
+    script:
+        "../scripts/retrieve_comstock_metadata.py"
 
 
 rule retrieve_ship_raster:
@@ -312,7 +331,6 @@ rule retrieve_caiso_data:
 rule retrieve_pudl:
     output:
         pudl_ferc714=DATA + "pudl/out_ferc714__hourly_estimated_state_demand.parquet",
-        census=DATA + "pudl/censusdp1tract.sqlite",
     log:
         LOGS + "retrieve_pudl.log",
     resources:
@@ -372,6 +390,68 @@ rule retrieve_godeeep_cf:
         mem_mb=2000,
     script:
         "../scripts/retrieve_godeeep_cf.py"
+
+
+# NREL ReEDS wind/solar supply curves and hourly capacity factors, one Zenodo
+# record per resource with a file per reV land-access scenario (the scenarios
+# `renewable_land_access` names); records and file names live in constants.py.
+# The CF tables (1-10 GB) are only fetched for renewable.dataset: reeds; the
+# supply curves and site maps (~1 MB) also feed the ReEDS wind/solar
+# interconnection cost.
+from constants import REEDS_VRE_FILES, REEDS_VRE_RECORDS
+
+
+def reeds_vre_path(technology, kind):
+    """Local path of one ReEDS VRE file (``kind``: sc | cf | sitemap) for a technology.
+
+    Fixed-bottom and floating offshore wind share ReEDS's single offshore curve.
+    The access scenario follows ``renewable_land_access`` (``reference`` when null).
+    """
+    resource = "offwind" if technology.startswith("offwind") else technology
+    access = config.get("renewable_land_access") or "reference"
+    filename = REEDS_VRE_FILES[resource][kind].format(access=access)
+    return DATA + f"ReEDS_VRE/{resource}/{filename}"
+
+
+rule retrieve_reeds_vre_file:
+    wildcard_constraints:
+        reeds_vre_tech="onwind|solar|offwind",
+        reeds_vre_file="[^/]+",
+    params:
+        url=lambda w: (
+            f"https://zenodo.org/records/{REEDS_VRE_RECORDS[w.reeds_vre_tech]}/files/"
+            f"{w.reeds_vre_file}?download=1"
+        ),
+    output:
+        DATA + "ReEDS_VRE/{reeds_vre_tech}/{reeds_vre_file}",
+    log:
+        LOGS + "retrieve/reeds_vre_{reeds_vre_tech}_{reeds_vre_file}.log",
+    resources:
+        walltime="01:00:00",
+        mem_mb=2000,
+    retries: 2
+    script:
+        "../scripts/retrieve_http_file.py"
+
+
+# HIFLD transmission lines for model_topology: transmission_network: hifld, from
+# Esri's public archive of the last HIFLD Open version (see constants.py).
+from constants import HIFLD_TRANSMISSION_LINES_URL
+
+
+rule retrieve_hifld_transmission_lines:
+    params:
+        url=HIFLD_TRANSMISSION_LINES_URL,
+    output:
+        DATA + "hifld/transmission_lines.geojson",
+    log:
+        LOGS + "retrieve/hifld_transmission_lines.log",
+    resources:
+        walltime="01:00:00",
+        mem_mb=4000,
+    retries: 2
+    script:
+        "../scripts/retrieve_hifld_transmission_lines.py"
 
 
 if "EGS" in config["electricity"]["extendable_carriers"]["Generator"]:

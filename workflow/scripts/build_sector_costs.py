@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 
 import pandas as pd
 from constants import MMBTU_MWHthemal
+from money import deflator
 
 # Vehicle life assumptions for getting $/VMT capital cost
 # From https://atb.nrel.gov/transportation/2022/definitions
@@ -544,12 +545,17 @@ class EiaBuildingData:
 
     All data originates from this document:
         https://www.eia.gov/analysis/studies/buildings/equipcosts/pdf/full.pdf
+
+    Its costs are in 2022 dollars ("All costs are shown in 2022 dollars",
+    EIA, March 2023) and are returned in US dollars of ``dollar_year``.
     """
 
     columns = COLUMN_ORDER
+    SOURCE_DOLLAR_YEAR = 2022
 
-    def __init__(self, file_path: str) -> None:
+    def __init__(self, file_path: str, dollar_year: int) -> None:
         self.file_path = file_path
+        self.dollar_year = dollar_year
         self._raw = self._read_eia()
         self.data = self._expand_data()
 
@@ -563,7 +569,8 @@ class EiaBuildingData:
             for param in raw.parameter.unique():
                 # print(tech, param)
                 sliced = raw[(raw.technology == tech) & (raw.parameter == param)]
-                dfs.append(self._interpolate(sliced))
+                if not sliced.empty:  # only storage water heaters have a tank volume
+                    dfs.append(self._interpolate(sliced))
         return pd.concat(dfs)
 
     def _interpolate(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -586,7 +593,7 @@ class EiaBuildingData:
         """
         Convert kBTU to units of MWh.
 
-        NOTE: Some storage is still given in gallons!
+        NOTE: Storage water heaters are given per unit, see ``_get_water_heater_sizes``.
         """
         df.loc[df.unit.str.contains("/kBtu/hr"), "value"] *= 1e3 * MMBTU_MWHthemal
         df2 = df.copy()  # SettingWithCopyWarning
@@ -594,7 +601,7 @@ class EiaBuildingData:
         return df2
 
     def get_data(self, sector: str | None = None) -> pd.DataFrame:
-        """Get capex, lifetime, efficiency, and fixed cost data."""
+        """Get capex, lifetime, efficiency, fixed cost, and water heater size data."""
         sector = self._check_sector(sector)
         return pd.concat(
             [
@@ -602,6 +609,7 @@ class EiaBuildingData:
                 self._get_lifetime(sector),
                 self._get_efficiency(sector),
                 self._get_fixed_costs(sector),
+                self._get_water_heater_sizes(sector),
             ],
         )
 
@@ -611,8 +619,9 @@ class EiaBuildingData:
             slicer = (self.data.technology.str.startswith(sector)) & (self.data.parameter == "investment")
         else:
             slicer = self.data.parameter == "investment"
-        df = self.data[slicer]
-        return self._correct_investment_units(df)[self.columns]
+        df = self._correct_investment_units(self.data[slicer])
+        df["value"] *= deflator(self.SOURCE_DOLLAR_YEAR, self.dollar_year)
+        return df[self.columns]
 
     def _get_lifetime(self, sector: str | None = None):
         sector = self._check_sector(sector)
@@ -638,6 +647,16 @@ class EiaBuildingData:
             slicer = self.data.parameter == "FOM"
         return self.data[slicer][self.columns]
 
+    def _get_water_heater_sizes(self, sector: str | None = None):
+        """Tank volume (gal) and input capacity (kW) of the unit a storage water heater cost is for."""
+        sector = self._check_sector(sector)
+        sizes = self.data.parameter.isin(["tank volume", "input capacity"])
+        if sector:
+            slicer = (self.data.technology.str.startswith(sector)) & sizes
+        else:
+            slicer = sizes
+        return self.data[slicer][self.columns]
+
 
 if __name__ == "__main__":
     file_path = "../repo_data/costs/EFS_Technology_Data.xlsx"
@@ -645,7 +664,7 @@ if __name__ == "__main__":
     file_path = "../repo_data/costs/efs_icev_costs.csv"
     ice = EfsIceTransportationData(file_path)
     file_path = "../repo_data/costs/eia_tech_costs.csv"
-    eia = EiaBuildingData(file_path)
+    eia = EiaBuildingData(file_path, 2023)
     print(bev.get_data("Transportation"))
     print(ice.get_data())
     print(eia.get_data())

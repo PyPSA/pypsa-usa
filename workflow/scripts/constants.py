@@ -10,12 +10,125 @@ from enum import Enum
 MEASUREMENT_CRS = "EPSG:5070"
 GPS_CRS = "EPSG:4326"
 
+#: Earth radius for great-circle distances on lon/lat coordinates, as in ``pypsa.geo.haversine``.
+EARTH_RADIUS_KM = 6371.0
+
 ###################
 # General Constants
 ###################
 
 # number of hours in a non-leap year
 HOURS_PER_YEAR = 8760
+
+###########################################
+# Renewable resource datasets (renewable.dataset)
+###########################################
+# Read at parse time by the rule files, so keep this module free of heavy imports.
+
+#: Sources of wind/solar capacity factors accepted by ``renewable.dataset``.
+RENEWABLE_DATASETS = ("atlite", "godeeep", "reeds")
+
+#: Weather years published in the NREL ReEDS hourly wind/solar capacity-factor
+#: tables (``cf_profile_<year>`` blocks; 2014-2015 are not published).
+#: ``renewable.dataset: reeds`` only works for these years.
+REEDS_VRE_WEATHER_YEARS = (2007, 2008, 2009, 2010, 2011, 2012, 2013, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023)
+
+#: Technologies ReEDS supply curves cover (the offshore curve serves both
+#: fixed-bottom and floating wind).
+REEDS_VRE_CARRIERS = ("onwind", "solar", "offwind", "offwind_floating")
+
+#: ArcGIS feature layer of the HIFLD "Electric Power Transmission Lines" layer that
+#: ``rule retrieve_hifld_transmission_lines`` downloads: Esri's public archive of the
+#: last HIFLD Open version (data updated 2024-09-30, 94,619 records). HIFLD Open
+#: itself was shut down on 2025-08-26.
+HIFLD_TRANSMISSION_LINES_URL = (
+    "https://services2.arcgis.com/FiaPA4ga0iQKduv3/arcgis/rest/services/"
+    "US_Electric_Power_Transmission_Lines/FeatureServer/0"
+)
+
+#: reV land-access scenarios ReEDS publishes a supply curve and CF table for; the
+#: same scenarios ``renewable_land_access`` selects.
+REEDS_LAND_ACCESS = ("reference", "limited", "open")
+
+#: Zenodo record of each ReEDS VRE resource (one file per land-access scenario).
+REEDS_VRE_RECORDS = {
+    "onwind": "18827074",
+    "solar": "18826700",
+    "offwind": "18826680",
+}
+
+#: File names inside each ReEDS VRE record (``sc`` supply curve, ``cf`` hourly
+#: capacity factors, ``sitemap`` site coordinates). Fixed-bottom and floating
+#: offshore wind share the ``offwind`` curve.
+REEDS_VRE_FILES = {
+    "onwind": {"sc": "sc_wind-ons_{access}.csv", "cf": "cf_wind-ons_{access}.h5", "sitemap": "sitemap.csv"},
+    "solar": {"sc": "sc_upv_{access}.csv", "cf": "cf_upv_{access}.h5", "sitemap": "sitemap.csv"},
+    "offwind": {"sc": "sc_wind-ofs_{access}.csv", "cf": "cf_wind-ofs_{access}.h5", "sitemap": "sitemap_offshore.csv"},
+}
+
+#: ReEDS ``cf_profile_<year>`` values are stored as integers x 1e4.
+REEDS_CF_SCALE = 1e-4
+
+#: ReEDS UPV profiles are MW_AC (grid) per MW_DC (array); the supply-curve
+#: capacity, its ``cf`` column and the ATB capex are per MW_AC. Site profiles are
+#: multiplied by this inverter loading ratio and clipped at 1. Checked against
+#: the published data: raw profiles peak at 0.746 = 1/1.34, and the scaled site
+#: means match the supply-curve ``cf`` (median ratio 0.998).
+REEDS_SOLAR_INVERTER_LOADING_RATIO = 1.34
+
+#: Depth (m) dividing ReEDS's shared offshore curve into fixed and floating sites
+#: when the technology config sets no depth bound.
+REEDS_DEFAULT_FLOATING_DEPTH_M = 60.0
+
+#: Interconnection cost column of the ReEDS interconnection tables per
+#: technology (spur line + point of interconnection + network reinforcement).
+#: Offshore takes the radial export option, which assumes no meshed offshore grid.
+REEDS_INTERCONNECTION_COST_FIELD = {
+    "onwind": "cost_total_trans_usd_per_mw",
+    "solar": "cost_total_trans_usd_per_mw",
+    "offwind": "cost_total_trans_usd_per_mw|radial",
+    "offwind_floating": "cost_total_trans_usd_per_mw|radial",
+}
+
+#: Profile variable and Generator column holding the ReEDS interconnection cost of
+#: wind/solar: overnight USD per MW in ``costs: dollar_year``, capacity-weighted
+#: per bus. NaN where no ReEDS site falls in the bus region. On a generator that
+#: clustering merged it is the mean over the whole capacity, with the members that
+#: have no site counted as zero; :data:`RENEWABLE_INTERCONNECTION_SHARE_COL` says
+#: how much of the capacity it covers.
+RENEWABLE_INTERCONNECTION_COL = "interconnection_capex_per_mw"
+
+#: Generator column: share of the capacity that carries a ReEDS interconnection
+#: cost. 1 or 0 per bus, in between once clustering merges generators with and
+#: without a ReEDS site. Only that share swaps the ATB grid connection for the
+#: ReEDS cost; the rest keeps the ATB cost.
+RENEWABLE_INTERCONNECTION_SHARE_COL = "interconnection_share"
+
+#: Generator column holding the ReEDS county overnight-capex multiplier (``1 + x``)
+#: ``add_electricity`` priced the generator with; a carrier's generators either all
+#: carry it or none do. Clustering takes its capacity-weighted mean over the merged
+#: generators, so ``add_extra_components`` prices every vintage with the multiplier
+#: ``capital_cost`` already holds.
+REGIONAL_MULTIPLIER_COL = "regional_capex_multiplier"
+
+#: pypsa clustering strategy of the generator columns that regional capital costs
+#: are rebuilt from: the one pypsa applies to ``capital_cost``, which is linear in
+#: each of them, so the merged ``capital_cost`` and these columns stay consistent.
+#: The weighted sum skips NaN, i.e. counts a member without a value as zero, which
+#: is why the interconnection cost needs its share column. Without a strategy
+#: pypsa's default "consense" raises when merged generators differ.
+GENERATOR_CAPEX_STRATEGIES = {
+    RENEWABLE_INTERCONNECTION_COL: "capacity_weighted_average",
+    RENEWABLE_INTERCONNECTION_SHARE_COL: "capacity_weighted_average",
+    REGIONAL_MULTIPLIER_COL: "capacity_weighted_average",
+}
+
+#: pypsa clustering strategy of the StorageUnit vintage. pypsa's one-port default
+#: gives a merged unit build_year 0 and lifetime inf, so it would never retire.
+STORAGE_UNIT_VINTAGE_STRATEGIES = {
+    "build_year": "capacity_weighted_average",
+    "lifetime": "capacity_weighted_average",
+}
 
 # energy content of natural gas
 # Assumes national averages for the conversion
@@ -27,6 +140,22 @@ NG_MWH_2_MMCF = 303.5  # MWh / MMCF
 # $/MMBtu * (1 MMBtu / 0.293 MWh) = $/MWh_thermal
 NG_Dol_MMBTU_2_MWH = 3.4129
 
+# CO2 removed by biomass power with 95% carbon capture (biomass-95CCS) per MWh of biomass:
+# Sargent & Lundy for the EIA (2024), Case 8, captures 95% of a base CO2 rate of 206 lb/MMBtu
+# (40 CFR 98 Subpart C, Table C-1); the biogenic CO2 burnt is taken up again by the feedstock
+BECCS_CO2_REMOVAL = 206 * 0.95 * 0.45359237 / 1000 * 3.412  # tCO2/MWh_th
+
+# underground gas storage charge (injection) capacity as a share of its discharge
+# (withdrawal) capacity. EIA-191 reports only the maximum daily delivery, so the
+# injection rate is scaled from it by the ratio of the largest weekly net injection
+# (132 Bcf) to the largest weekly net withdrawal (359 Bcf) in the Lower 48 storage
+# history: https://www.eia.gov/dnav/ng/hist/nw2_epg0_swo_r48_bcfw.htm
+NG_STORAGE_CHARGE_DISCHARGE_RATIO = 132 / 359
+
+# technologies existing gas plants can be retrofitted to (electricity: retrofit),
+# and the technology of the plants they are retrofitted from
+RETROFITS = {"OCHT": "OCGT", "CCHT": "CCGT", "CCGT-90CCS": "CCGT"}
+
 LBS_TON = 2000  # lbs/ short ton
 COAL_BTU_LB = 9396  # BTU/lb - EIA US AVERAGE TODO: differentiate between coal types
 MMBTU_MWHthemal = 3.4129  # MMBTU to MWh_thermal
@@ -34,6 +163,11 @@ COAL_dol_ton_2_MWHthermal = LBS_TON**-1 * COAL_BTU_LB * 1000**-1 * MMBTU_MWHthem
 
 # (TBTU) (1e6 MMBTU / TBTU) (MWh / MMBTU)
 TBTU_2_MWH = 1e6 * (1 / MMBTU_MWHthemal)
+
+# name suffixes of the two links that model one bidirectional connection,
+# optionally followed by a vintage: `<name>_fwd` / `<name>_rev_2040`
+FWD_SUFFIX = "_fwd"
+REV_SUFFIX = "_rev"
 
 
 ###############################
@@ -418,6 +552,67 @@ STATE_2_CODE = {
 
 CODE_2_STATE = {value: key for key, value in STATE_2_CODE.items()}
 
+#: Two-digit state FIPS code to upper-case state name, for the 50 states and DC
+# https://transition.fcc.gov/oet/info/maps/census/fips/fips.txt
+FIPS_2_STATE = {
+    "01": "ALABAMA",
+    "02": "ALASKA",
+    "04": "ARIZONA",
+    "05": "ARKANSAS",
+    "06": "CALIFORNIA",
+    "08": "COLORADO",
+    "09": "CONNECTICUT",
+    "10": "DELAWARE",
+    "11": "DISTRICT OF COLUMBIA",
+    "12": "FLORIDA",
+    "13": "GEORGIA",
+    "15": "HAWAII",
+    "16": "IDAHO",
+    "17": "ILLINOIS",
+    "18": "INDIANA",
+    "19": "IOWA",
+    "20": "KANSAS",
+    "21": "KENTUCKY",
+    "22": "LOUISIANA",
+    "23": "MAINE",
+    "24": "MARYLAND",
+    "25": "MASSACHUSETTS",
+    "26": "MICHIGAN",
+    "27": "MINNESOTA",
+    "28": "MISSISSIPPI",
+    "29": "MISSOURI",
+    "30": "MONTANA",
+    "31": "NEBRASKA",
+    "32": "NEVADA",
+    "33": "NEW HAMPSHIRE",
+    "34": "NEW JERSEY",
+    "35": "NEW MEXICO",
+    "36": "NEW YORK",
+    "37": "NORTH CAROLINA",
+    "38": "NORTH DAKOTA",
+    "39": "OHIO",
+    "40": "OKLAHOMA",
+    "41": "OREGON",
+    "42": "PENNSYLVANIA",
+    "44": "RHODE ISLAND",
+    "45": "SOUTH CAROLINA",
+    "46": "SOUTH DAKOTA",
+    "47": "TENNESSEE",
+    "48": "TEXAS",
+    "49": "UTAH",
+    "50": "VERMONT",
+    "51": "VIRGINIA",
+    "53": "WASHINGTON",
+    "54": "WEST VIRGINIA",
+    "55": "WISCONSIN",
+    "56": "WYOMING",
+}
+
+_UPPER_STATE_2_CODE = {state.upper(): code for state, code in STATE_2_CODE.items()}
+
+#: Two-digit state FIPS code to postal code, derived from ``FIPS_2_STATE`` and ``STATE_2_CODE``
+STATE_FIPS_2_CODE = {fips: _UPPER_STATE_2_CODE[state] for fips, state in FIPS_2_STATE.items()}
+
 REEDS_NERC_INTERCONNECT_MAPPER = {
     "WECC_CA": "western",
     "WECC_NWPP": "western",
@@ -491,7 +686,7 @@ ATB_TECH_MAPPER = {
         "display_name": "Biopower - Dedicated",
         "technology": "Biopower",
         "techdetail": "Dedicated",
-        "crp": 45,
+        "crp": 30,
     },
     "coal": {
         "display_name": "Coal-new",
@@ -990,6 +1185,18 @@ STATE_2_TIMEZONE = {
     "WV": "US/Eastern",
     "WI": "US/Central",
     "WY": "US/Mountain",
+}
+
+#: Hours each timezone's standard time runs behind UTC. Snapshots are UTC with
+#: no daylight saving, so a reader holding local-standard-time data rolls it
+#: forward by this many hours.
+UTC_OFFSET_HOURS: dict[str, int] = {
+    "US/Eastern": 5,
+    "US/Central": 6,
+    "US/Mountain": 7,
+    "US/Pacific": 8,
+    "US/Alaska": 9,
+    "Pacific/Honolulu": 10,
 }
 
 

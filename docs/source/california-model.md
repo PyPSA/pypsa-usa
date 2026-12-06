@@ -4,8 +4,9 @@
 PyPSA-USA ships a maintained, runnable California-only configuration at
 `workflow/repo_data/config/config.california.yaml`. It is a sparse overlay on the layered base
 config and is run in place, with `--configfile repo_data/config/config.california.yaml`; it is
-*not* copied into `workflow/config/` by `init_pypsa_usa.sh`, which seeds only the three
-per-user files (`config.default.yaml`, `config.api.yaml`, `config.slurm.yaml`). This page is
+*not* copied into `workflow/config/` by `init_pypsa_usa.sh`, which seeds only the four
+per-user files (`config.default.yaml`, `config.api.yaml`, `config.slurm.yaml`,
+`config.sector.yaml`). This page is
 the reference for that configuration: what data goes into it, which weather years are
 available for each ingredient, and which simplifications the results carry.
 
@@ -59,7 +60,7 @@ Scenario settings as shipped: `interconnect: western`, `simpl: 75`, `clusters: 4
 | **Out-of-state contracts** | CPUC ledger of physically out-of-state units serving California load (75 rows, 11,173 MW) | `electricity: remote_contracted_resources: enable: true` | `workflow/repo_data/CPUC/servm_out_of_state_units.csv` |
 | **Emissions limit** | CARB 2022 Scoping Plan AB 32 trajectory, annual 2025-2050, import emissions factor 0.428 tCO2/MWh | `REM` token in `{opts}`; `electricity: regional_Co2_limits` | `config/policy_constraints/regional_Co2_limits.csv` (`CA_AB32` rows) |
 | **Benchmark reference** | CPUC Baseline Generator List (`BaselineGeneratorList_CAISO.xlsx`), plus the out-of-state exclusion ledger | `run: benchmark_cpuc: true` | `data/cpuc/BaselineGeneratorList_CAISO.xlsx`, `workflow/repo_data/CPUC/servm_benchmark_regions.csv`, `servm_tech_map.csv` |
-| **Costs** | NREL ATB (`Market` / `Moderate`) with IRA ITC/PTC modifiers; AEO reference fuel outlook | `costs:` block | see [Costs](data-costs.md) |
+| **Costs** | NREL ATB 2025 (`R&D + TC` / `Moderate`), whose tax credits enter through the ATB fixed charge rate (ITC) and levelized PTC; AEO reference fuel outlook | `costs:` block | see [Costs](data-costs.md) |
 
 ### Demand regions
 
@@ -310,10 +311,12 @@ their four deliberate simplifications.
 - SERVM lays each year's 8760 hours on a **synthetic calendar that starts on a Monday**, so
   weekday-versus-weekend hours do not line up with the real weekdays of the planning horizon.
 - For a **leap weather year** the SERVM strip contains February 29 and omits December 31, while
-  PyPSA-USA's snapshots do the opposite. Every hour after February therefore lands one calendar
-  day earlier than in the source file. The strip is mapped positionally onto the network's own
-  snapshots, so each planning horizon must carry exactly 8760 snapshots — a truncated snapshot
-  window cannot be used with `profile: servm`.
+  PyPSA-USA's snapshots do the opposite. Every hour from February 29 on therefore lands one
+  calendar day later than in the source file (February 29 takes the 1 March label). Capacity
+  factors (GODEEEP and atlite) and the temperature and heat-pump COP profiles follow the same
+  rule, so demand and weather stay on the same hour. The strip is mapped positionally onto the
+  network's own snapshots, so each planning horizon must carry exactly 8760 snapshots — a
+  truncated snapshot window cannot be used with `profile: servm`.
 
 **Footprint**
 

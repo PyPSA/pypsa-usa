@@ -4,8 +4,9 @@ from typing import Any
 import pandas as pd
 import pypsa
 import xarray as xr
-from constants import NG_MWH_2_MMCF
+from constants import HOURS_PER_YEAR, NG_MWH_2_MMCF
 from eia import Trade
+from opts._helpers import get_last_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +130,7 @@ def add_sector_co2_constraints(n, config):
             logger.warning(log_statement)
             return
 
-        lhs = n.model["Store-e"].loc[:, stores].sel(snapshot=n.snapshots[-1]).sum(dim="Store")
+        lhs = n.model["Store-e"].loc[:, stores].sel(snapshot=get_last_snapshot(n, year)).sum(dim="name")
         rhs = value  # value in T CO2
 
         n.model.add_constraints(lhs <= rhs, name=name)
@@ -153,7 +154,7 @@ def add_sector_co2_constraints(n, config):
             logger.warning(f"No co2 stores found for USA {year} {sector}")
             return
 
-        lhs = n.model["Store-e"].loc[:, stores].sel(snapshot=n.snapshots[-1]).sum(dim="Store")
+        lhs = n.model["Store-e"].loc[:, stores].sel(snapshot=get_last_snapshot(n, year)).sum(dim="name")
         rhs = value  # value in T CO2
 
         n.model.add_constraints(lhs <= rhs, name=name)
@@ -340,6 +341,86 @@ def add_gshp_capacity_constraint(n, config, snakemake):
     n.model.add_constraints(lhs >= rhs, name="Link-gshp_capacity_ratio")
 
 
+def add_gas_storage_constraints(n: pypsa.Network) -> None:
+    """
+    Ties the capacities of the parts of each extendable gas storage.
+
+    A gas storage is extendable when it may retire (``build_natural_gas``) or is
+    retrofitted to hydrogen (``build_hydrogen``): its store, injection and
+    withdrawal are then each optimised between zero and their existing capacity,
+    their ``e_nom_max`` or ``p_nom_max``. The
+    wells go with the volume, and the injection, which carries the fixed O&M of
+    the storage, keeps at least the share of the volume left and injects at most
+    what the wells withdraw::
+
+        discharge / discharge_0 == store / store_0
+        charge / charge_0 >= store / store_0
+        charge <= discharge
+
+    The hydrogen retrofitted from a share of the storage follows the same rules
+    (``opts.retrofit``).
+
+    The first two rows are written in MW. With r the ratio of the existing
+    capacities, discharge_0 / store_0 or charge_0 / store_0, each row::
+
+        rate / sqrt(r) - sqrt(r) * store (== or >=) 0
+
+    is ``rate - r * store`` scaled by its geometric mean, so its two coefficients
+    are reciprocal and centred on one. Cross-multiplying the existing capacities
+    would give coefficients up to ~1e8, dividing by them coefficients down to
+    ~1e-9, and writing the rows in MWh rows of ~1e8. Unscaled, the store
+    coefficient, one over the hours to fill or empty the store at the full rate
+    (1e-5 to 3e-3 in the EIA-191 data), lies below the rest of a sector model
+    (about 3e-3 to 2e1); scaled, the rows span ~4e-3 to ~3e2, which keeps the
+    coefficient range of the model at ~1e5 whatever the storage durations. A
+    storage whose parts are not all extendable, such as one fixed after a prior
+    myopic horizon, or without finite, positive existing capacities, is left out.
+    """
+    stores = n.stores[(n.stores.carrier == "gas storage") & n.stores.e_nom_extendable]
+    names = stores.index.str.removesuffix(" gas storage")
+    charge = names + " charge gas storage"
+    discharge = names + " discharge gas storage"
+
+    extendable = n.links.p_nom_extendable
+    base = pd.DataFrame(
+        {
+            "charge": n.links.p_nom_max.reindex(charge).to_numpy(),
+            "discharge": n.links.p_nom_max.reindex(discharge).to_numpy(),
+            "store": stores.e_nom_max.to_numpy(),
+        },
+        index=names,
+    )
+    keep = (
+        extendable.reindex(charge, fill_value=False).to_numpy()
+        & extendable.reindex(discharge, fill_value=False).to_numpy()
+        & base.gt(0).all(axis=1).to_numpy()
+        & base.lt(float("inf")).all(axis=1).to_numpy()
+    )
+    if not keep.all():
+        logger.warning(f"Not tying the capacities of the parts of gas storages {names[~keep].tolist()}")
+    stores, charge, discharge, base = stores[keep], charge[keep], discharge[keep], base[keep]
+    if stores.empty:
+        return
+
+    charge_0, discharge_0, store_0 = base.charge.to_numpy(), base.discharge.to_numpy(), base.store.to_numpy()
+
+    # linopy combines the selections below by position, which the shared order of
+    # the store, charge and discharge names keeps aligned
+    p_nom = n.model["Link-p_nom"]
+    e_nom = n.model["Store-e_nom"]
+
+    sqrt_r = (discharge_0 / store_0) ** 0.5
+    lhs = p_nom.loc[discharge].mul(1 / sqrt_r) - e_nom.loc[stores.index].mul(sqrt_r)
+    n.model.add_constraints(lhs == 0, name="Link-gas_storage_withdrawal_share")
+
+    sqrt_r = (charge_0 / store_0) ** 0.5
+    lhs = p_nom.loc[charge].mul(1 / sqrt_r) - e_nom.loc[stores.index].mul(sqrt_r)
+    n.model.add_constraints(lhs >= 0, name="Link-gas_storage_injection_share")
+
+    lhs = p_nom.loc[charge] - p_nom.loc[discharge]
+    n.model.add_constraints(lhs <= 0, name="Link-gas_storage_injection_limit")
+
+
 def add_ng_import_export_limits(n, config):
     def _format_link_name(s: str) -> str:
         states = s.split("-")
@@ -347,9 +428,13 @@ def add_ng_import_export_limits(n, config):
 
     def _format_data(
         prod: pd.DataFrame,
+        year: int,
         link_suffix: str | None = None,
     ) -> pd.DataFrame:
-        df = prod.copy()
+        # EIA returns the year before the data year as well; keep one annual
+        # value per flow, the latest one up to the data year
+        df = prod[prod.index <= year].sort_index()
+        df = df[~df.state.duplicated(keep="last")].copy()
         df["link"] = df.state.map(_format_link_name)
         if link_suffix:
             df["link"] = df.link + link_suffix
@@ -363,7 +448,7 @@ def add_ng_import_export_limits(n, config):
         """Sets gas import limit over each year."""
         assert constraint in ("max", "min")
 
-        if not multiplier:
+        if multiplier is None:
             multiplier = 1
 
         weights = n.snapshot_weightings.objective
@@ -371,9 +456,11 @@ def add_ng_import_export_limits(n, config):
         links = n.links[(n.links.carrier == "gas trade") & (n.links.bus0.str.endswith(" gas trade"))].index.to_list()
 
         for year in n.investment_periods:
+            # the EIA volumes are annual; scale them to the hours modelled in the period
+            year_fraction = weights.loc[year].sum() / HOURS_PER_YEAR
             for link in links:
                 try:
-                    rhs = data.at[link, "rhs"] * multiplier
+                    rhs = data.at[link, "rhs"] * multiplier * year_fraction
                 except KeyError:
                     # logger.warning(f"Can not set gas import limit for {link}")
                     continue
@@ -394,7 +481,7 @@ def add_ng_import_export_limits(n, config):
         """Sets maximum export limit over the year."""
         assert constraint in ("max", "min")
 
-        if not multiplier:
+        if multiplier is None:
             multiplier = 1
 
         weights = n.snapshot_weightings.objective
@@ -402,9 +489,11 @@ def add_ng_import_export_limits(n, config):
         links = n.links[(n.links.carrier == "gas trade") & (n.links.bus0.str.endswith(" gas"))].index.to_list()
 
         for year in n.investment_periods:
+            # the EIA volumes are annual; scale them to the hours modelled in the period
+            year_fraction = weights.loc[year].sum() / HOURS_PER_YEAR
             for link in links:
                 try:
-                    rhs = data.at[link, "rhs"] * multiplier
+                    rhs = data.at[link, "rhs"] * multiplier * year_fraction
                 except KeyError:
                     # logger.warning(f"Can not set gas import limit for {link}")
                     continue
@@ -455,7 +544,7 @@ def add_ng_import_export_limits(n, config):
     # add domestic limits
 
     trade = Trade("gas", False, "exports", year, api).get_data()
-    trade = _format_data(trade, " trade")
+    trade = _format_data(trade, year, " trade")
 
     add_import_limits(n, trade, "min", import_min)
     add_export_limits(n, trade, "min", export_min)
@@ -468,7 +557,7 @@ def add_ng_import_export_limits(n, config):
     # add international limits
 
     trade = Trade("gas", True, "exports", year, api).get_data()
-    trade = _format_data(trade, " trade")
+    trade = _format_data(trade, year, " trade")
 
     add_import_limits(n, trade, "min", import_min)
     add_export_limits(n, trade, "min", export_min)
@@ -479,26 +568,29 @@ def add_ng_import_export_limits(n, config):
         add_export_limits(n, trade, "max", export_max)
 
 
-def add_water_heater_constraints(n, config):
-    """Adds constraint so energy to meet water demand must flow through store."""
-    links = n.links[(n.links.index.str.contains("-water-")) & (n.links.index.str.contains("-discharger"))]
+def add_water_heater_tank_constraints(n: pypsa.Network) -> None:
+    """
+    Sizes the tank of each new storage water heater to its heater.
 
-    link_names = links.index
-    store_names = [x.replace("-discharger", "") for x in links.index]
+    A water heater tank holds ``energy_to_power_ratio`` MWh of heat per MW of
+    heater input, the ratio of the unit the cost is for. The heater is the
+    ``-charger`` link of the tank store (``build_heat.add_service_water_store``).
+    """
+    if "energy_to_power_ratio" not in n.links.columns:
+        return
+    chargers = n.links[n.links.p_nom_extendable & n.links.energy_to_power_ratio.notna()]
+    if chargers.empty:
+        return
 
-    for period in n.investment_periods:
-        # first snapshot does not respect constraint
-        e_previous = n.model["Store-e"].loc[period, store_names]
-        e_previous = e_previous.roll(timestep=1)
-        e_previous = e_previous.mul(n.snapshot_weightings.stores.loc[period])
+    stores = chargers.index.str.removesuffix("-charger")
+    assert stores.isin(n.stores.index[n.stores.e_nom_extendable]).all(), "Water heater without an extendable tank"
 
-        p_current = n.model["Link-p"].loc[period, link_names]
-        p_current = p_current.mul(n.snapshot_weightings.objective.loc[period])
-
-        lhs = e_previous - p_current
-        rhs = 0
-
-        n.model.add_constraints(lhs >= rhs, name=f"water_heater-{period}")
+    # linopy combines the selections below by position, which the shared order of
+    # the charger and store names keeps aligned
+    p_nom = n.model["Link-p_nom"].loc[chargers.index]
+    e_nom = n.model["Store-e_nom"].loc[stores]
+    lhs = e_nom - p_nom.mul(chargers.energy_to_power_ratio.to_numpy())
+    n.model.add_constraints(lhs == 0, name="Store-water_heater_tank")
 
 
 def add_sector_demand_response_constraints(n, config):

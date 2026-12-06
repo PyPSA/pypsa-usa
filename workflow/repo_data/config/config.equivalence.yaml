@@ -25,10 +25,11 @@ foresight: 'perfect'
 # --- Pinned identically on BOTH sides (harness plan "What 'the same config'
 # --- means", decision 2 of 2026-09-14; see memory/plans/harness-master-vs-develop.md).
 # Newest PUDL release referenced anywhere on develop. Master's loaded
-# config.common.yaml says v2025.2.0 and develop's says v2026.8.0; snakemake
+# config.common.yaml says v2025.2.0 and develop's says v2026.10.0 (develop reads
+# the 2025 ATB, which PUDL first carries in v2026.9.0); snakemake
 # applies --configfile AFTER every configfile: directive, so pinning it here
 # wins on both branches and HF-1's pudl_path half stops being a difference.
-pudl_path: s3://pudl.catalyst.coop/v2026.8.0
+pudl_path: s3://pudl.catalyst.coop/v2026.10.0
 
 scenario:
   interconnect: [western]
@@ -154,6 +155,7 @@ links:
   max_extension: 20000
 
 costs:
+  dollar_year: 2023  # base dollar year; required by build_cost_data and add_sectors (money.py). Mirrors config.default.yaml.
   ng_fuel_year: 2019
   # Required by build_cost_data on both branches: without it the script falls
   # back to "Reference" (capital R), which matches zero rows in PUDL's
@@ -169,26 +171,18 @@ costs:
     enable: false
     co2: 0.
     co2_monthly_prices: false
-  ptc_modifier:
-    onwind: 27.50
-    biomass: 27.50
-  itc_modifier:
-    solar: 0.3
-    offwind: 0.3
-    offwind_floating: 0.3
-    EGS: 0.3
-    geothermal: 0.3
-    SMR: 0.3
-    nuclear: 0.3
-    hydro: 0.3
-    2hr_battery_storage: 0.3
-    4hr_battery_storage: 0.3
-    6hr_battery_storage: 0.3
-    8hr_battery_storage: 0.3
-    10hr_battery_storage: 0.3
-    8hr_PHS: 0.3
-    10hr_PHS: 0.3
-    12hr_PHS: 0.3
+  # {} rather than null: master-benchmark iterates these maps (.keys()) and
+  # fails on null. develop reads {} as unset and takes the ATB tax credits.
+  ptc_modifier: {}
+  itc_modifier: {}
+  # ReEDS regional capital costs do not exist on the baseline, so the whole block
+  # is pinned off. column_to_tech is nulled as well as disabled: develop's default
+  # layer would otherwise carry a mapping the baseline lacks, and the config gate
+  # refuses a truthy key that only one side has.
+  regional_multipliers:
+    enable: false
+    renewable_interconnection: false
+    column_to_tech:
   min_year:
     hydrogen_ct: 2040
   max_growth:

@@ -17,12 +17,28 @@ import pypsa
 import xarray as xr
 from _helpers import (
     calculate_annuity,
+    check_weather_calendar,
     configure_logging,
     export_network_for_gis_mapping,
+    lay_on_model_calendar,
     load_costs,
     log_network_schema,
     update_p_nom_max,
     weighted_avg,
+)
+from constants import (
+    REGIONAL_MULTIPLIER_COL,
+    RENEWABLE_INTERCONNECTION_COL,
+    RENEWABLE_INTERCONNECTION_SHARE_COL,
+)
+from regional_cost import (
+    BRANCH_CAPEX_COL,
+    build_bus_multipliers,
+    carrier_multiplier,
+    great_circle_km,
+    regional_capital_cost,
+    renewable_interconnection_capital_cost,
+    renewable_interconnection_enabled,
 )
 from sklearn.neighbors import BallTree
 
@@ -160,16 +176,23 @@ def apply_dynamic_pricing(
     carrier: str,
         carrier to apply fuel cost data to (ie. Gas)
     geography: str,
-        column of geography to search over (ie. balancing_area, state, reeds_zone, ...)
+        geography of the fuel cost columns: state (state names), balancing_area
+        (EIA balancing authorities), or any bus column (ie. reeds_zone)
     df: pd.DataFrame,
         Fuel costs data
     vom: float = 0
-        Additional flat $/MWh cost to add onto the fuel costs
+        Flat $/MWh added onto the fuel costs of generators without their own
+        'vom_cost'
     """
-    assert geography in n.buses.columns
-
     gens = n.generators.copy()
-    gens[geography] = gens.bus.map(n.buses[geography])
+    if geography == "state":
+        gens[geography] = gens.bus.map(n.buses.reeds_state).map(const.CODE_2_STATE)
+    elif geography == "balancing_area":
+        # plants carry their EIA balancing authority; buses only the ReEDS one
+        gens[geography] = gens.get("ba_eia", pd.Series(np.nan, index=gens.index))
+    else:
+        assert geography in n.buses.columns
+        gens[geography] = gens.bus.map(n.buses[geography])
     gens = gens[(gens.carrier == carrier) & (gens[geography].isin(df.columns))]
 
     if gens.empty:
@@ -184,8 +207,9 @@ def apply_dynamic_pricing(
     fuel_costs.index = pd.to_datetime(fuel_costs.index)
     fuel_costs = broadcast_investment_horizons_index(n, fuel_costs)
 
+    gen_vom = gens.get("vom_cost", pd.Series(np.nan, index=gens.index)).fillna(vom)
     marginal_costs = fuel_costs.div(eff, axis=1)
-    marginal_costs = marginal_costs + vom
+    marginal_costs = marginal_costs + gen_vom
 
     # drop any data that has been assigned at a coarser resolution
     n.generators_t["marginal_cost"] = n.generators_t["marginal_cost"][
@@ -199,12 +223,66 @@ def apply_dynamic_pricing(
     )
 
 
-def update_transmission_costs(n, costs, length_factor=1.0):
-    # TODO: line length factor of lines is applied to lines and links.
-    # Separate the function to distinguish
-    n.lines["capital_cost"] = (
-        n.lines["length"] * length_factor * costs.at["HVAC overhead", "annualized_capex_per_mw_km"]
+def _transmission_annuity(costs: pd.DataFrame, technology: str) -> float:
+    """Annuity factor of a transmission cost row (same basis as build_cost_data)."""
+    return float(
+        calculate_annuity(
+            costs.at[technology, "cost_recovery_period_years"],
+            costs.at[technology, "wacc_real"],
+        ),
     )
+
+
+def _regional_branch_capex(df: pd.DataFrame) -> pd.Series | None:
+    """The stored region/voltage-resolved overnight unit cost, if usable."""
+    if BRANCH_CAPEX_COL not in df.columns:
+        return None
+    col = pd.to_numeric(df[BRANCH_CAPEX_COL], errors="coerce")
+    return col if col.notna().any() else None
+
+
+def update_transmission_costs(n, costs, length_factor=1.0, regional: bool = True):
+    """Set ``capital_cost`` of AC lines and DC links.
+
+    With ``regional`` and :data:`regional_cost.BRANCH_CAPEX_COL` present (written
+    in ``aggregate_to_substations`` from the ReEDS county-pair and voltage-class
+    tables and carried through clustering), the cost is
+
+        annuity x overnight USD/MW per great-circle km x great-circle km
+
+    of the current bus coordinates. ReEDS prices already embed route detour, so
+    the routed ``length`` (great-circle x ``lines.length_factor``) is deliberately
+    not used. Branches without a stored unit cost, and every branch when the
+    feature is off, fall back to the national ``HVAC overhead`` /
+    ``HVDC overhead`` costs per km of ``length * length_factor``.
+
+    HVDC links keep their national ``HVDC submarine`` cost on the underwater
+    share and the ``HVDC inverter pair`` per-MW cost on top. Each link of a
+    ``_fwd``/``_rev`` pair carries half of that corridor cost.
+    """
+    if not n.lines.empty:
+        national = n.lines["length"] * length_factor * costs.at["HVAC overhead", "annualized_capex_per_mw_km"]
+        unit = _regional_branch_capex(n.lines) if regional else None
+        if unit is None:
+            n.lines["capital_cost"] = national
+        else:
+            km = great_circle_km(n, n.lines)
+            # co-located endpoints: fall back to the routed length
+            km = km.where(km > 0, n.lines["length"] / max(length_factor, 1e-9))
+            regional_cost = _transmission_annuity(costs, "HVAC overhead") * unit * km
+            n.lines["capital_cost"] = regional_cost.fillna(national)
+            missing = int(unit.isna().sum())
+            if missing:
+                logger.warning("%d line(s) have no regional transmission cost; using the national cost.", missing)
+            per_km = n.lines["capital_cost"] / n.lines["length"].where(n.lines["length"] > 0)
+            logger.info(
+                "Regional AC line annualized cost per routed km: min=%.0f median=%.0f max=%.0f USD/MW/km "
+                "(national: %.0f).",
+                per_km.min(),
+                per_km.median(),
+                per_km.max(),
+                costs.at["HVAC overhead", "annualized_capex_per_mw_km"],
+            )
 
     if n.links.empty:
         return
@@ -216,16 +294,32 @@ def update_transmission_costs(n, costs, length_factor=1.0):
     if n.links.loc[dc_b].empty:
         return
 
+    links = n.links.loc[dc_b]
+    underwater = links["underwater_fraction"].fillna(0.0) if "underwater_fraction" in links else 0.0
+    overhead = links["length"] * length_factor * costs.at["HVDC overhead", "annualized_capex_per_mw_km"]
+    unit = _regional_branch_capex(links) if regional else None
+    if unit is not None:
+        km = great_circle_km(n, links)
+        km = km.where(km > 0, links["length"] / max(length_factor, 1e-9))
+        overhead = (_transmission_annuity(costs, "HVDC overhead") * unit * km).fillna(overhead)
+
     costs = (
-        n.links.loc[dc_b, "length"]
-        * length_factor
-        * (
-            (1.0 - n.links.loc[dc_b, "underwater_fraction"]) * costs.at["HVDC overhead", "annualized_capex_per_mw_km"]
-            + n.links.loc[dc_b, "underwater_fraction"] * costs.at["HVDC submarine", "annualized_capex_per_mw_km"]
-        )
+        (1.0 - underwater) * overhead
+        + underwater * links["length"] * length_factor * costs.at["HVDC submarine", "annualized_capex_per_mw_km"]
         + costs.at["HVDC inverter pair", "annualized_capex_per_mw"]
     )
+    # A DC line built as a `_fwd`/`_rev` link pair expands both links together
+    # (bidirectional link constraint), so each link carries half of the cost.
+    costs = costs.where(~_bidirectional_pair(costs.index), costs / 2)
     n.links.loc[dc_b, "capital_cost"] = costs
+
+
+def _bidirectional_pair(names: pd.Index) -> pd.Series:
+    """Return True for link names whose `_fwd`/`_rev` counterpart is also in `names`."""
+    fwd = names[names.str.contains(const.FWD_SUFFIX, regex=False)]
+    rev = pd.Index([const.REV_SUFFIX.join(name.rsplit(const.FWD_SUFFIX, 1)) for name in fwd])
+    paired = rev.isin(names)
+    return pd.Series(names.isin(fwd[paired]) | names.isin(rev[paired]), index=names)
 
 
 def load_powerplants(
@@ -657,7 +751,7 @@ def attach_renewable_capacities_to_atlite(
         mapped_values = generators_tech.sub_assignment.map(
             build_year_avg.build_year,
         ).dropna()
-        n.generators.loc[mapped_values.index, "build_year"] = mapped_values.astype(int)
+        n.generators.loc[mapped_values.index, "build_year"] = mapped_values.round().astype(int)
 
 
 def attach_conventional_generators(
@@ -683,6 +777,14 @@ def attach_conventional_generators(
     )
 
     plants["efficiency"] = plants.efficiency.astype(float).fillna(plants.efficiency_r)
+
+    # plant VOM (WECC ADS, imputed in build_powerplants); ATB where none was found
+    no_vom = plants.vom.isna()
+    plants["vom"] = plants.vom.fillna(plants.opex_variable_per_mwh)
+    plants.loc[no_vom, "marginal_cost"] = plants.vom + plants.fuel_cost * plants.heat_rate
+    if plants.marginal_cost.isna().any():
+        missing = plants[plants.marginal_cost.isna()].carrier.value_counts().to_dict()
+        logger.warning(f"No marginal cost for {missing} generators; pypsa will read it as 0 $/MWh")
 
     committable_fields = ["start_up_cost", "min_down_time", "min_up_time"]
     defaults = n.components["Generator"].defaults["default"]
@@ -752,9 +854,7 @@ def attach_conventional_generators(
     )
 
     # Add fuel and VOM costs to the network
-    n.generators.loc[plants.index, "vom_cost"] = plants.carrier.map(
-        costs.opex_variable_per_mwh,
-    )
+    n.generators.loc[plants.index, "vom_cost"] = plants.vom
     n.generators.loc[plants.index, "fuel_cost"] = plants.fuel_cost
     n.generators.loc[plants.index, "heat_rate"] = plants.heat_rate_mmbtu_per_mwh
     n.generators.loc[plants.index, "ba_eia"] = plants.balancing_authority_code
@@ -767,19 +867,29 @@ def attach_wind_and_solar(
     carriers: list[str],
     extendable_carriers: dict[str, list[str]],
     config: dict,
-):
+) -> set[str]:
+    """Attach wind/solar generators from the per-bus profiles.
+
+    With ``costs: regional_multipliers: renewable_interconnection`` the profile's
+    ReEDS interconnection cost replaces the ATB grid connection in
+    ``capital_cost`` and is kept in the :data:`RENEWABLE_INTERCONNECTION_COL`
+    column, so ``add_extra_components`` can price every vintage with that year's
+    costs. Returns the carriers priced this way.
+    """
     add_missing_carriers(n, carriers)
+    use_interconnection = renewable_interconnection_enabled(config["costs"].get("regional_multipliers"))
+    interconnection_carriers = set()
 
     # Check if we're using horizon-specific profiles
-    godeeep_future = (
-        config.get("renewable", {}).get("dataset") == "godeeep" and config["renewable_scenarios"][0] != "historical"
-    )
+    dataset = config.get("renewable", {}).get("dataset")
+    godeeep_future = dataset == "godeeep" and config["renewable_scenarios"][0] != "historical"
 
     for car in carriers:
         if car in ["hydro", "EGS"]:
             continue
 
         capital_cost = costs.at[car, "annualized_capex_fom"]
+        interconnection_bus = None
 
         # Profile bus index already matches the network bus index after
         # cluster_simpl runs upstream — both are keyed by simpl-cluster bus.
@@ -821,6 +931,8 @@ def attach_wind_and_solar(
                                 index=lambda b: str(b),
                             )
                         )
+                        if RENEWABLE_INTERCONNECTION_COL in ds:
+                            interconnection_bus = ds[RENEWABLE_INTERCONNECTION_COL].to_pandas().rename(index=str)
 
                     # Get profile for this horizon — index already at bus level
                     horizon_profile = ds["profile"].transpose("time", "bus").to_pandas()
@@ -852,6 +964,11 @@ def attach_wind_and_solar(
                 if ds.indexes["bus"].empty:
                     continue
 
+                # GODEEEP CF were always laid on by position; an atlite profile
+                # built before that rule would be a day off the other inputs.
+                if dataset == "atlite":
+                    check_weather_calendar(ds, getattr(input_profiles, "profile_" + car))
+
                 bus_list = ds.bus.values.astype(str)
                 p_nom_max_bus = (
                     ds["p_nom_max"]
@@ -871,6 +988,24 @@ def attach_wind_and_solar(
                 bus_profiles.columns = bus_profiles.columns.astype(str)
                 # Broadcast single profile across all horizons
                 bus_profiles = broadcast_investment_horizons_index(n, bus_profiles)
+                if RENEWABLE_INTERCONNECTION_COL in ds:
+                    interconnection_bus = ds[RENEWABLE_INTERCONNECTION_COL].to_pandas().rename(index=str)
+
+        if use_interconnection and interconnection_bus is not None:
+            interconnection_bus = interconnection_bus.reindex(pd.Index(bus_list))
+            capital_cost = renewable_interconnection_capital_cost(costs, car, interconnection_bus)
+            interconnection_carriers.add(car)
+            priced = interconnection_bus.notna() & (interconnection_bus > 0)
+            logger.info(
+                f"{car}: ReEDS interconnection cost replaces the ATB grid connection "
+                f"({costs.at[car, 'capex_grid_connection_per_kw'] * 1e3:.0f} USD/MW) at {int(priced.sum())} of "
+                f"{len(priced)} buses (median {interconnection_bus[priced].median():.0f} USD/MW); "
+                f"capital_cost {capital_cost.min():.0f}-{capital_cost.max():.0f} USD/MW/yr.",
+            )
+        elif use_interconnection:
+            logger.warning(
+                f"{car} profile has no {RENEWABLE_INTERCONNECTION_COL}; keeping the uniform ATB capital cost.",
+            )
 
         logger.info(f"Adding {car} capacity-factor profiles to the network.")
 
@@ -890,6 +1025,36 @@ def attach_wind_and_solar(
             lifetime=costs.at[car, "lifetime"],
             p_max_pu=bus_profiles,
         )
+        if car in interconnection_carriers:
+            gens = pd.Index(bus_list) + " " + car
+            n.generators.loc[gens, RENEWABLE_INTERCONNECTION_COL] = interconnection_bus.to_numpy()
+            # 1 where a ReEDS cost replaced the ATB grid connection; clustering averages it
+            n.generators.loc[gens, RENEWABLE_INTERCONNECTION_SHARE_COL] = (
+                (interconnection_bus > 0).to_numpy().astype(float)
+            )
+
+    return interconnection_carriers
+
+
+def apply_regional_multipliers(n: pypsa.Network, costs: pd.DataFrame, bus_multipliers) -> set[str]:
+    """Price generators with the ReEDS county overnight-capex multiplier of their bus.
+
+    Covers every generator of the carriers ``bus_multipliers`` maps and ``costs``
+    prices. The multiplier is kept in the :data:`REGIONAL_MULTIPLIER_COL` column, so
+    clustering can average it like ``capital_cost`` and ``add_extra_components`` can
+    price every vintage with it. Returns the carriers the table maps (empty when the
+    feature is off).
+    """
+    if bus_multipliers is None:
+        return set()
+    reeds_carriers = set(bus_multipliers.columns)
+    for carrier in sorted(reeds_carriers & set(n.generators.carrier) & set(costs.index)):
+        gens = n.generators.index[n.generators.carrier == carrier]
+        buses = n.generators.loc[gens, "bus"]
+        n.generators.loc[gens, "capital_cost"] = regional_capital_cost(costs, carrier, buses, bus_multipliers)
+        n.generators.loc[gens, REGIONAL_MULTIPLIER_COL] = carrier_multiplier(bus_multipliers, carrier, pd.Index(buses))
+        logger.info("Applied ReEDS regional overnight-capex multipliers to %d %s generator(s).", len(gens), carrier)
+    return reeds_carriers
 
 
 def attach_egs(
@@ -1235,6 +1400,7 @@ def _remote_unit_attributes(
         "min_down_time",
         "start_up_cost",
         "fuel_cost",
+        "vom",
     ]
     attrs = {field: weighted_avg(constituents, field, "p_nom") for field in fields}
 
@@ -1253,6 +1419,7 @@ def _remote_unit_attributes(
         ("summer_derate", 1.0),
         ("winter_derate", 1.0),
         ("fuel_cost", 0.0),
+        ("vom", _cost(costs, carrier, "opex_variable_per_mwh", 0.0)),
     ):
         if pd.isna(attrs[field]):
             attrs[field] = fallback
@@ -1652,9 +1819,7 @@ def _attach_remote_firm(
         lifetime=firm["carrier"].map(lambda c: _cost(costs, c, "lifetime", np.inf)),
         **kwargs,
     )
-    n.generators.loc[firm.index, "vom_cost"] = firm["carrier"].map(
-        lambda c: _cost(costs, c, "opex_variable_per_mwh", 0.0),
-    )
+    n.generators.loc[firm.index, "vom_cost"] = firm["vom"]
     n.generators.loc[firm.index, "fuel_cost"] = firm["fuel_cost"]
     n.generators.loc[firm.index, "heat_rate"] = firm["heat_rate"]
 
@@ -1936,8 +2101,10 @@ def attach_breakthrough_renewable_plants(
             p_nom = tech_plants.Pmax
             p_max_pu = p_nom_be[tech_plants.index] / p_nom
 
-        leap_day = p_max_pu.loc["2016-02-29 00:00:00":"2016-02-29 23:00:00"]
-        p_max_pu = p_max_pu.drop(leap_day.index)
+        # The Breakthrough profile is the leap year 2016 on its real calendar.
+        # It goes onto the model calendar as every weather-driven input does:
+        # 29 February takes the 1 March label and 31 December is not used.
+        p_max_pu = lay_on_model_calendar(p_max_pu)
         p_max_pu = broadcast_investment_horizons_index(n, p_max_pu)
 
         n.add(
@@ -1960,7 +2127,6 @@ def attach_breakthrough_renewable_plants(
 def apply_pudl_fuel_costs(
     n,
     plants,
-    costs,
     pudl_fuel_costs_fn,
 ):
     # Apply PuDL Fuel Costs for plants where listed
@@ -1970,23 +2136,13 @@ def apply_pudl_fuel_costs(
     if not set(plants.index).intersection(pudl_fuel_costs.columns):
         return n
 
-    # Construct the VOM table for each generator by carrier
-    vom = pd.DataFrame(index=pudl_fuel_costs.columns)
-    for gen in pudl_fuel_costs.columns:
-        if gen not in plants.index:
-            continue
-        carrier = plants.loc[gen, "carrier"]
-        if carrier not in costs.index:
-            continue
-        vom.loc[gen, "VOM"] = costs.at[carrier, "opex_variable_per_mwh"]
-
-    # Apply the VOM to the fuel costs
-    pudl_fuel_costs = pudl_fuel_costs + vom.squeeze()
-    pudl_fuel_costs = broadcast_investment_horizons_index(n, pudl_fuel_costs)
-
     # Drop any columns that are not in the network
     pudl_fuel_costs.columns = "C" + pudl_fuel_costs.columns
     pudl_fuel_costs = pudl_fuel_costs[[x for x in pudl_fuel_costs.columns if x in n.generators.index]]
+
+    # Apply each plant's own VOM to the fuel costs
+    pudl_fuel_costs = pudl_fuel_costs + n.generators.loc[pudl_fuel_costs.columns, "vom_cost"].fillna(0)
+    pudl_fuel_costs = broadcast_investment_horizons_index(n, pudl_fuel_costs)
 
     # drop any data that has been assigned at a coarser resolution
     n.generators_t["marginal_cost"] = n.generators_t["marginal_cost"][
@@ -2026,7 +2182,15 @@ def main(snakemake):
     # solve on the TAMU (line-preserving) network; under the reeds transport
     # model, lines/DC links are dropped at clustering and ITL link costs are
     # rebuilt from the ReEDS distance-cost tables (see deltas ledger DL-1/DL-2).
-    update_transmission_costs(n, costs, length_factor=1.0)
+    # With lines.regional_costs the cost comes from the region/voltage-resolved
+    # unit cost stored in aggregate_to_substations, priced per great-circle km
+    # of the current buses, so `length` is not touched either way.
+    update_transmission_costs(
+        n,
+        costs,
+        length_factor=1.0,
+        regional=snakemake.config["lines"].get("regional_costs", True),
+    )
 
     renewable_carriers = set(params.renewable_carriers)
     extendable_carriers = params.extendable_carriers
@@ -2122,7 +2286,7 @@ def main(snakemake):
         plants,
     )
 
-    attach_wind_and_solar(
+    interconnection_carriers = attach_wind_and_solar(
         n,
         costs,
         snakemake.input,
@@ -2193,9 +2357,25 @@ def main(snakemake):
 
     update_p_nom_max(n)
 
-    # apply regional multipliers to capital cost data
+    # Regional capital costs. Carriers mapped in costs.regional_multipliers get the
+    # ReEDS county overnight-capex multiplier (FOM untouched); every other carrier
+    # keeps the EIA state-level locational multiplier below.
+    bus_multipliers = build_bus_multipliers(
+        n,
+        params.costs.get("regional_multipliers"),
+        snakemake.input.get("reg_cap_cost_diff"),
+        snakemake.input.get("county_shapes"),
+    )
+    reeds_carriers = apply_regional_multipliers(n, costs, bus_multipliers)
+
+    # Wind/solar priced with the ReEDS per-site interconnection cost take their
+    # regional differentiation from it, as in ReEDS; the EIA state multiplier would
+    # also rebuild capital_cost from the uniform ATB value and drop that cost.
     for carrier, multiplier_data in const.CAPEX_LOCATIONAL_MULTIPLIER.items():
-        if n.generators.query(f"carrier == '{carrier}'").empty:
+        if carrier in interconnection_carriers:
+            logger.info("%s carries the ReEDS interconnection cost; skipping its EIA state multiplier.", carrier)
+            continue
+        if carrier in reeds_carriers or n.generators.query(f"carrier == '{carrier}'").empty:
             continue
         multiplier_file = snakemake.input[f"gen_cost_mult_{multiplier_data}"]
         df_multiplier = pd.read_csv(multiplier_file)
@@ -2255,7 +2435,7 @@ def main(snakemake):
                     )
 
         if params.conventional["dynamic_fuel_price"]["pudl"]:
-            n = apply_pudl_fuel_costs(n, plants, costs, snakemake.input["pudl_fuel_costs"])
+            n = apply_pudl_fuel_costs(n, plants, snakemake.input["pudl_fuel_costs"])
 
     # fix p_nom_min for extendable generators
     # The "- 0.001" is just to avoid numerical issues

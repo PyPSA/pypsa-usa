@@ -21,6 +21,8 @@ The demand module for the service sector in PyPSA-USA can broadly be described i
 
 The service sector represents demand for electricity, cooling, space heating, and water heating for the residential and commercial sector separately. These loads retrieved at a state level from the [NREL End Use Load Profile](https://www.nrel.gov/buildings/end-use-load-profiles.html) (EULP) dataset. Loads are grouped based by end-use fuel aggregated to hourly values. Users must always include electrical load. Heating and cooling loads are optional. Heating loads can be modelled to include `space-heating` and `water-heating` separately, or aggregated together into a single `heat` load. The following figures show processed state level data for the residential and commercial sector in California.
 
+EULP data are 15-minute values stamped at the **end** of each interval, on **Eastern Standard Time (UTC−5) in every state**, not local time (the residential night-time minimum falls at 06:00 EST in California, 05:00 in Colorado and 04:00 in Texas, i.e. 03:00 local). Each interval is summed into the hour it starts in, and the hourly strip is rolled forward 5 hours onto the model's UTC snapshots (see [Temporal structure](./model-components.md#temporal-structure)).
+
 :::{figure} _static/service/res-profile.png
 :name: eulp-residential
 :width: 800px
@@ -40,6 +42,15 @@ Commercial sector demand in California. (a) Yearly load profile resampled to dai
 :::{note}
 End-use load profiles are exogenously defined, but grid level load profiles are endogenous. For example, if the model may choose to replace furnaces with heat-pumps to supply heat demand. In this case, the total electrical load on the grid increases, but the end-use electrical load profile remains the same.
 :::
+
+#### Useful Energy
+
+Space heating, water heating and cooling loads are **useful energy**: the heat or cooling delivered to the building, not the fuel or electricity consumed to produce it. Furnaces, heat pumps and air conditioners supply these loads through their efficiency or COP, so a final-energy load would count the conversion twice. Electricity loads stay final energy. The `build_eulp_loads` rule aggregates the building types of each state:
+
+- **Residential**: ResStock reports the delivered loads directly (`out.load.heating`, `out.load.hot_water` and `out.load.cooling`, `energy_delivered`). Heating and cooling fans and pumps count as electricity. This is a fixed load that does not follow the model's choice of heating and cooling technology; it mostly belongs to furnace blowers, and partly double counts the indoor fan already in the air-conditioner COP ([#848](https://github.com/PyPSA/pypsa-usa/issues/848)).
+- **Commercial**: ComStock reports final energy per fuel only. Each fuel's profile is multiplied by a state-level useful-energy factor (useful over final energy), summed over the state's baseline buildings from the equipment loads, energies and efficiencies in the ComStock annual results (`retrieve_comstock_metadata`). Boilers and fuel-fired coils carry their simulated efficiency, heat pumps, DX units and chillers their COP, electric resistance and district energy a factor of one, and fuel-fired service water heaters 0.80. The factor is an annual, stock-weighted value, so temperature-dependent COPs are not resolved within the year. Electric service water heating is part of the water heating load.
+
+Natural gas used for cooking, clothes drying, fireplaces, grills, pools and spas (and commercial gas `interior_equipment`) is a separate `gas-other` load in final energy. Each load draws its state's gas through a fixed link that books the combustion CO2. No electric technology can supply it yet, so these end uses cannot be electrified ([#847](https://github.com/PyPSA/pypsa-usa/issues/847)). Buildings that already use electric appliances for them have that use in the electricity load. Propane and fuel-oil uses other than heating are not modelled.
 
 #### Disaggregation
 
@@ -95,6 +106,8 @@ The following technologies are available to be modelled within the service secto
    :widths: 22,15,30
    :file: datatables/service_sector_techs.csv
 ```
+
+Technologies are PyPSA links whose capacity (`p_nom`) is on the input bus: fuel for furnaces, electricity for heat pumps and air conditioners. The EIA rates air conditioners and heat pumps by cooling capacity (tons), so their capital cost per MW of rated capacity is multiplied by the rated efficiency to give a cost per MW of input (`build_heat.capex_per_input`); the industrial direct-firing heaters and heat pumps, rated on heat output by the Danish Energy Agency, are converted the same way. EIA furnaces are rated on input capacity and are used as given. The EIA costs are in 2022 dollars and are converted to 2023 dollars with the CPI-U ratio of 1.0413. A storage water heater is a heater link from fuel or electricity into a tank store of hot water, from which the water heating demand draws without limit. The heater carries the efficiency, the combustion CO2 of fuel, and the cost of the whole unit, which the EIA gives per unit and is divided by the unit's input capacity. The tank is sized to the heater by the unit's energy to power ratio: the heat its tank holds across the DOE test temperature rise (58 to 125 °F for residential, 70 to 140 °F for commercial units) per MW of input capacity. The tank volume and input capacity are those of the typical unit in the EIA report, except for residential units, whose input capacity, and the 50 gallon tank of electric units, come from the [DOE 2024 consumer water heater rule](https://www.regulations.gov/document/EERE-2017-BT-STD-0019-1416) (Tables 7.3.2 and 7.3.8). This gives 0.56 h for residential gas, 1.86 h for residential electric, 0.17 h for residential oil, 0.29 h for commercial gas, 1.13 h for commercial electric and 0.17 h for commercial oil units. Existing water heaters charge tanks of the same ratio on the same tank bus.
 
 ### Heat Pumps
 

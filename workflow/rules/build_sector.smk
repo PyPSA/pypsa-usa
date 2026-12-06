@@ -8,10 +8,15 @@ def sector_input_files(wildcards):
         "tech_costs": RESOURCES
         + f"costs/sector_costs_{config['scenario']['planning_horizons'][0]}.csv",
     }
-    sectors = wildcards.sector.split("-")
-    if "G" in sectors:
+    if sector_on(wildcards.sector):
+        input_files["county"] = DATA + "counties/cb_2020_us_county_500k.shp"
+        # each investment period's costs, for fuel prices and hydrogen
+        input_files["tech_costs_by_year"] = expand(
+            COSTS + "costs_{year}.csv",
+            year=config["scenario"]["planning_horizons"],
+        )
+    if gas_sector_on(wildcards.sector):
         ng_files = {
-            "county": DATA + "counties/cb_2020_us_county_500k.shp",
             "pipeline_capacity": DATA
             + "natural_gas/EIA-StatetoStateCapacity_Feb2024.xlsx",
             "pipeline_shape": DATA + "natural_gas/pipelines.geojson",
@@ -37,6 +42,17 @@ def sector_input_files(wildcards):
         }
         input_files.update(ng_files)
 
+    if hydrogen_sector_on(wildcards.sector):
+        input_files.update(
+            {
+                "h2_demand": "repo_data/hydrogen/adp2024_h2_demand.csv",
+                "h2_storage_sites": "repo_data/hydrogen/h2_storage_sites.gpkg",
+                # hydrogen pipelines may follow the natural gas pipelines
+                "pipeline_capacity": DATA
+                + "natural_gas/EIA-StatetoStateCapacity_Feb2024.xlsx",
+            }
+        )
+
     if config["co2"]["storage"] is True:
         input_files.update(
             {"co2_storage": CO2 + "{interconnect}/co2_storage_s{simpl}_{clusters}.csv"}
@@ -50,6 +66,9 @@ rule add_sectors:
         snapshots=config["snapshots"],
         api=config["api"],
         sector=config["sector"],
+        pudl_path=config_provider("pudl_path"),
+        costs=config_provider("costs"),
+        planning_horizons=config_provider("scenario", "planning_horizons"),
     input:
         unpack(sector_input_files),
     output:
