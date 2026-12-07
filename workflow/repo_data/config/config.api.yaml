@@ -5,12 +5,14 @@
 # workflow always resolves `config["api"]["eia"]`. Supply the real key
 # either way:
 #
-#   1. Environment (preferred — keeps the secret out of the checkout):
-#        export EIA_API_KEY=<your key>
-#      workflow/Snakefile reads $EIA_API_KEY and it WINS over the yaml.
+#   1. Environment (preferred — keeps the secret out of the config files):
+#        cp .env.example .env    # at the repository root, then set
+#                                # EIA_API_KEY=<your key>
+#      or `export EIA_API_KEY=<your key>` in your shell, which wins over
+#      .env. workflow/Snakefile reads $EIA_API_KEY and it WINS over the yaml.
 #
-#   2. YAML: run `bash init_pypsa_usa.sh`, then paste the key into your
-#      own gitignored copy at workflow/config/config.api.yaml.
+#   2. YAML (fallback): run `bash init_pypsa_usa.sh`, then paste the key
+#      into your own gitignored copy at workflow/config/config.api.yaml.
 #
 # Register for a free key at https://www.eia.gov/opendata/register.php
 # ====================================================================

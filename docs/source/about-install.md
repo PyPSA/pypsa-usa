@@ -121,6 +121,14 @@ of the workflow that read the EIA API directly:
 
 If you need any of those, you can quickly get a key by completing this [form](https://www.eia.gov/opendata/register.php).
 
-The API key will be emailed to you. Paste it into `workflow/config/config.api.yaml`, or
-export it as the `EIA_API_KEY` environment variable — the environment variable takes
-precedence over the YAML value, which keeps the key out of your files entirely.
+The API key will be emailed to you. Copy the template `.env.example` at the repository
+root to `.env` and paste the key after `EIA_API_KEY=`:
+
+```console
+cp .env.example .env
+```
+
+`.env` is gitignored, and the repository's Claude Code settings (`.claude/settings.json`)
+deny coding agents read access to it. `workflow/Snakefile` loads it on every run. You can
+also export `EIA_API_KEY` in your shell, which takes precedence over `.env`. Pasting the key
+into `workflow/config/config.api.yaml` still works as a fallback.

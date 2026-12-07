@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./workflow/config/config.api.yaml)"
+    ]
+  }
+}
