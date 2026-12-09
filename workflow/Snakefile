@@ -12,6 +12,7 @@ from os.path import normpath
 from itertools import chain
 from pathlib import Path
 import pandas as pd
+from dotenv import load_dotenv
 
 FIGURES_MAPS = [
     "capacity_map_base.pdf",
@@ -128,10 +129,13 @@ if os.path.exists("config/config.sector.yaml"):
     configfile: "config/config.sector.yaml"
 
 
-# EIA API key. The environment wins over the YAML so the key can stay out of
-# the checkout entirely; config/config.api.yaml remains the fallback. Resolved
+# EIA API key. load_dotenv copies the gitignored .env at the repository root
+# (template: .env.example) into the environment, without overriding variables
+# already exported. The environment wins over the YAML, so the key can stay out
+# of the config files; config/config.api.yaml remains the fallback. Resolved
 # here, once, because a dozen rules dereference config["api"]["eia"] directly
 # at parse time (below, via the include: statements).
+load_dotenv("../.env")
 config.setdefault("api", {})
 config["api"]["eia"] = os.environ.get("EIA_API_KEY") or config["api"].get("eia")
 

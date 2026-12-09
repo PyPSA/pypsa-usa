@@ -36,8 +36,8 @@ The first build downloads one ~118 MB SERVM load CSV per planning horizon from
 Zenodo. Imports are priced at a **flat `imports: costs: 60` \$/MWh**, so no EIA key is needed
 for import prices; the `wholesale` setting is available but the EIA series it pulls is
 retail-priced ([issue #807](https://github.com/PyPSA/pypsa-usa/issues/807)). Exports are left
-at the base default `exports: costs: wholesale`, which does call the EIA API, so a key in
-`workflow/config/config.api.yaml` (or `$EIA_API_KEY`) is still required unless exports are
+at the base default `exports: costs: wholesale`, which does call the EIA API, so an EIA key
+(`EIA_API_KEY` in `.env`, see {doc}`about-install`) is still required unless exports are
 given a flat price too.
 
 Scenario settings as shipped: `interconnect: western`, `simpl: 75`, `clusters: 4`,

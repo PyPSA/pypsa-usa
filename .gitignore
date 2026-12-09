@@ -1,3 +1,6 @@
+# secrets (API keys); .env.example is the tracked template
+.env
+
 # misc
 .vscode
 dconf
