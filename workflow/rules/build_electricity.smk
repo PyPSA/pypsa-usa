@@ -1185,15 +1185,15 @@ def aggregate_to_substations_mem_mb(wildcards, input, attempt):
     Memory of aggregate_to_substations in MB.
 
     Peak memory grows faster than the base network: 0.3-0.4 GB for the western
-    interconnect (5.2 MB elec_base_network.nc) and 29.4 GB for the whole USA
-    (99.5 MB), measured by the Snakemake benchmarks of 2026-09-15 and
-    2026-12-03. The former `(input.size // 150000) * 1.5` asked for 2 GB on the
-    USA network and was killed, as was a 16 GB request. A quadratic in the
-    network file size, set to about 1.8 times the measured USA peak, covers
-    both points.
+    interconnect (5.2 MB elec_base_network.nc, Snakemake benchmarks of
+    2026-09-15 and 2026-12-03) and 36.6 GB for the whole USA (99.7 MB, MaxRSS
+    of job 55425656, 2026-12-10; 29.4 GB on the code of 2026-09-15). The former
+    `(input.size // 150000) * 1.5` asked for 2 GB on the USA network and was
+    killed, as was a 16 GB request. A quadratic in the network file size, set
+    to 1.8 times the measured USA peak, covers both points.
     """
     network_mb = os.path.getsize(input.network) / 1e6
-    return int(max(2000, 5.4 * network_mb**2)) * attempt
+    return int(max(2000, 6.6 * network_mb**2)) * attempt
 
 
 rule aggregate_to_substations:
