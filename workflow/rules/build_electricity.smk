@@ -1180,6 +1180,22 @@ rule add_electricity:
 
 
 ################# ----------- Rules to Aggregate & Simplify Network ---------- #################
+def aggregate_to_substations_mem_mb(wildcards, input, attempt):
+    """
+    Memory of aggregate_to_substations in MB.
+
+    Peak memory grows faster than the base network: 0.3-0.4 GB for the western
+    interconnect (5.2 MB elec_base_network.nc) and 29.4 GB for the whole USA
+    (99.5 MB), measured by the Snakemake benchmarks of 2026-09-15 and
+    2026-12-03. The former `(input.size // 150000) * 1.5` asked for 2 GB on the
+    USA network and was killed, as was a 16 GB request. A quadratic in the
+    network file size, set to about 1.8 times the measured USA peak, covers
+    both points.
+    """
+    network_mb = os.path.getsize(input.network) / 1e6
+    return int(max(2000, 5.4 * network_mb**2)) * attempt
+
+
 rule aggregate_to_substations:
     params:
         aggregation_strategies=config["clustering"].get("aggregation_strategies", {}),
@@ -1209,7 +1225,7 @@ rule aggregate_to_substations:
         BENCHMARKS + "{interconnect}/aggregate_to_substations"
     threads: 1
     resources:
-        mem_mb=lambda wildcards, input, attempt: (input.size // 150000) * attempt * 1.5,
+        mem_mb=aggregate_to_substations_mem_mb,
         walltime=config_provider(
             "walltime", "aggregate_to_substations", default="01:00:00"
         ),
