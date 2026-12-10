@@ -31,11 +31,13 @@ from build_cost_data import (
     project_finance_factor,
 )
 from tax_credits import (
+    ATB_TAX_RATE,
     PTC_YEARS,
     base_model_case,
     check_tax_credit_years,
     credit_for_year,
     levelize_ptc,
+    resolve_tax_credits,
 )
 
 pytestmark = pytest.mark.fast
@@ -220,13 +222,28 @@ def test_a_positive_ptc_drops_the_atb_itc(tech_costs):
     costs = load_costs(tech_costs, _cfg(ptc_modifier={"solar": 27.5}))
     assert costs.at["solar", "capital_charge_rate"] == pytest.approx(0.045 / (1 - 0.25))
     assert costs.at["solar", "itc_effective"] == 0.0
-    assert costs.at["solar", "ptc_per_mwh"] == pytest.approx(levelize_ptc(27.5, WACC, CRP))
+    # grossed up by ATB's tax rate and levelized, computed without levelize_ptc
+    expected = 27.5 / (1 - 0.2574) * calculate_annuity(CRP, WACC) / calculate_annuity(10, WACC)
+    assert costs.at["solar", "ptc_per_mwh"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("tax_rate", [0.0, 0.21])
+def test_the_configured_tax_rate_grosses_up_the_ptc(tech_costs, tax_rate):
+    costs = load_costs(tech_costs, _cfg(ptc_modifier={"solar": 27.5}, ptc_tax_rate=tax_rate))
+    expected = 27.5 / (1 - tax_rate) * calculate_annuity(CRP, WACC) / calculate_annuity(10, WACC)
+    assert costs.at["solar", "ptc_per_mwh"] == pytest.approx(expected)
+
+
+def test_a_tax_rate_of_one_or_more_raises(tech_costs):
+    with pytest.raises(ValueError, match="ptc_tax_rate"):
+        load_costs(tech_costs, _cfg(ptc_modifier={"solar": 27.5}, ptc_tax_rate=1.0))
 
 
 def test_both_credits_set_apply_both(tech_costs):
     costs = load_costs(tech_costs, _cfg(itc_modifier={"solar": 0.1}, ptc_modifier={"solar": 10.0}))
     assert costs.at["solar", "capital_charge_rate"] == pytest.approx(0.045 / 0.75 * 0.9)
-    assert costs.at["solar", "ptc_per_mwh"] == pytest.approx(levelize_ptc(10.0, WACC, CRP))
+    expected = 10.0 / (1 - 0.2574) * calculate_annuity(CRP, WACC) / calculate_annuity(10, WACC)
+    assert costs.at["solar", "ptc_per_mwh"] == pytest.approx(expected)
 
 
 def test_per_year_values_apply_to_their_build_year_only(tech_costs):
@@ -285,8 +302,60 @@ def test_per_year_values_need_the_build_year():
 
 def test_ptc_is_levelized_like_a_ten_year_credit():
     pv = 27.5 * (1 - (1 + WACC) ** -PTC_YEARS) / WACC
-    assert levelize_ptc(27.5, WACC, CRP) == pytest.approx(pv * calculate_annuity(CRP, WACC))
-    assert levelize_ptc(27.5, 0.0, 20.0) == pytest.approx(27.5 * PTC_YEARS / 20.0)
+    assert levelize_ptc(27.5, WACC, CRP, tax_rate=0.0) == pytest.approx(pv * calculate_annuity(CRP, WACC))
+    assert levelize_ptc(27.5, 0.0, 20.0, tax_rate=0.0) == pytest.approx(27.5 * PTC_YEARS / 20.0)
+
+
+def test_ptc_is_grossed_up_by_the_tax_rate():
+    """A credit comes off the tax bill; marginal cost is pre-tax revenue (ATB: PTC / (1 - TR))."""
+    assert ATB_TAX_RATE == pytest.approx(0.2574)
+    plain = levelize_ptc(27.5, WACC, CRP, tax_rate=0.0)
+    assert levelize_ptc(27.5, WACC, CRP) == pytest.approx(plain / (1 - ATB_TAX_RATE))
+
+
+def _costs_table(**columns):
+    return pd.DataFrame({"wacc_real": [WACC], "ptc_per_mwh": [0.0], **columns}, index=["OCGT"])
+
+
+@pytest.mark.parametrize("period", [np.nan, 0.0, None])
+def test_a_ptc_without_a_recovery_period_is_levelized_over_the_lifetime(period, caplog):
+    """A NaN, zero or missing cost recovery period must not leave the credit un-levelized."""
+    columns = {"lifetime": [55.0]}
+    if period is not None:  # None: the table has no such column
+        columns["cost_recovery_period_years"] = [period]
+    with caplog.at_level(logging.WARNING):
+        costs = resolve_tax_credits(_costs_table(**columns), {"ptc_modifier": {"OCGT": 27.5}}, 2030)
+    expected = 27.5 / (1 - 0.2574) * calculate_annuity(55, WACC) / calculate_annuity(10, WACC)
+    assert costs.at["OCGT", "ptc_per_mwh"] == pytest.approx(expected)
+    assert expected < 27.5  # far below the 37.03 USD/MWh of the un-levelized credit
+    assert "OCGT" in caplog.text and "lifetime" in caplog.text
+
+
+@pytest.mark.parametrize("lifetime", [np.nan, 0.0, None])
+def test_a_ptc_without_a_recovery_period_or_lifetime_raises(lifetime):
+    columns = {"cost_recovery_period_years": [0.0]}
+    if lifetime is not None:
+        columns["lifetime"] = [lifetime]
+    with pytest.raises(ValueError, match="OCGT"):
+        resolve_tax_credits(_costs_table(**columns), {"ptc_modifier": {"OCGT": 27.5}}, 2030)
+    # no credit, nothing to levelize
+    costs = resolve_tax_credits(_costs_table(**columns), {"ptc_modifier": {"OCGT": 0}}, 2030)
+    assert costs.at["OCGT", "ptc_per_mwh"] == 0.0
+
+
+@pytest.mark.parametrize("period", [np.nan, 0.0, -5.0, np.inf])
+def test_levelize_ptc_needs_a_positive_period(period):
+    with pytest.raises(ValueError, match="period"):
+        levelize_ptc(27.5, WACC, period)
+
+
+def test_the_override_reproduces_the_atb_ptc():
+    """ATB 2025 land-based wind, Moderate, R&D + TC, 30-year recovery, 2025.
+
+    33 USD/MWh less the 3% transfer discount at a real WACC of 0.034935 is the
+    19.482 USD/MWh that ``build_cost_data.levelized_ptc`` backs out of ATB's LCOE.
+    """
+    assert levelize_ptc(33 * 0.97, 0.034935, 30) == pytest.approx(19.482, abs=1e-3)
 
 
 def test_base_model_case():
