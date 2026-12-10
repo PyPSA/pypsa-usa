@@ -34,8 +34,10 @@ any work on the cluster.
    ```
 
    Edit the copy. It must contain assignments only, written as
-   `VAR="${VAR:-value}"` so that the environment can override each one. Every
-   variable is optional:
+   `export VAR="${VAR:-value}"`: the environment can override each one, and
+   `export` is what lets `sbatch`, Python and the solver see the value. The
+   one exception is the `PYPSAUSA_MODULES` array, which bash cannot export.
+   Every variable is optional:
 
    | variable | meaning |
    |---|---|
@@ -149,8 +151,16 @@ after sourcing the prelude; the agent then runs Python and tests directly.
 mkdir -p "${SCRATCH:-$HOME}/jobs"
 cp workflow/job_template.sbatch "${SCRATCH:-$HOME}/jobs/tutorial.sbatch"   # edit the copy
 bash -n "${SCRATCH:-$HOME}/jobs/tutorial.sbatch"
+source workflow/slurm_env.sh                                               # once per shell
 sbatch "${SCRATCH:-$HOME}/jobs/tutorial.sbatch"                            # from the repository root
 ```
+
+`sbatch` chooses the partition and account when you submit, from
+`SBATCH_PARTITION` and `SBATCH_ACCOUNT` in the submitting shell. Sourcing the
+prelude (or the site profile) there first is what puts the profile's values
+in place; without it the job goes to the cluster's default partition unless
+the script has its own `#SBATCH --partition=` line. The job runs the checkout
+you submit from.
 
 The template prints the host, job id, commit and whether the checkout is
 dirty, then runs one block of work. Snakemake's `-j` is

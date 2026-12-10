@@ -62,9 +62,11 @@ EOF
 
 die() { echo "tjob: $*" >&2; exit 1; }
 
-# Prints "<jobid> <state>" for the queued job of this name, or nothing.
+# Prints "<jobid> <state>" for the live job of this name, or nothing. Jobs that
+# are on their way out (COMPLETING or CANCELLED just after `tjob stop`) are not
+# listed, so `tjob start` submits a new one instead of waiting on a dead one.
 find_job() {
-    squeue --me -h -n "tjob-$1" -o "%i %T" | head -1
+    squeue --me -h -n "tjob-$1" -t PENDING,CONFIGURING,RUNNING,SUSPENDED -o "%i %T" | head -1
 }
 
 parse() {
@@ -146,7 +148,9 @@ cmd_attach() {
         [[ $i == 6 ]] && die "job $id runs but has no tmux session '$NAME'; see $LOGDIR/tjob-$NAME-$id.out"
         sleep 5
     done
-    exec srun --jobid="$id" --overlap --pty tmux -L "tjob-$id" attach -t "$NAME"
+    # Without TMUX: srun passes the environment on, and tmux refuses to attach
+    # when it sees TMUX set, as it is when you run this from inside a tmux.
+    exec env -u TMUX srun --jobid="$id" --overlap --pty tmux -L "tjob-$id" attach -t "$NAME"
 }
 
 cmd_start() {

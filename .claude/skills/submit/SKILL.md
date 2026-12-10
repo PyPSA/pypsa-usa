@@ -52,9 +52,13 @@ through step 4 like any other.
 
 ```bash
 sacct -u "$USER" -S "$(date -d '-14 days' +%F)" -X \
-    --format=JobID,JobName%30,State,Elapsed,MaxRSS,ReqMem,AllocCPUS | grep -i <keyword>
+    --format=JobID,JobName%30,State,Elapsed,ReqMem,AllocCPUS | grep -i <keyword>
 sacct -j <id> --format=JobID,JobName,State,Elapsed,MaxRSS,ReqMem,TotalCPU,AllocCPUS
 ```
+
+The first command finds the job: `-X` lists one row per job, and that row
+never carries `MaxRSS`. The second, without `-X`, adds the job's steps; read
+`MaxRSS` on the `<id>.batch` row.
 
 From the last comparable job's `.batch` step: about 1.8 times its `MaxRSS`, the
 cores the work uses (Snakemake's `-j`, a solver's `threads`) and about 1.5 times
@@ -67,9 +71,11 @@ The job may be submitted without asking only if all of these hold:
 
 - the profile defines `PYPSAUSA_SUBMIT_MAX_CPUS`, `PYPSAUSA_SUBMIT_MAX_MEM` and
   `PYPSAUSA_SUBMIT_MAX_TIME`, and the request is at or below each;
-- the partition (`--partition`, else `SBATCH_PARTITION`) is listed in
+- the partition (the script's `#SBATCH --partition=`, else the
+  `SBATCH_PARTITION` printed in step 1) is listed in
   `PYPSAUSA_SUBMIT_PARTITIONS`, and the time fits that partition's own limit
-  (`scontrol show partition <name>`, `MaxTime`).
+  (`scontrol show partition <name>`, `MaxTime`). With neither, the job would
+  go to the cluster's default partition, which this check does not cover: ask.
 
 Otherwise show the user the `#SBATCH` header and the work block and ask. Never
 raise a limit to make a job fit.
@@ -90,12 +96,20 @@ bash -n "${SCRATCH:-$HOME}/jobs/<name>.sbatch"
 
 ## Step 6: Submit
 
-From the repository root, so that `$SLURM_SUBMIT_DIR` is the checkout:
+From the repository root, so that `$SLURM_SUBMIT_DIR` is the checkout. Source
+the site profile in the same command as `sbatch`: step 1 read it in a subshell,
+so `SBATCH_PARTITION` and `SBATCH_ACCOUNT` are not in this shell, and a bare
+`sbatch` would send the job to the cluster's default partition, not the one
+step 4 checked.
 
 ```bash
-sbatch "${SCRATCH:-$HOME}/jobs/<name>.sbatch"
-sbatch --dependency=afterok:<first id> "${SCRATCH:-$HOME}/jobs/<second>.sbatch"   # a chain
+( set +u; profile="${PYPSAUSA_SITE_ENV:-workflow/config/site_env.sh}"
+  if [ "$profile" != none ] && [ -f "$profile" ]; then . "$profile"; fi
+  sbatch "${SCRATCH:-$HOME}/jobs/<name>.sbatch" )
 ```
+
+A chain is the same command with
+`sbatch --dependency=afterok:<first id> "${SCRATCH:-$HOME}/jobs/<second>.sbatch"`.
 
 Submit a second stage at once with `--dependency=afterok:<id>` rather than
 waiting for the first. To block until a job ends, use `sbatch --wait`. From now

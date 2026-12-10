@@ -13,9 +13,12 @@
 # Sizing: read the last comparable job first,
 #   sacct -j <id> --format=JobID,JobName,State,Elapsed,MaxRSS,ReqMem,TotalCPU,AllocCPUS
 # and request about 1.8x its peak MaxRSS, the cores the work can use and about
-# 1.5x its Elapsed. The partition is not set here: it comes from
-# SBATCH_PARTITION (the site profile sets it) or the cluster default; add
-# `#SBATCH --partition=...` to override. See docs/source/about-slurm.md.
+# 1.5x its Elapsed. The partition is not set here: sbatch takes it from
+# SBATCH_PARTITION in the shell that runs sbatch, else the cluster default.
+# The site profile exports it, but only once that shell has sourced the
+# profile (or workflow/slurm_env.sh); the `source` in section 2 below runs
+# inside the job, after the partition is chosen. Add `#SBATCH --partition=...`
+# to fix it in the script. See docs/source/about-slurm.md.
 #
 #SBATCH --job-name=pypsa-usa
 #SBATCH --cpus-per-task=4
@@ -31,8 +34,14 @@ set -euo pipefail
 
 # --- 1. The repository ---------------------------------------------------------
 # sbatch runs a spooled copy of this file, so its own path is useless here.
-# PYPSAUSA_REPO wins when set; otherwise the directory you ran sbatch from.
-REPO="${PYPSAUSA_REPO:-${SLURM_SUBMIT_DIR:-$PWD}}"
+# The directory you ran sbatch from wins when it is a checkout, so a job
+# submitted from a worktree runs that worktree even if the submitting shell
+# exported another checkout's PYPSAUSA_REPO (slurm_env.sh exports it and sbatch
+# passes the environment on). PYPSAUSA_REPO is the fallback.
+REPO="${SLURM_SUBMIT_DIR:-$PWD}"
+if [ ! -f "$REPO/workflow/Snakefile" ] && [ -n "${PYPSAUSA_REPO:-}" ]; then
+    REPO="$PYPSAUSA_REPO"
+fi
 if [ ! -f "$REPO/workflow/Snakefile" ]; then
     echo "ERROR: $REPO is not a PyPSA-USA checkout; submit from the repository root or set PYPSAUSA_REPO" >&2
     exit 1
@@ -44,7 +53,9 @@ cd "$REPO"
 source workflow/slurm_env.sh
 echo "host=$(hostname) job=${SLURM_JOB_ID:-none} repo=$REPO venv=$UV_PROJECT_ENVIRONMENT"
 echo "sha=$(git rev-parse --short HEAD) dirty_files=$(git status --porcelain | wc -l)"
-git status --short | head -20 # a dirty tree is allowed, but it is on the record
+# A dirty tree is allowed, but it is on the record. sed reads its whole input:
+# `head` would close the pipe early and, under pipefail, kill the job here.
+git --no-pager status --short | sed -n '1,20p'
 
 # --- 3. Work: keep exactly one block -------------------------------------------
 # (a) Build or solve one config inside this job. The target goes BEFORE

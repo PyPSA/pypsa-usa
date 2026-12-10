@@ -54,7 +54,10 @@ cp workflow/repo_data/site/site_env.sherlock.sh workflow/config/site_env.sh
 - `PYPSAUSA_SITE_POLICY`, if the site publishes rules for automated tools;
 - `SSL_CERT_FILE` and `GRB_LICENSE_FILE`, if needed.
 
-Keep every line an assignment of the form `VAR="${VAR:-value}"`. Check it:
+Keep every line an assignment of the form `export VAR="${VAR:-value}"`;
+without `export` the value never reaches `sbatch`, Python or the solver. The
+`PYPSAUSA_MODULES` array is the one exception (bash cannot export an array).
+Check it:
 
 ```bash
 bash -n workflow/config/site_env.sh
@@ -91,8 +94,12 @@ Decide the location first: the repository's `.venv` for a main checkout, or
 every `source workflow/slurm_env.sh`. Follow the site's rules on where
 environments may live.
 
-On a cluster, run these inside an allocation (`tjob start -n setup -c 4 -m 16G -t 1:00:00`),
-or put them in a job written with `/submit`:
+On a cluster, these lines run on a compute node. As an agent, put them in a
+job written with `/submit` (4 CPU / 16 GB / 1 h) unless you are already inside
+an allocation (`SLURM_JOB_ID` is set). Do not run `tjob start` yourself: it
+waits for the job without a time limit and then attaches a terminal, which an
+agent does not have. `tjob start -n setup -c 4 -m 16G -t 1:00:00` is for a
+person at a terminal, who then runs the lines inside the session:
 
 ```bash
 source workflow/slurm_env.sh

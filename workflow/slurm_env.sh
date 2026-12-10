@@ -101,10 +101,14 @@ if [ ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]; then
         "'uv sync --frozen --extra dev' on a compute node, or set PYPSAUSA_VENV" >&2
 fi
 # Moved to the front if already present, so a module loaded above cannot
-# shadow the environment's python, and a second source adds nothing.
+# shadow the environment's python, and a second source adds nothing. The
+# directory is quoted so it is matched literally, not as a glob, and the
+# removal repeats because one pass leaves the second of two adjacent copies.
 for _pypsausa_dir in "$PYPSAUSA_REPO/workflow/bin" "$UV_PROJECT_ENVIRONMENT/bin"; do
     _pypsausa_path=":$PATH:"
-    _pypsausa_path="${_pypsausa_path//:$_pypsausa_dir:/:}"
+    while [ "$_pypsausa_path" != "${_pypsausa_path//:"$_pypsausa_dir":/:}" ]; do
+        _pypsausa_path="${_pypsausa_path//:"$_pypsausa_dir":/:}"
+    done
     _pypsausa_path="${_pypsausa_path#:}"
     _pypsausa_path="${_pypsausa_path%:}"
     export PATH="$_pypsausa_dir${_pypsausa_path:+:$_pypsausa_path}"

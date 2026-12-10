@@ -17,7 +17,9 @@
 #   - Assignments only: no commands, no module loads, no output. It is sourced
 #     by workflow/slurm_env.sh, by tjob on a login node and by agents reading
 #     the submit ceiling, so sourcing it must be cheap and side-effect free.
-#   - Write each value as VAR="${VAR:-value}" so the environment overrides it.
+#   - Write each value as export VAR="${VAR:-value}": the environment
+#     overrides it, and `export` is what lets sbatch, Python and the solver
+#     see it. PYPSAUSA_MODULES is the exception: bash cannot export an array.
 #   - It must survive `set -euo pipefail`: give every variable you read a
 #     default, e.g. ${SCRATCH:-$HOME}.
 #
