@@ -7,15 +7,27 @@
 
 These change results for the runs they affect.
 
-- **The ReEDS wind and solar interconnection cost leaves out network reinforcement**
-  (issue #1015). With `costs: regional_multipliers: renewable_interconnection: true` the
-  per-site cost is now spur line + point of interconnection (plus the radial export cable
-  offshore) instead of ReEDS's total. Reinforcement prices upgrades of the existing grid
-  between the point of interconnection and a load centre, which the model's own expandable
-  lines already represent, and ReEDS drops it at county resolution. On land it is most of
-  the total: the median site falls from about 453,000 to 63,000 USD/MW (2023 USD). The new
-  `renewable_interconnection_reinforcement: true` (default `false`) adds it back. Profiles
-  built before this change keep the old cost until `build_renewable_profiles` is rerun.
+- **The ReEDS wind and solar interconnection cost leaves out network reinforcement on
+  county networks** (issue #1015). With
+  `costs: regional_multipliers: renewable_interconnection: true` the per-site cost was
+  ReEDS's total, which includes network reinforcement: upgrades of the existing grid between
+  the point of interconnection and a load centre. On a network with
+  `model_topology: topological_boundaries: county` the model's own expandable lines already
+  represent those upgrades, so the cost was counted twice; ReEDS drops it at county
+  resolution for the same reason. The new
+  `renewable_interconnection_reinforcement: auto | true | false` (default `auto`) decides:
+  `auto` leaves reinforcement out with `county` boundaries (spur line + point of
+  interconnection, plus the radial export cable offshore) and keeps it with `reeds_zone` and
+  `state`, where no model line covers upgrades inside a zone; `true` and `false` override
+  this. Results therefore change only for county runs, or with an explicit `false`: with
+  the default `topological_boundaries: reeds_zone` the cost is the ReEDS total, as before.
+  On land reinforcement is most of the total: without it the median site falls from about
+  453,000 to 63,000 USD/MW (2023 USD). An explicit `true` while the interconnection cost is
+  off is rejected when the config is read. Snakemake's default rerun triggers rebuild every
+  `profile_{tech}_s{simpl}.nc` once (the rule has a new param and its script changed).
+  Under `--rerun-triggers mtime` existing profiles are kept; `add_electricity` then stops
+  with an error if a profile's interconnection cost was built with the other reinforcement
+  setting, until `build_renewable_profiles` is rerun.
 
 ## v1.1.0 (2026-12-05)
 

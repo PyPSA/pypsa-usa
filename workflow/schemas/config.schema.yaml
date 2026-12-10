@@ -437,7 +437,7 @@ properties:
         properties:
           enable: {type: boolean}
           renewable_interconnection: {type: boolean}
-          renewable_interconnection_reinforcement: {type: boolean}
+          renewable_interconnection_reinforcement: {enum: [auto, true, false]}
           column_to_tech:
             type: [object, "null"]
             additionalProperties:

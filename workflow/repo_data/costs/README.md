@@ -20,8 +20,9 @@ checked on 2026-11-19) and on `main` at that date.
   distances; the offshore table adds the export cable, radial and meshed. Their dollar year
   (2023) is the `dollaryear` attribute of the `/data` group. `scripts/reeds_vre.py` sums
   the spur-line and POI columns (plus `cost_export_usd_per_mw|radial` offshore), adds
-  `cost_reinforcement_usd_per_mw` only with `renewable_interconnection_reinforcement: true`, and
-  converts the sum to `costs: dollar_year`.
+  `cost_reinforcement_usd_per_mw` where `renewable_interconnection_reinforcement` resolves to
+  true (`auto`: with `reeds_zone` or `state` boundaries, not with `county`), and converts the
+  sum to `costs: dollar_year`.
 
 To update them, take the files from a newer ReEDS release (the `.h5` files with
 `git lfs pull --include "inputs/supply_curve/interconnection_*.h5"`), replace them here, update

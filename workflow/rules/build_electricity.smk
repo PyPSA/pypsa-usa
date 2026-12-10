@@ -19,6 +19,10 @@ from godeeep_cf_registry import (
     resolve_weather_year,
     validate_godeeep_cf_config,
 )
+from regional_cost import (
+    renewable_interconnection_enabled,
+    resolve_interconnection_reinforcement,
+)
 
 
 rule build_shapes:
@@ -279,7 +283,14 @@ def validate_reeds_vre_config(config):
 
     ReEDS publishes CF blocks for REEDS_VRE_WEATHER_YEARS only, and the profile is
     built for one weather year and reused across planning horizons.
+
+    Also resolves the interconnection reinforcement setting once, which rejects an
+    unknown value and an explicit ``true`` while the interconnection cost is off.
     """
+    resolve_interconnection_reinforcement(
+        config["costs"].get("regional_multipliers"),
+        config["model_topology"]["topological_boundaries"],
+    )
     if config["renewable"]["dataset"] != "reeds":
         return
     years = config.get("renewable_weather_years") or []
@@ -301,9 +312,21 @@ validate_reeds_vre_config(config)
 
 def reeds_interconnection_enabled():
     """Whether wind/solar take the ReEDS per-site interconnection cost."""
-    cfg = config["costs"].get("regional_multipliers") or {}
-    return bool(
-        cfg.get("enable", False) and cfg.get("renewable_interconnection", False)
+    return renewable_interconnection_enabled(
+        config["costs"].get("regional_multipliers")
+    )
+
+
+def interconnection_reinforcement(w):
+    """Resolved ``renewable_interconnection_reinforcement`` (auto | true | false) as a bool.
+
+    A param of ``build_renewable_profiles`` and ``add_electricity``: a change of
+    ``topological_boundaries`` that flips it reruns them, one that does not leaves
+    them alone. False while the interconnection cost is off.
+    """
+    return resolve_interconnection_reinforcement(
+        config_provider("costs", "regional_multipliers")(w),
+        config_provider("model_topology", "topological_boundaries")(w),
     )
 
 
@@ -408,12 +431,7 @@ rule build_renewable_profiles:
         mapping_cache_dir=PROFILES + "{interconnect}/nrel_mapping_cache",
         transmission_network=config_provider("model_topology", "transmission_network"),
         dollar_year=config_provider("costs", "dollar_year"),
-        interconnection_reinforcement=config_provider(
-            "costs",
-            "regional_multipliers",
-            "renewable_interconnection_reinforcement",
-            default=False,
-        ),
+        interconnection_reinforcement=interconnection_reinforcement,
     input:
         # NREL caps are keyed by BE substation; on the HIFLD grid each entry
         # moves to the substation region holding it (build_renewable_profiles)
@@ -1067,6 +1085,7 @@ rule add_electricity:
         imports_representation=config_provider(
             "electricity", "imports", "representation", default="store"
         ),
+        interconnection_reinforcement=interconnection_reinforcement,
     input:
         unpack(dynamic_fuel_price_files),
         unpack(remote_contracted_resource_files),

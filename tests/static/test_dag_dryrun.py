@@ -98,6 +98,26 @@ def test_sector_weather_year_is_checked_at_workflow_start(tmp_path, sector):
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(("setting", "rejected"), [("true", True), ("false", False), ("auto", False)])
+def test_reinforcement_without_interconnection_cost_is_checked_at_workflow_start(tmp_path, setting, rejected):
+    """An explicit ``true`` does nothing while ``renewable_interconnection`` is off (the default)."""
+    configfile = tmp_path / "reinforcement.yaml"
+    configfile.write_text(
+        f"costs:\n  regional_multipliers:\n    renewable_interconnection_reinforcement: {setting}\n",
+    )
+    result = subprocess.run(
+        ["snakemake", "--list", "--configfile", str(configfile)],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = result.stdout + result.stderr
+    assert (result.returncode != 0) == rejected, output
+    assert ("renewable_interconnection_reinforcement: true has no effect" in output) == rejected
+
+
+@pytest.mark.fast
 def test_hydrogen_sector_keeps_the_electricity_demand():
     """E-H adds hydrogen to the electricity only demand, without the end-use sectors of G."""
     result = subprocess.run(

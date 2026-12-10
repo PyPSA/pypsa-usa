@@ -48,8 +48,8 @@ Wind and solar interconnection cost (site)
 ------------------------------------------
 ``reg_cap_cost_diff`` has no wind or UPV column. Wind and solar instead get the
 ReEDS per-site interconnection cost (spur line + point of interconnection, plus
-the export cable offshore; network reinforcement only on request, see
-``reeds_vre.load_interconnection_costs``), capacity-weighted per bus in ``build_renewable_profiles``
+the export cable offshore; network reinforcement where
+``resolve_interconnection_reinforcement`` says so), capacity-weighted per bus in ``build_renewable_profiles``
 and stored in the profile as ``constants.RENEWABLE_INTERCONNECTION_COL``. It replaces
 the ATB's uniform ``capex_grid_connection_per_kw``, which ``annualized_capex_fom``
 already holds, so the generic connection cost is not counted twice. It is switched
@@ -611,6 +611,67 @@ def renewable_interconnection_enabled(cfg: dict | None) -> bool:
     """True when ``costs: regional_multipliers`` switches the ReEDS wind/solar interconnection cost on."""
     cfg = cfg or {}
     return bool(cfg.get("enable", False) and cfg.get("renewable_interconnection", False))
+
+
+#: ``model_topology: topological_boundaries`` -> whether ``auto`` adds ReEDS's
+#: network reinforcement. At county resolution the model's own expandable lines
+#: stand for those upgrades (ReEDS drops the cost there too); inside a ReEDS zone
+#: or a state no model line does, so the cost stays.
+REINFORCEMENT_BY_BOUNDARY = {"county": False, "reeds_zone": True, "state": True}
+
+
+def resolve_interconnection_reinforcement(cfg: dict | None, topological_boundaries: str) -> bool:
+    """Whether the ReEDS wind/solar interconnection cost includes network reinforcement.
+
+    Resolves ``costs: regional_multipliers: renewable_interconnection_reinforcement``
+    (``auto``, ``true`` or ``false``); ``auto`` follows
+    :data:`REINFORCEMENT_BY_BOUNDARY`. Always False while the interconnection cost
+    itself is off, where an explicit ``true`` would do nothing and is rejected.
+    """
+    cfg = cfg or {}
+    setting = cfg.get("renewable_interconnection_reinforcement", "auto")
+    if not (isinstance(setting, bool) or setting == "auto"):
+        raise ValueError(
+            "costs.regional_multipliers.renewable_interconnection_reinforcement must be "
+            f"'auto', true or false; received {setting!r}.",
+        )
+    if not renewable_interconnection_enabled(cfg):
+        if setting is True:
+            raise ValueError(
+                "costs.regional_multipliers.renewable_interconnection_reinforcement: true has no effect "
+                "unless regional_multipliers.enable and renewable_interconnection are both true. "
+                "Turn those on, or set it to 'auto' or false.",
+            )
+        return False
+    if setting != "auto":
+        return setting
+    if topological_boundaries not in REINFORCEMENT_BY_BOUNDARY:
+        raise ValueError(
+            f"model_topology.topological_boundaries must be one of {list(REINFORCEMENT_BY_BOUNDARY)} to resolve "
+            f"renewable_interconnection_reinforcement: auto; received {topological_boundaries!r}.",
+        )
+    return REINFORCEMENT_BY_BOUNDARY[topological_boundaries]
+
+
+def check_profile_reinforcement(attrs: dict, include_reinforcement: bool, profile: str) -> None:
+    """Raise when a profile's interconnection cost was built with the other reinforcement setting.
+
+    ``attrs`` are the attributes of the profile's interconnection-cost variable;
+    ``build_renewable_profiles`` records ``network_reinforcement`` (0/1) there. A
+    profile without it predates the switch and holds the ReEDS total, i.e. with
+    reinforcement. Snakemake's default rerun triggers rebuild the profile when
+    the setting changes; ``--rerun-triggers mtime`` does not.
+    """
+    wording = {True: "includes", False: "leaves out"}
+    in_profile = bool(int(attrs.get("network_reinforcement", 1)))
+    wanted = bool(include_reinforcement)
+    if in_profile != wanted:
+        raise ValueError(
+            f"{profile} holds a ReEDS interconnection cost that {wording[in_profile]} network reinforcement, "
+            f"but this run {wording[wanted]} it "
+            "(costs.regional_multipliers.renewable_interconnection_reinforcement). The profile is stale: "
+            "rerun build_renewable_profiles (snakemake -R build_renewable_profiles, or delete the file).",
+        )
 
 
 def renewable_interconnection_capital_cost(

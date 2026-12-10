@@ -373,12 +373,14 @@ costs:
     # simpl, like the 75 of this default) it overstates the cost, so it is off
     # until the supply curve is binned (issue #849); turn it on for fine simpl.
     renewable_interconnection: false
-    # Also add ReEDS's network-reinforcement cost (upgrades of the existing grid
-    # between the POI and a load centre; the bulk of the ReEDS total on land).
-    # Off: the model's own lines between buses represent that transmission, so
-    # adding it counts it twice; ReEDS drops it at county resolution too. Turn on
-    # only for a coarse network whose transmission cannot expand.
-    renewable_interconnection_reinforcement: false
+    # Whether that cost also holds ReEDS's network reinforcement (upgrades of the
+    # existing grid between the POI and a load centre; the bulk of the ReEDS total
+    # on land): auto | true | false. auto follows
+    # model_topology.topological_boundaries: county leaves it out (the model's own
+    # expandable lines stand for those upgrades, and ReEDS drops it there too);
+    # reeds_zone and state add it (no model line covers upgrades inside a zone).
+    # true/false override; true is rejected while renewable_interconnection is off.
+    renewable_interconnection_reinforcement: auto
     column_to_tech:                        # ReEDS technology-group column -> pypsa carriers; null = no county multipliers
       BATTERY|PVB: [2hr_battery_storage, 4hr_battery_storage, 6hr_battery_storage, 8hr_battery_storage, 10hr_battery_storage]
       COAL|BIO: [coal, coal-95CCS, coal-99CCS, biomass, biomass-95CCS]

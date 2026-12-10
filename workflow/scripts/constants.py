@@ -95,8 +95,9 @@ REEDS_INTERCONNECTION_COST_FIELDS = {
 #: estimate of upgrading the existing network between the point of
 #: interconnection and a load centre. It stands in for transmission a zonal
 #: model cannot see; ReEDS drops it at county resolution, where that
-#: transmission is an explicit investment. Added to the fields above only with
-#: ``costs: regional_multipliers: renewable_interconnection_reinforcement``.
+#: transmission is an explicit investment. Added to the fields above where
+#: ``costs: regional_multipliers: renewable_interconnection_reinforcement``
+#: resolves to true (``regional_cost.resolve_interconnection_reinforcement``).
 REEDS_INTERCONNECTION_REINFORCEMENT_FIELD = "cost_reinforcement_usd_per_mw"
 
 #: Profile variable and Generator column holding the ReEDS interconnection cost of

@@ -113,6 +113,7 @@ def test_typo_in_closed_subtree_is_rejected(schema):
         (("renewable", "dataset"), "reed"),
         (("costs", "regional_multipliers", "renewable_interconnection"), "yes"),
         (("costs", "regional_multipliers", "renewable_interconnection_reinforcement"), "yes"),
+        (("costs", "regional_multipliers", "renewable_interconnection_reinforcement"), "Auto"),
     ],
 )
 def test_bad_enum_values_are_rejected(path, bad_value, schema):
@@ -123,6 +124,15 @@ def test_bad_enum_values_are_rejected(path, bad_value, schema):
     node[path[-1]] = bad_value
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("value", ["auto", True, False])
+def test_interconnection_reinforcement_accepts_auto_and_booleans(value, schema):
+    cfg = copy.deepcopy(_merged("config.default.yaml"))
+    assert cfg["costs"]["regional_multipliers"]["renewable_interconnection_reinforcement"] == "auto"
+    cfg["costs"]["regional_multipliers"]["renewable_interconnection_reinforcement"] = value
+    jsonschema.validate(cfg, schema)
 
 
 @pytest.mark.fast

@@ -37,8 +37,10 @@ from reeds_vre import (
     utc_year_axis,
 )
 from regional_cost import (
+    check_profile_reinforcement,
     renewable_interconnection_capital_cost,
     renewable_interconnection_enabled,
+    resolve_interconnection_reinforcement,
 )
 
 REPO_COSTS = Path(__file__).resolve().parents[2] / "repo_data" / "costs"
@@ -313,7 +315,7 @@ class _Named(dict):
 @pytest.mark.fast
 @pytest.mark.parametrize(("flag", "expected"), [(None, 11.0), (False, 11.0), (True, 111.0)])
 def test_rule_param_switches_reinforcement_in_load_reeds_sites(tmp_path, flag, expected):
-    """The rule's ``interconnection_reinforcement`` param reaches the cost reader; absent means off."""
+    """The rule's resolved ``interconnection_reinforcement`` param reaches the cost reader; absent means off."""
     from build_renewable_profiles import load_reeds_sites
 
     pd.DataFrame({"sc_point_gid": [7], "capacity": [5.0], "cf": [0.3]}).to_csv(tmp_path / "sc.csv", index=False)
@@ -341,6 +343,96 @@ def test_rule_param_switches_reinforcement_in_load_reeds_sites(tmp_path, flag, e
     sites = load_reeds_sites("onwind", inputs, params, {})
 
     assert sites["interconnection_cost"].tolist() == pytest.approx([expected])
+
+
+_ON = {"enable": True, "renewable_interconnection": True}
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("setting", "boundaries", "expected"),
+    [
+        ("auto", "county", False),
+        ("auto", "reeds_zone", True),
+        ("auto", "state", True),
+        (True, "county", True),
+        (False, "reeds_zone", False),
+        (False, "state", False),
+    ],
+)
+def test_reinforcement_setting_resolves_from_topological_boundaries(setting, boundaries, expected):
+    """``auto`` follows the boundaries; an explicit boolean overrides them; a missing key means ``auto``."""
+    cfg = {**_ON, "renewable_interconnection_reinforcement": setting}
+    assert resolve_interconnection_reinforcement(cfg, boundaries) is expected
+    if setting == "auto":
+        assert resolve_interconnection_reinforcement(_ON, boundaries) is expected
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("setting", "boundaries", "match"),
+    [
+        ("yes", "county", "must be 'auto', true or false"),
+        (1, "county", "must be 'auto', true or false"),
+        (None, "county", "must be 'auto', true or false"),
+        ("auto", "balancing_area", "topological_boundaries"),
+    ],
+)
+def test_unknown_reinforcement_setting_or_boundaries_raise(setting, boundaries, match):
+    cfg = {**_ON, "renewable_interconnection_reinforcement": setting}
+    with pytest.raises(ValueError, match=match):
+        resolve_interconnection_reinforcement(cfg, boundaries)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "off",
+    [
+        {"enable": True, "renewable_interconnection": False},
+        {"enable": False, "renewable_interconnection": True},
+        None,
+    ],
+)
+def test_reinforcement_without_the_interconnection_cost(off):
+    """Off resolves to False whatever the boundaries, so topology cannot rebuild profiles; explicit true is rejected."""
+    for setting in ("auto", False):
+        for boundaries in ("county", "reeds_zone", "state"):
+            cfg = {**(off or {}), "renewable_interconnection_reinforcement": setting}
+            assert resolve_interconnection_reinforcement(cfg, boundaries) is False
+    assert resolve_interconnection_reinforcement(off, "reeds_zone") is False
+    with pytest.raises(ValueError, match="has no effect"):
+        resolve_interconnection_reinforcement(
+            {**(off or {}), "renewable_interconnection_reinforcement": True},
+            "reeds_zone",
+        )
+    with pytest.raises(ValueError, match="must be 'auto', true or false"):
+        resolve_interconnection_reinforcement(
+            {**(off or {}), "renewable_interconnection_reinforcement": "yes"},
+            "reeds_zone",
+        )
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("attrs", "wanted", "stale"),
+    [
+        ({"network_reinforcement": 0}, False, None),
+        ({"network_reinforcement": 1}, True, None),
+        ({"network_reinforcement": np.int64(1)}, True, None),  # as read back from netCDF
+        ({}, True, None),  # built before the switch: the ReEDS total
+        ({"network_reinforcement": 1}, False, "includes network reinforcement, but this run leaves out"),
+        ({"network_reinforcement": 0}, True, "leaves out network reinforcement, but this run includes"),
+        ({}, False, "includes network reinforcement, but this run leaves out"),
+    ],
+)
+def test_stale_profile_reinforcement_is_refused(attrs, wanted, stale):
+    """A profile built with the other reinforcement setting raises and names the rule to rerun."""
+    if stale is None:
+        check_profile_reinforcement(attrs, wanted, "profile_onwind_s75.nc")
+        return
+    with pytest.raises(ValueError, match=stale) as err:
+        check_profile_reinforcement(attrs, wanted, "profile_onwind_s75.nc")
+    assert "profile_onwind_s75.nc" in str(err.value) and "build_renewable_profiles" in str(err.value)
 
 
 @pytest.mark.fast

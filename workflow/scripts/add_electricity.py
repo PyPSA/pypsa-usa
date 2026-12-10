@@ -35,6 +35,7 @@ from regional_cost import (
     BRANCH_CAPEX_COL,
     build_bus_multipliers,
     carrier_multiplier,
+    check_profile_reinforcement,
     great_circle_km,
     regional_capital_cost,
     renewable_interconnection_capital_cost,
@@ -867,6 +868,7 @@ def attach_wind_and_solar(
     carriers: list[str],
     extendable_carriers: dict[str, list[str]],
     config: dict,
+    interconnection_reinforcement: bool = False,
 ) -> set[str]:
     """Attach wind/solar generators from the per-bus profiles.
 
@@ -874,7 +876,9 @@ def attach_wind_and_solar(
     ReEDS interconnection cost replaces the ATB grid connection in
     ``capital_cost`` and is kept in the :data:`RENEWABLE_INTERCONNECTION_COL`
     column, so ``add_extra_components`` can price every vintage with that year's
-    costs. Returns the carriers priced this way.
+    costs. Returns the carriers priced this way. ``interconnection_reinforcement``
+    is the resolved reinforcement setting; a profile built with the other one is
+    stale and raises.
     """
     add_missing_carriers(n, carriers)
     use_interconnection = renewable_interconnection_enabled(config["costs"].get("regional_multipliers"))
@@ -933,6 +937,12 @@ def attach_wind_and_solar(
                         )
                         if RENEWABLE_INTERCONNECTION_COL in ds:
                             interconnection_bus = ds[RENEWABLE_INTERCONNECTION_COL].to_pandas().rename(index=str)
+                            if use_interconnection:
+                                check_profile_reinforcement(
+                                    ds[RENEWABLE_INTERCONNECTION_COL].attrs,
+                                    interconnection_reinforcement,
+                                    getattr(input_profiles, profile_attr),
+                                )
 
                     # Get profile for this horizon — index already at bus level
                     horizon_profile = ds["profile"].transpose("time", "bus").to_pandas()
@@ -990,6 +1000,12 @@ def attach_wind_and_solar(
                 bus_profiles = broadcast_investment_horizons_index(n, bus_profiles)
                 if RENEWABLE_INTERCONNECTION_COL in ds:
                     interconnection_bus = ds[RENEWABLE_INTERCONNECTION_COL].to_pandas().rename(index=str)
+                    if use_interconnection:
+                        check_profile_reinforcement(
+                            ds[RENEWABLE_INTERCONNECTION_COL].attrs,
+                            interconnection_reinforcement,
+                            getattr(input_profiles, "profile_" + car),
+                        )
 
         if use_interconnection and interconnection_bus is not None:
             interconnection_bus = interconnection_bus.reindex(pd.Index(bus_list))
@@ -2293,6 +2309,7 @@ def main(snakemake):
         renewable_carriers,
         extendable_carriers,
         snakemake.config,
+        interconnection_reinforcement=snakemake.params.interconnection_reinforcement,
     )
     renewable_carriers = list(
         set(snakemake.config["electricity"]["renewable_carriers"]).intersection(
