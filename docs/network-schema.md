@@ -67,3 +67,11 @@ are not repeated here.
 |--------|-------|----------|-------------|-------------|------------|-------------|
 | interconnect | str | build_base_network.py (`add_branches_from_file`) | (read alongside lines during clustering) | consense (safe within interconnect run) | None expected | Interconnect tag inherited from the source branch table for transformer-class rows. |
 | underwater_fraction | float | build_base_network.py (`add_branches_from_file`, constant `0.0`) | n/a (carried through but not consumed for transformers) | consense (constant 0.0) | Never NaN (initialized 0) | Inherited from the unified branch-loader; meaningless for transformers but present for schema consistency with Line. |
+
+## Solved myopic networks (Generator, Link, StorageUnit, Store)
+
+Written after the solve, so not seen by the `[schema ...]` build-stage logging.
+
+| Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
+|--------|-------|----------|-------------|-------------|------------|-------------|
+| p_nom_opt_{year} / e_nom_opt_{year} | float | solve_network.py (`freeze_prior_periods`, one column per solved planning horizon; `e_nom_opt_*` for Store) | plot_statistics.py (`apply_per_period_capacity`) | n/a (post-solve) | NaN for rows added after that period; plot_statistics falls back to the final `p_nom_opt` | Solved capacity of each asset at the end of that planning horizon, clipped at 0. Later periods overwrite `p_nom_opt` on the same rows (economic or forced retirement), so these columns are the only record of earlier-period capacity. |
