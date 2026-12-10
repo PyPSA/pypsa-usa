@@ -140,9 +140,7 @@ config["api"]["eia"] = os.environ.get("EIA_API_KEY") or config["api"].get("eia")
 # costs.regional_multipliers became costs.regional. Say where each key went
 # before the schema answers a config that still has it with a bare "additional
 # properties" error. Also rejects an unknown capex_multipliers.source.
-sys.path.insert(
-    0, os.path.dirname(workflow.source_path("scripts/regional_cost.py"))
-)
+sys.path.insert(0, os.path.dirname(workflow.source_path("scripts/regional_cost.py")))
 from regional_cost import regional_cost_config
 
 regional_cost_config(config.get("costs"))

@@ -16,8 +16,8 @@ import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
-from _helpers import calculate_annuity
 import add_electricity
+from _helpers import calculate_annuity
 from add_electricity import (
     apply_capex_multipliers,
     apply_regional_multipliers,
@@ -368,7 +368,7 @@ def test_regional_cost_config_reads_the_block():
 @pytest.mark.fast
 @pytest.mark.parametrize("source", ["reeds", True, None, "EIA_STATE"])
 def test_unknown_multiplier_source_is_rejected(source):
-    with pytest.raises(ValueError, match="capex_multipliers.source must be one of"):
+    with pytest.raises(ValueError, match=r"capex_multipliers\.source must be one of"):
         regional_cost_config(_regional(source))
 
 
@@ -382,7 +382,7 @@ def test_removed_regional_multipliers_block_names_the_new_keys(old):
         renewable_interconnection_enabled,
         lambda c: resolve_interconnection_reinforcement(c, "county"),
     ):
-        with pytest.raises(ValueError, match="replaced by costs.regional") as err:
+        with pytest.raises(ValueError, match=r"replaced by costs\.regional") as err:
             read(costs_cfg)
         message = str(err.value)
         assert "regional_multipliers.enable -> costs.regional.capex_multipliers.source" in message
