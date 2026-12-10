@@ -147,13 +147,13 @@ profile per technology to `resources/profiles/{interconnect}/profile_{technology
 - **EGS**: Availability data is sourced from [FGEM](https://fgem.readthedocs.io/en/latest/), with further details to be provided in a forthcoming paper.
 
 ### Hydropower
-Existing capacity, locations and build years come from [EIA-860](https://www.eia.gov/electricity/data/eia860/) 
+Existing capacity, locations and build years come from [EIA-860](https://www.eia.gov/electricity/data/eia860/)
 (via PUDL), (prime mover `HY`), as the thermal fleet does. The units on a
 `{simpl}` bus form one `hydro` generator with their summed capacity and their
 capacity-weighted build year. Hydro has no lifetime in the cost data, so it does not retire.
 Pumped storage units (prime mover `PS`) are attached separately, as `PHS` storage units.
 
-The hourly availability (`p_max_pu`) comes from the 2016 [Breakthrough Energy hydro profiles](https://zenodo.org/records/4538590). 
+The hourly availability (`p_max_pu`) comes from the 2016 [Breakthrough Energy hydro profiles](https://zenodo.org/records/4538590).
 Each EIA unit takes the profile of the nearest Breakthrough site (the Breakthrough
 plants on one substation) divided by the site's capacity and capped at 1, and the bus takes
 the capacity-weighted mean. Breakthrough lists pumped storage plants as hydro, with a generic
