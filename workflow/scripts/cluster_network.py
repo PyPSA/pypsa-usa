@@ -316,6 +316,22 @@ def ramp_limit_mean(p_nom: pd.Series):
     return aggregate
 
 
+def generator_merge_strategies(n: pypsa.Network, aggregation_strategies: dict | None) -> dict:
+    """Generator strategies as every merge of ``n``'s generators must use them.
+
+    :func:`generator_aggregation_strategies`, with a ``capacity_weighted_average``
+    of the ramp limits replaced by :func:`ramp_limit_mean` over ``n``'s capacities,
+    so a merge per cluster bus and a merge per ``{simpl}`` region
+    (``clustering.resolution`` level ``resource_region``) treat a missing ramp
+    limit alike.
+    """
+    strategies = generator_aggregation_strategies(aggregation_strategies)
+    for attr in ("ramp_limit_up", "ramp_limit_down"):
+        if strategies.get(attr) == "capacity_weighted_average":
+            strategies[attr] = ramp_limit_mean(n.generators.p_nom)
+    return strategies
+
+
 def one_port_aggregation_strategies(aggregation_strategies: dict | None) -> dict:
     """One-port strategies for clustering, keyed by component, with StorageUnit vintage defaults.
 
@@ -368,10 +384,7 @@ def clustering_for_n_clusters(
     # capital_cost / length. A user strategy for the column still wins.
     line_strategies = {**LINE_CAPEX_STRATEGIES, **aggregation_strategies.get("lines", dict())}
     one_port_strategies = one_port_aggregation_strategies(aggregation_strategies)
-    generator_strategies = generator_aggregation_strategies(aggregation_strategies)
-    for attr in ("ramp_limit_up", "ramp_limit_down"):
-        if generator_strategies.get(attr) == "capacity_weighted_average":
-            generator_strategies[attr] = ramp_limit_mean(n.generators.p_nom)
+    generator_strategies = generator_merge_strategies(n, aggregation_strategies)
     bus_strategies = {
         "Pd": "sum",
         "load_weight": "sum",
@@ -740,8 +753,9 @@ def aggregate_rows_by_bus_carrier(
     """Merge the rows of ``carriers`` per (bus, carrier) in place, on an identity busmap.
 
     Uses PyPSA's ``aggregateoneport`` (the same function the clustering uses),
-    so the merged rows follow ``strategies`` exactly as a cluster-level merge
-    would; they are named ``"<bus> <carrier>"``. The source rows are removed and
+    so the merged rows follow ``strategies`` as a cluster-level merge would
+    (pass :func:`generator_merge_strategies` for generators, which carries the
+    ramp-limit rule); they are named ``"<bus> <carrier>"``. The source rows are removed and
     only the merged rows are added back, with their time series. Rows flagged in
     ``exclude`` (e.g. remote contracted units behind the boundary) are left
     untouched.
@@ -817,10 +831,10 @@ def aggregate_rows_by_bus_carrier(
     )
 
 
-def _strategies(aggregation_strategies: dict | None, component: str) -> dict:
+def _strategies(n, aggregation_strategies: dict | None, component: str) -> dict:
     """Strategies of ``component``, with the same defaults as the clustering itself."""
     if component == "Generator":
-        return generator_aggregation_strategies(aggregation_strategies)
+        return generator_merge_strategies(n, aggregation_strategies)
     return dict(one_port_aggregation_strategies(aggregation_strategies).get(component) or {})
 
 
@@ -849,7 +863,7 @@ def prepare_resolution(n, resolution: Resolution, renewable_carriers, aggregatio
             n,
             component,
             carriers,
-            _strategies(aggregation_strategies, component),
+            _strategies(n, aggregation_strategies, component),
             exclude=external,
         )
 
@@ -887,14 +901,14 @@ def post_aggregate_cluster_level(
             n,
             "Generator",
             set(aggregate_carriers),
-            _strategies(aggregation_strategies, "Generator"),
+            _strategies(n, aggregation_strategies, "Generator"),
         )
     if storage:
         aggregate_rows_by_bus_carrier(
             n,
             "StorageUnit",
             plan.cluster_storage,
-            _strategies(aggregation_strategies, "StorageUnit"),
+            _strategies(n, aggregation_strategies, "StorageUnit"),
         )
 
 

@@ -244,6 +244,30 @@ def test_existing_thermal_resource_region_merges_per_simpl_bus():
     assert (ccgt.bus == "c1").all()
 
 
+def test_resource_region_merge_treats_missing_ramp_limits_as_the_cluster_merge_does():
+    """A ``resource_region`` merge uses the ramp-limit rule of the cluster-level merge.
+
+    PyPSA's own capacity-weighted average skips a missing limit, so a unit without
+    one would pull the merged limit towards 0, and a row with none would get 0
+    ("output may not change"). No limit counts as 1; all-missing stays missing.
+    """
+    strategies = {
+        "generators": {
+            **STRATEGIES["generators"],
+            "ramp_limit_up": "capacity_weighted_average",
+            "ramp_limit_down": "capacity_weighted_average",
+        }
+    }
+    n = unit_network()
+    n.generators.loc["U2", ["ramp_limit_up", "ramp_limit_down"]] = 0.5
+    block = {"existing": {"thermal": "resource_region", "hydro": "resource_region"}}
+    gens = cluster_with(n, "1", block, strategies=strategies).generators
+    for attr in ("ramp_limit_up", "ramp_limit_down"):
+        assert gens.at["s1 CCGT", attr] == pytest.approx((400 * 1.0 + 200 * 0.5) / 600)
+        assert pd.isna(gens.at["s2 CCGT", attr])
+        assert gens.loc[gens.carrier == "hydro", attr].isna().all()
+
+
 def test_resource_region_thermal_excludes_remote():
     """Remote contracted units (``R `` prefix, ``region_level = external``) stay out of the pre-pass."""
     n = unit_network()

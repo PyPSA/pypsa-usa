@@ -5,8 +5,9 @@ The block replaces the letters of the ``{clusters}`` wildcard (``4m``, ``4s``,
 asset class to a *level*:
 
 ``base``
-    The asset's own row: an EIA unit (thermal, storage) or a Breakthrough plant
-    (hydro).
+    The asset's own row: an EIA unit (thermal, storage), or the hydro generator
+    of a ``{simpl}`` bus (``add_electricity`` attaches hydro as one row per bus,
+    so for hydro ``base`` and ``resource_region`` give the same rows).
 ``resource_region``
     The ``{simpl}`` region: one row per (``{simpl}`` bus, carrier).
 ``cluster``

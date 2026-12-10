@@ -439,7 +439,7 @@ clustering:
     consider_efficiency_classes: false     # true = bin generators by efficiency before aggregation (cluster-level carriers only)
 
   # Spatial resolution of each asset class (replaces the {clusters} suffix letters).
-  # Levels: base = EIA unit / Breakthrough plant; resource_region = the {simpl} region;
+  # Levels: base = EIA unit (hydro: its one row per {simpl} bus); resource_region = the {simpl} region;
   # cluster = the {clusters} bus. This default is what the plain integer (and the m
   # letter) always meant. Allowed cells and reasons: docs/source/config-wildcards.md.
   resolution:

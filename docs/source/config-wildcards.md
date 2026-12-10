@@ -66,7 +66,9 @@ instead of averaging the best and worst sites of a zone into one profile.
 The block has two axes, `existing` (capacity that is already there) and `new_build`
 (candidates the optimisation may build), and maps each asset class to a *level*:
 
-- `base` — the asset's own row: an EIA unit (thermal, storage) or a Breakthrough plant (hydro);
+- `base` — the asset's own row: an EIA unit (thermal, storage), or the hydro generator of a
+  `{simpl}` bus (hydro is attached as one row per bus, so for hydro `base` and
+  `resource_region` give the same rows);
 - `resource_region` — one row per (`{simpl}` region, carrier);
 - `cluster` — one row per (`{clusters}` bus, carrier).
 

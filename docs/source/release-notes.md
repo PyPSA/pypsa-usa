@@ -31,7 +31,7 @@
   Invalid cells are rejected when the workflow starts, each with the reason.
   - **Results do not move by default.** The default block is what a plain integer
     `{clusters}` always meant (formerly `m`): existing thermal plants and storage merged per
-    cluster bus, renewables per `{simpl}` region, hydro per plant. `all` still keeps every
+    cluster bus, renewables per `{simpl}` region, hydro per `{simpl}` bus. `all` still keeps every
     row.
   - **The letters `m`/`s`/`c`/`a` are deprecated** for one release: each is translated into
     a fixed block, with a warning. A letter together with a non-default block is an error.
