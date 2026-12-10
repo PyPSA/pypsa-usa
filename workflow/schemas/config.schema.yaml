@@ -473,6 +473,8 @@ properties:
           type: [number, object, "null"]
           minimum: 0
           additionalProperties: {type: [number, "null"], minimum: 0}
+      # tax rate of the PTC gross-up 1 / (1 - rate), for every carrier in ptc_modifier
+      ptc_tax_rate: {type: number, minimum: 0, exclusiveMaximum: 1}
       itc_modifier:
         type: [object, "null"]
         additionalProperties:

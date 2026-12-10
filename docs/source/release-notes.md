@@ -14,7 +14,13 @@
   scenario with `ptc_modifier` set sees a credit 34.7% larger than before, and
   entering ATB's own credit (33 USD/MWh less its 3% transfer discount)
   reproduces ATB's value. Enter the credit as received, after any transfer or
-  tax-equity discount. The default config (`ptc_modifier: null`) is unchanged.
+  tax-equity discount. The rate is the new `costs: ptc_tax_rate` (default
+  0.2574), applied to every carrier with a `ptc_modifier`; `0` restores the
+  earlier values. The default config (`ptc_modifier: null`) is unchanged.
+- **A `ptc_modifier` on a carrier without a cost recovery period is levelized
+  over its lifetime.** It was applied un-levelized for the whole operating
+  life. `load_costs` now warns and uses the lifetime, and raises if the cost
+  table gives neither.
 
 ## v1.1.0 (2026-12-05)
 

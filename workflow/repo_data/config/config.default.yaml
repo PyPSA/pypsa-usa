@@ -411,7 +411,8 @@ costs:
   #   itc_modifier: {solar: 0.3, offwind: {2030: 0.3, 2040: 0.0}}
   #   ptc_modifier: {onwind: {2030: 32.0, 2035: 0.0}}   # ATB's 33 USD/MWh less its 3% transfer discount
   itc_modifier: null                       # effective share of the capital charge paid back, [0, 1); replaces the ATB ITC of the case, keeps its WACC
-  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year as received (after any transfer discount), paid 10 years; grossed up by 1/(1 - tax rate) and levelized over the cost recovery period, as ATB does
+  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year as received (after any transfer discount), paid 10 years; grossed up by 1/(1 - ptc_tax_rate) and levelized over the cost recovery period, as ATB does
+  ptc_tax_rate: 0.2574                     # tax rate of the ptc_modifier gross-up; ATB's combined 21% federal and 6% state. One rate for every carrier in ptc_modifier, also those without ATB tax treatment (gas, coal, oil, retrofits); 0 = no gross-up
 
   min_year:                                # earliest commercial-availability year per carrier; carrier excluded before this year
     OCHT: 2040

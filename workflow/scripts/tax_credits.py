@@ -25,7 +25,11 @@ unlisted carrier and an unlisted year keep the default.
   credit comes off the tax bill while the marginal cost it lowers is pre-tax
   revenue, and levelized over the cost recovery period at the carrier's real
   WACC: ATB's ``PTC / (1 - TR) * CRF / CRF_10yrs``, the basis of the ATB-derived
-  ``ptc_per_mwh`` (:data:`ATB_TAX_RATE`).
+  ``ptc_per_mwh``. The tax rate is ``costs: ptc_tax_rate`` (default
+  :data:`ATB_TAX_RATE`), one rate for every carrier with a ``ptc_modifier``,
+  including those whose capital charge carries no ATB tax treatment (gas, coal,
+  oil, retrofits); 0 disables the gross-up. A carrier without a cost recovery
+  period is levelized over its lifetime, with a warning; one with neither raises.
 
 A project claims one of the two credits. A positive ITC or PTC set here is that
 election and drops the ATB value of the other credit for that carrier and year,
@@ -35,6 +39,7 @@ unless both are set.
 import logging
 import re
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -106,14 +111,40 @@ def levelize_ptc(
     ATB's ``PTC / (1 - TR) * CRF / CRF_10yrs``. The credit reduces the tax bill
     one for one and is not taxable income, so a dollar of it is worth
     ``1 / (1 - tax_rate)`` dollars of the pre-tax revenue that marginal costs are
-    expressed in.
+    expressed in. ``tax_rate=0`` applies no gross-up.
+
+    The credit is taken off the marginal cost for the whole operating life, so a
+    missing ``cost_recovery_period`` raises instead of returning it un-levelized.
     """
     from _helpers import calculate_annuity
 
+    if not 0 <= tax_rate < 1:
+        raise ValueError(f"costs.ptc_tax_rate must lie in [0, 1); received {tax_rate}.")
+    if not (cost_recovery_period > 0 and np.isfinite(cost_recovery_period)):
+        raise ValueError(f"A PTC needs a positive period to be levelized over; received {cost_recovery_period}.")
     pre_tax = ptc / (1 - tax_rate)
-    if not cost_recovery_period > 0:
-        return pre_tax
     return pre_tax * calculate_annuity(cost_recovery_period, wacc) / calculate_annuity(years, wacc)
+
+
+def ptc_recovery_period(costs: pd.DataFrame, carrier: str) -> float:
+    """Years the PTC of ``carrier`` is levelized over: its cost recovery period, else its lifetime.
+
+    ``load_costs`` fills a missing value with 0, so 0, NaN and a missing column
+    all mean the cost table gives none.
+    """
+    for col in ("cost_recovery_period_years", "lifetime"):
+        period = float(costs.at[carrier, col]) if col in costs.columns else np.nan
+        if period > 0 and np.isfinite(period):
+            if col == "lifetime":
+                logger.warning(
+                    f"{carrier} has no cost recovery period in the cost table; "
+                    f"its PTC is levelized over its lifetime of {period:g} years.",
+                )
+            return period
+    raise ValueError(
+        f"costs.ptc_modifier.{carrier}: the cost table gives {carrier} neither a cost recovery period "
+        "nor a lifetime, so the credit cannot be levelized.",
+    )
 
 
 def _reannualize(costs: pd.DataFrame, carrier: str, factor: float) -> None:
@@ -139,8 +170,10 @@ def resolve_tax_credits(costs: pd.DataFrame, costs_config: dict | None, year: in
     ``year`` is the build year of the table. An explicit ITC replaces the ATB one,
     ``itc_effective`` (``build_cost_data.implied_itc``): the rate without it is
     ``capital_charge_rate / (1 - itc_effective)``, which keeps the WACC of the case.
+    An explicit PTC is grossed up by ``costs: ptc_tax_rate`` (:func:`levelize_ptc`).
     """
     costs_config = costs_config or {}
+    tax_rate = costs_config.get("ptc_tax_rate", ATB_TAX_RATE)
     itc_cfg = costs_config.get("itc_modifier") or {}
     ptc_cfg = costs_config.get("ptc_modifier") or {}
     carriers = set(itc_cfg) | set(ptc_cfg)
@@ -174,13 +207,14 @@ def resolve_tax_credits(costs: pd.DataFrame, costs_config: dict | None, year: in
             costs.at[carrier, "itc_effective"] = itc
 
         atb_ptc = float(costs.at[carrier, "ptc_per_mwh"])
-        if ptc is not None:
+        if ptc == 0:
+            costs.at[carrier, "ptc_per_mwh"] = 0.0  # nothing to levelize
+        elif ptc is not None:
             costs.at[carrier, "ptc_per_mwh"] = levelize_ptc(
                 ptc,
                 float(costs.at[carrier, "wacc_real"]) if "wacc_real" in costs.columns else 0.0,
-                float(costs.at[carrier, "cost_recovery_period_years"])
-                if "cost_recovery_period_years" in costs.columns
-                else 0.0,
+                ptc_recovery_period(costs, carrier),
+                tax_rate=tax_rate,
             )
         elif itc > 0:
             costs.at[carrier, "ptc_per_mwh"] = 0.0  # the ITC is claimed
