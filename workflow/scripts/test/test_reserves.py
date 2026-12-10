@@ -428,3 +428,49 @@ def test_erm_zero_emission_period_excludes_fossil(multi_period_reserve_network, 
         f"Zero-emission ERM should force more nuclear capacity. "
         f"Baseline: {nuclear_base:.0f} MW, zero-emission: {nuclear_zero:.0f} MW"
     )
+
+
+def _erm_constraint_names(n):
+    return {name for name in n.model.constraints if name.endswith("_ERM")}
+
+
+def test_erm_null_margin_disables_region(reserve_margin_network):
+    """A null margin drops that region; the other regions keep their constraint (no solver needed)."""
+    n = reserve_margin_network.copy()
+    n.optimize.create_model(multi_investment_periods=True)
+
+    add_ERM_constraints(n, n.snapshots, regional_erm_data={"all": None, "NERC1": 0.15, "NERC2": 0.30})
+
+    assert _erm_constraint_names(n) == {"GlobalConstraint-NERC1_ERM", "GlobalConstraint-NERC2_ERM"}
+
+
+def test_erm_null_margin_from_config(reserve_margin_network):
+    """The merged config of a regional overlay: the default's `all` nulled, regional margins set."""
+    n = reserve_margin_network.copy()
+    n.optimize.create_model(multi_investment_periods=True)
+    config = {"electricity": {"erm": {"all": None, "NERC1": 0.15}}}
+
+    add_ERM_constraints(n, n.snapshots, config=config)
+
+    assert _erm_constraint_names(n) == {"GlobalConstraint-NERC1_ERM"}
+
+
+def test_erm_all_margins_null_adds_nothing(reserve_margin_network):
+    """With every margin null there is no ERM constraint and no reserve variable."""
+    n = reserve_margin_network.copy()
+    n.optimize.create_model(multi_investment_periods=True)
+
+    add_ERM_constraints(n, n.snapshots, regional_erm_data={"all": None})
+
+    assert _erm_constraint_names(n) == set()
+    assert not [name for name in n.model.variables if name.endswith("_RESERVES")]
+
+
+def test_erm_all_region_still_added_without_null(reserve_margin_network):
+    """Guard for the tests above: without a null, `all` does add its constraint."""
+    n = reserve_margin_network.copy()
+    n.optimize.create_model(multi_investment_periods=True)
+
+    add_ERM_constraints(n, n.snapshots, regional_erm_data={"all": 0.15, "NERC1": 0.15})
+
+    assert _erm_constraint_names(n) == {"GlobalConstraint-all_ERM", "GlobalConstraint-NERC1_ERM"}
