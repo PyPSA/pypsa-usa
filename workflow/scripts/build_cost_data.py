@@ -847,10 +847,20 @@ if __name__ == "__main__":
 
     # Import PUDLs ATB data
     pudl_atb = load_pudl_atb_data(parquet_path)
+
+    # Allow config to override the ATB resource class used for onwind
+    # (e.g. "Class10" to use Technology 4 low-wind-speed turbine costs)
+    atb_mapper = {k: dict(v) for k, v in const.ATB_TECH_MAPPER.items()}
+    onwind_class = snakemake.params.get("onwind_atb_class", None)
+    if onwind_class:
+        logger.info(f"Overriding onwind ATB class: {atb_mapper['onwind']['techdetail']} → {onwind_class}")
+        atb_mapper["onwind"]["techdetail"] = onwind_class
+        atb_mapper["onwind"]["display_name"] = f"Land-Based Wind - {onwind_class}"
+
     pudl_atb["pypsa-name"] = pudl_atb.apply(
         match_technology,
         axis=1,
-        tech_dict=const.ATB_TECH_MAPPER,
+        tech_dict=atb_mapper,
     )
     pudl_atb = pudl_atb[pudl_atb["pypsa-name"].notnull()]
 
@@ -858,7 +868,7 @@ if __name__ == "__main__":
     pudl_atb = (
         pudl_atb.groupby("pypsa-name")[pudl_atb.columns]
         .apply(
-            lambda x: x[x["cost_recovery_period_years"] == const.ATB_TECH_MAPPER[x.name].get("crp", 30)],
+            lambda x: x[x["cost_recovery_period_years"] == atb_mapper[x.name].get("crp", 30)],
         )
         .reset_index(drop=True)
     )

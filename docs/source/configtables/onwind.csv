@@ -3,6 +3,7 @@ cutout,--,"Name of a source defined under ``atlite: cutouts:`` (e.g. ``era5``)."
 resource,,,
 -- method,--,Must be 'wind',A superordinate technology type.
 -- turbine,--,One of the turbine types included in `atlite <https://github.com/PyPSA/atlite/tree/master/atlite/resources/windturbine>`__,Specifies the turbine type and its characteristic power curve.
+-- hub_height,m,float (optional),"Overrides the hub height of the named atlite ``turbine`` without a custom turbine file. Unset keeps the turbine's own hub height."
 -- add_cutout_windspeed,bool,"{true, false}",Store the raw hub-height windspeeds in the profile output (used by the GODEEEP scaling workflow).
 capacity_per_sqkm,:math:`MW/km^2`,float,Allowable density of wind turbine placement.
 correction_factor,--,float,Correction factor for capacity factor time series (e.g. wake losses).

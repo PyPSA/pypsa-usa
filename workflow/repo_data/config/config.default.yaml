@@ -390,6 +390,7 @@ costs:
       # nuclear:
       #   scenario:   "Conservative"
       #   model_case: "R&D"
+    onwind_class: null                     # OPTIONAL: ATB resource class for onwind costs (e.g. "Class10"); null keeps the default Class4
 
   # EIA Annual Energy Outlook 2026 — electric power fuel prices of gas, coal and oil plants
   aeo:

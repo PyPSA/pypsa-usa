@@ -542,6 +542,16 @@ if __name__ == "__main__":
         )
 
         potential = capacity_per_sqkm * availability.sum("bus") * area
+
+        # Allow config to override turbine hub height (e.g. to match GODEEEP 125m)
+        # without needing to create a new turbine YAML file.
+        hub_height_override = resource.pop("hub_height", None)
+        if hub_height_override and isinstance(resource.get("turbine"), str):
+            from atlite.resource import get_windturbineconfig
+
+            resource["turbine"] = get_windturbineconfig(resource["turbine"]) | {"hub_height": hub_height_override}
+            logger.info(f"Overriding turbine hub height to {hub_height_override} m")
+
         func = getattr(cutout, resource.pop("method"))
         if client is not None:
             resource["dask_kwargs"] = {"scheduler": client}
