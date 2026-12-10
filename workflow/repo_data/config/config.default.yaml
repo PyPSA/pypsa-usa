@@ -409,9 +409,9 @@ costs:
   # levelized PTC; any other case none. A positive ITC or PTC set here is the
   # project's election and drops the ATB value of the other credit.
   #   itc_modifier: {solar: 0.3, offwind: {2030: 0.3, 2040: 0.0}}
-  #   ptc_modifier: {onwind: {2030: 27.5, 2035: 0.0}}
+  #   ptc_modifier: {onwind: {2030: 32.0, 2035: 0.0}}   # ATB's 33 USD/MWh less its 3% transfer discount
   itc_modifier: null                       # effective share of the capital charge paid back, [0, 1); replaces the ATB ITC of the case, keeps its WACC
-  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year, paid 10 years, levelized over the cost recovery period
+  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year as received (after any transfer discount), paid 10 years; grossed up by 1/(1 - tax rate) and levelized over the cost recovery period, as ATB does
 
   min_year:                                # earliest commercial-availability year per carrier; carrier excluded before this year
     OCHT: 2040

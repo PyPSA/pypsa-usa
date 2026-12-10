@@ -19,9 +19,13 @@ unlisted carrier and an unlisted year keep the default.
   selected case is kept and only its credit replaced. Both values are logged. The
   effective ITC holds the depreciation basis reduction and the tax gross-up of the
   credit, so it differs from the statutory rate.
-* **PTC**: the first-year credit in USD/MWh of ``costs: dollar_year``, paid for
-  :data:`PTC_YEARS` years and levelized over the cost recovery period at the
-  carrier's WACC, the basis of the ATB-derived ``ptc_per_mwh``.
+* **PTC**: the first-year credit in USD/MWh of ``costs: dollar_year`` as the
+  project receives it (after any transfer or tax-equity discount), paid for
+  :data:`PTC_YEARS` years. It is grossed up by ``1 / (1 - tax rate)``, because a
+  credit comes off the tax bill while the marginal cost it lowers is pre-tax
+  revenue, and levelized over the cost recovery period at the carrier's real
+  WACC: ATB's ``PTC / (1 - TR) * CRF / CRF_10yrs``, the basis of the ATB-derived
+  ``ptc_per_mwh`` (:data:`ATB_TAX_RATE`).
 
 A project claims one of the two credits. A positive ITC or PTC set here is that
 election and drops the ATB value of the other credit for that carrier and year,
@@ -37,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 #: Years a production tax credit is paid for (IRC 45 / 45Y).
 PTC_YEARS = 10
+
+#: ATB's combined federal and state marginal tax rate, 1 - (1 - 0.21) * (1 - 0.06).
+#: ReEDS uses the same value.
+ATB_TAX_RATE = 1 - 0.79 * 0.94
 
 #: Suffix ATB gives the model cases with tax credits.
 TAX_CREDIT_CASE_SUFFIX = " + TC"
@@ -86,13 +94,26 @@ def credit_for_year(spec, year: int | None, key: str, carrier: str) -> float | N
     return value
 
 
-def levelize_ptc(ptc: float, wacc: float, cost_recovery_period: float, years: int = PTC_YEARS) -> float:
-    """First-year PTC paid for ``years`` years, levelized over the cost recovery period."""
+def levelize_ptc(
+    ptc: float,
+    wacc: float,
+    cost_recovery_period: float,
+    years: int = PTC_YEARS,
+    tax_rate: float = ATB_TAX_RATE,
+) -> float:
+    """PTC received for ``years`` years, as the pre-tax revenue it replaces, levelized over the cost recovery period.
+
+    ATB's ``PTC / (1 - TR) * CRF / CRF_10yrs``. The credit reduces the tax bill
+    one for one and is not taxable income, so a dollar of it is worth
+    ``1 / (1 - tax_rate)`` dollars of the pre-tax revenue that marginal costs are
+    expressed in.
+    """
     from _helpers import calculate_annuity
 
+    pre_tax = ptc / (1 - tax_rate)
     if not cost_recovery_period > 0:
-        return ptc
-    return ptc * calculate_annuity(cost_recovery_period, wacc) / calculate_annuity(years, wacc)
+        return pre_tax
+    return pre_tax * calculate_annuity(cost_recovery_period, wacc) / calculate_annuity(years, wacc)
 
 
 def _reannualize(costs: pd.DataFrame, carrier: str, factor: float) -> None:

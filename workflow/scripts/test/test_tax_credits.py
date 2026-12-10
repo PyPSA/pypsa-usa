@@ -31,6 +31,7 @@ from build_cost_data import (
     project_finance_factor,
 )
 from tax_credits import (
+    ATB_TAX_RATE,
     PTC_YEARS,
     base_model_case,
     check_tax_credit_years,
@@ -285,8 +286,25 @@ def test_per_year_values_need_the_build_year():
 
 def test_ptc_is_levelized_like_a_ten_year_credit():
     pv = 27.5 * (1 - (1 + WACC) ** -PTC_YEARS) / WACC
-    assert levelize_ptc(27.5, WACC, CRP) == pytest.approx(pv * calculate_annuity(CRP, WACC))
-    assert levelize_ptc(27.5, 0.0, 20.0) == pytest.approx(27.5 * PTC_YEARS / 20.0)
+    assert levelize_ptc(27.5, WACC, CRP, tax_rate=0.0) == pytest.approx(pv * calculate_annuity(CRP, WACC))
+    assert levelize_ptc(27.5, 0.0, 20.0, tax_rate=0.0) == pytest.approx(27.5 * PTC_YEARS / 20.0)
+
+
+def test_ptc_is_grossed_up_by_the_tax_rate():
+    """A credit comes off the tax bill; marginal cost is pre-tax revenue (ATB: PTC / (1 - TR))."""
+    assert ATB_TAX_RATE == pytest.approx(0.2574)
+    plain = levelize_ptc(27.5, WACC, CRP, tax_rate=0.0)
+    assert levelize_ptc(27.5, WACC, CRP) == pytest.approx(plain / (1 - ATB_TAX_RATE))
+    assert levelize_ptc(27.5, WACC, 0.0) == pytest.approx(27.5 / (1 - ATB_TAX_RATE))
+
+
+def test_the_override_reproduces_the_atb_ptc():
+    """ATB 2025 land-based wind, Moderate, R&D + TC, 30-year recovery, 2025.
+
+    33 USD/MWh less the 3% transfer discount at a real WACC of 0.034935 is the
+    19.482 USD/MWh that ``build_cost_data.levelized_ptc`` backs out of ATB's LCOE.
+    """
+    assert levelize_ptc(33 * 0.97, 0.034935, 30) == pytest.approx(19.482, abs=1e-3)
 
 
 def test_base_model_case():
