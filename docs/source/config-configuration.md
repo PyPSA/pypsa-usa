@@ -379,6 +379,7 @@ godeeep_cf_registry:
   local_root: /path/to/GoDEEEP_Capacity_Factors_compressed
 ```
 
+`local_root` must be an absolute path (a leading `~` is expanded).
 With `local_root` unset (`null`, the default) the local source is inactive: requests fall
 through to Zenodo, and a year only the mirror holds fails at parse time with a message saying to
 set `local_root`. A `local` source that sets its own `root:` uses it and ignores `local_root`.

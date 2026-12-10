@@ -32,6 +32,7 @@ The module is deliberately stdlib-only so it stays importable from the
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -72,6 +73,11 @@ REGISTRY_KEY = "godeeep_cf_registry"
 _YEAR_RANGE_RE = re.compile(r"^\s*(\d{4})\s*-\s*(\d{4})\s*$")
 
 _KNOWN_SOURCE_KINDS = ("local", "zenodo")
+
+logger = logging.getLogger(__name__)
+
+#: (dataset key, year) pairs already warned about, so each is reported once.
+_WARNED_INACTIVE: set[tuple[str, int]] = set()
 
 #: Where a user points the local source at a mirror without editing tracked files.
 SITE_CONFIG_HINT = (
@@ -213,7 +219,7 @@ class CfSource:
 
         root = raw.get("root")
         if kind == "local":
-            root = str(root or local_root or "") or None
+            root = _clean_root(root, f"{where}.root") or _clean_root(local_root, f"{REGISTRY_KEY}.local_root")
 
         return cls(
             kind=kind,
@@ -267,6 +273,23 @@ class CfResolution:
     def location(self) -> str:
         """Source-specific location string (local path or ``zenodo:<record>``)."""
         return self.path if self.kind == "local" else f"zenodo:{self.record_id}"
+
+
+def _clean_root(value, where: str) -> str | None:
+    """Normalise a local source root; ``None`` when it is unset.
+
+    ``snakemake --config`` passes every value as a string, so the spellings of
+    "unset" (``null``, ``None``, ``~``) count as unset too. A root must be an
+    absolute path (``~`` is expanded): the retrieve rule symlinks to it from
+    another directory, where a relative path would dangle.
+    """
+    text = str(value if value is not None else "").strip()
+    if text.lower() in ("", "null", "none", "~"):
+        return None
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{where} must be an absolute path, got {text!r}.")
+    return str(path)
 
 
 def parse_years(spec) -> list[int]:
@@ -548,6 +571,18 @@ def resolve_cf(config: Mapping, technology: str, planning_horizon=None) -> CfRes
     for index, source in enumerate(sources):
         if not source.active or not source.has(key, year):
             continue
+        skipped = [other for other in sources[:index] if not other.active and other.has(key, year)]
+        if skipped and (key, year) not in _WARNED_INACTIVE:
+            _WARNED_INACTIVE.add((key, year))
+            logger.warning(
+                "GODEEEP CF %s %s is served by [%s] %s: a local source also declares it but has no root. "
+                "To read the local mirror instead, %s.",
+                key,
+                year,
+                source.kind,
+                source.name,
+                SITE_CONFIG_HINT,
+            )
         if source.kind == "local":
             relative = source.layout.format(
                 scenario=scenario,

@@ -537,3 +537,42 @@ def test_validate_skips_non_godeeep_datasets():
     config = make_config([ZENODO_SOURCE], renewable_weather_years=[1999])
     config["renewable"] = {"dataset": "atlite"}
     assert validate_godeeep_cf_config(config) == []
+
+
+@pytest.mark.parametrize("local_root", ["null", "None", "~", "  "])
+def test_string_spellings_of_unset_local_root_are_inactive(local_root):
+    """``snakemake --config`` delivers ``null`` as the string "null"."""
+    config = with_local_root(
+        make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]), local_root
+    )
+    assert not load_sources(config)[0].active
+
+
+def test_relative_local_root_is_rejected():
+    config = with_local_root(
+        make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]), "mirror/cf"
+    )
+    with pytest.raises(ValueError, match=r"local_root must be an absolute path"):
+        load_sources(config)
+
+
+def test_home_relative_local_root_is_expanded():
+    config = with_local_root(
+        make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]), "~/cf"
+    )
+    root = load_sources(config)[0].root
+    assert root.endswith("/cf") and not root.startswith("~")
+
+
+def test_falling_through_an_inactive_local_source_warns_once(caplog):
+    config = make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012])
+    import godeeep_cf_registry
+
+    godeeep_cf_registry._WARNED_INACTIVE.clear()
+    with caplog.at_level("WARNING"):
+        first = resolve_cf(config, "solar")
+        resolve_cf(config, "solar")
+    assert first.kind == "zenodo"
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1
+    assert "config.site.yaml" in warnings[0]
