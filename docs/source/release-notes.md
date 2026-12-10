@@ -1,6 +1,27 @@
 (release-notes)=
 # Release Notes
 
+## Upcoming release (in development)
+
+### Breaking changes
+
+- **`costs: ptc_modifier` is grossed up by the tax rate, as ATB and ReEDS do.**
+  A production tax credit set through the override was levelized as
+  `credit * CRF(recovery period) / CRF(10 years)`; ATB, the source of the
+  default `ptc_per_mwh`, divides the same expression by `1 - tax rate`
+  (25.74%), because a credit comes off the tax bill while the marginal cost it
+  lowers is pre-tax revenue. `tax_credits.levelize_ptc` now applies it, so any
+  scenario with `ptc_modifier` set sees a credit 34.7% larger than before, and
+  entering ATB's own credit (33 USD/MWh less its 3% transfer discount)
+  reproduces ATB's value. Enter the credit as received, after any transfer or
+  tax-equity discount. The rate is the new `costs: ptc_tax_rate` (default
+  0.2574), applied to every carrier with a `ptc_modifier`; `0` restores the
+  earlier values. The default config (`ptc_modifier: null`) is unchanged.
+- **A `ptc_modifier` on a carrier without a cost recovery period is levelized
+  over its lifetime.** It was applied un-levelized for the whole operating
+  life. `load_costs` now warns and uses the lifetime, and raises if the cost
+  table gives neither.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional

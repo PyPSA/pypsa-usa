@@ -139,6 +139,9 @@ def test_bad_enum_values_are_rejected(path, bad_value, schema):
         ({"itc_modifier": {"solar": {2030: 1.2}}}, False),
         ({"ptc_modifier": {"onwind": -1}}, False),
         ({"ptc_modifier": {"onwind": "27.5"}}, False),
+        ({"ptc_tax_rate": 0}, True),  # no gross-up
+        ({"ptc_tax_rate": 1.0}, False),
+        ({"ptc_tax_rate": None}, False),
     ],
 )
 def test_tax_credit_modifiers(credits, valid, schema):
