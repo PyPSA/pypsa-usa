@@ -50,6 +50,7 @@ The repository includes instructions that coding agents can read:
 | [`AGENTS.md`](https://github.com/PyPSA/pypsa-usa/blob/develop/AGENTS.md) | Architecture, conventions, and pull request rules for all agents. `CLAUDE.md` imports it. |
 | [`CONTEXT.md`](https://github.com/PyPSA/pypsa-usa/blob/develop/CONTEXT.md) | Definitions of domain terms. |
 | [`.claude/skills/pr`](https://github.com/PyPSA/pypsa-usa/blob/develop/.claude/skills/pr/SKILL.md) | The `/pr` command for Claude Code, which checks a branch and opens a pull request. |
+| [`.claude/skills/`](https://github.com/PyPSA/pypsa-usa/tree/develop/.claude/skills) `setup`, `submit`, `job-status` | Commands for working on a Slurm cluster; see [Running on a Slurm Cluster](about-slurm.md). |
 
 If your agent does not load `AGENTS.md` automatically, ask it to read the file first. When
 an agent repeatedly gets something wrong, propose a fix to `AGENTS.md`.
