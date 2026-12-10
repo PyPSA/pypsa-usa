@@ -17,6 +17,11 @@
 # The build target comes from config/weather_years/manifest.tsv and is the
 # add_extra_components output, so ll/opts/sector never enter the DAG.
 #
+# The weather years are read from a local GODEEEP capacity-factor mirror. Give
+# its root once per checkout as godeeep_cf_registry.local_root in
+# config/config.site.yaml (template: repo_data/config/config.site.example.yaml)
+# or export GODEEEP_LOCAL_ROOT; without it every overlay fails at parse time.
+#
 # Site settings are Slurm's SBATCH_* variables (see slurm_submit.sh). For
 # backwards compatibility PARTITION and EMAIL are still accepted, and the
 # partition defaults to serc because this campaign runs on Sherlock. Like

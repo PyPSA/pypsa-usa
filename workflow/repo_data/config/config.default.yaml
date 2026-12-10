@@ -117,8 +117,9 @@ enable:
 # For Atlite (any year) and GODEEEP-historical, configure renewable_weather_years.
 # For GODEEEP future scenarios, the year is taken from planning_horizons above.
 # Under `godeeep` the first entry must be a year declared for the requested
-# dataset in `godeeep_cf_registry` (config.common.yaml) — the Oak mirror covers
-# 1980-2022 historical, Zenodo publishes only 2012. An undeclared year is a
+# dataset in `godeeep_cf_registry` (config.common.yaml) — a local mirror
+# (`local_root`, set in config/config.site.yaml) covers 1980-2022 historical,
+# Zenodo publishes only 2012. An undeclared year is a
 # parse-time error, never a silent swap to a neighbouring year.
 # Under `reeds` it must hold exactly one year in 2007-2013 or 2016-2023 (the
 # years ReEDS publishes; the same rule as EER demand), checked at parse time.

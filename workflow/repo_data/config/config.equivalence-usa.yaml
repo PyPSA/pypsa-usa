@@ -101,7 +101,8 @@ renewable:
 
 # Develop-only: pin GODEEEP CF retrieval to the published Zenodo records so
 # both sides read byte-identical inputs. Develop's default registry
-# (config.common.yaml) prefers the local Oak mirror, whose 2012 files are NOT
+# (config.common.yaml) prefers a local mirror when a site file sets
+# `local_root`, and that mirror's 2012 files are NOT
 # byte-identical to the Zenodo publication (md5 mismatch at equal size,
 # verified 2026-09-01: solar 04035cbc… vs Zenodo 53c13210…, wind a62f2442…
 # vs Zenodo 0115963d…). Lists replace wholesale in the config merge, so this

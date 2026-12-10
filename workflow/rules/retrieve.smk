@@ -359,6 +359,8 @@ rule retrieve_nrel_exclusion_artifact:
         "../scripts/retrieve_nrel_exclusion.py"
 
 
+from godeeep_cf_registry import resolve_cf
+
 # GODEEEP climate scenarios; the scenario is a directory/record component, never
 # part of the CF file name (see godeeep_cf_registry.cf_filename).
 GODEEEP_SCENARIOS = (
@@ -368,6 +370,17 @@ GODEEEP_SCENARIOS = (
     "rcp85cooler",
     "rcp85hotter",
 )
+
+
+def godeeep_cf_source(wildcards):
+    """Where the registry takes this file from (local path or ``zenodo:<record>``).
+
+    A param, so that a changed source (e.g. ``local_root`` set after a Zenodo
+    download) re-runs the rule instead of keeping the other source's file.
+    """
+    family, year = re.match(r"(solar|wind)_gen_cf_(\d{4})", wildcards.cf_file).groups()
+    technology = "solar" if family == "solar" else "onwind"
+    return resolve_cf(config, technology, planning_horizon=int(year)).location
 
 
 rule retrieve_godeeep_cf:
@@ -381,6 +394,8 @@ rule retrieve_godeeep_cf:
     wildcard_constraints:
         scenario="|".join(GODEEEP_SCENARIOS),
         cf_file=r"(solar|wind)_gen_cf_\d{4}(_\d+m)?_compressed",
+    params:
+        source=godeeep_cf_source,
     output:
         DATA + "godeeep/{scenario}/{cf_file}.nc",
     log:
