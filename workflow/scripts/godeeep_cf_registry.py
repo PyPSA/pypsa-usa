@@ -14,7 +14,8 @@ This module replaces that with a single declarative registry read from
   pairs it actually holds,
 * a local source takes its path from its own ``root`` or from
   ``godeeep_cf_registry.local_root`` (set per machine in
-  ``workflow/config/config.site.yaml``); with neither it is inactive,
+  ``workflow/config/config.site.yaml``, or in the ``GODEEEP_LOCAL_ROOT``
+  environment variable); with none of these it is inactive,
 * :func:`resolve_cf` walks the active sources IN CONFIG ORDER and the first
   source that holds the requested pair wins,
 * an unresolvable request raises :class:`CfNotAvailableError` naming the dataset
@@ -33,6 +34,7 @@ The module is deliberately stdlib-only so it stays importable from the
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -79,10 +81,16 @@ logger = logging.getLogger(__name__)
 #: (dataset key, year) pairs already warned about, so each is reported once.
 _WARNED_INACTIVE: set[tuple[str, int]] = set()
 
+#: Environment variable read when ``godeeep_cf_registry.local_root`` is unset, so
+#: a checkout without a ``config.site.yaml`` (fresh clone, worktree) still finds
+#: the mirror. The config value wins when both are set.
+LOCAL_ROOT_ENV = "GODEEEP_LOCAL_ROOT"
+
 #: Where a user points the local source at a mirror without editing tracked files.
 SITE_CONFIG_HINT = (
     "set godeeep_cf_registry.local_root to the mirror's root in workflow/config/config.site.yaml "
-    "(template: workflow/repo_data/config/config.site.example.yaml)"
+    "(template: workflow/repo_data/config/config.site.example.yaml), or export "
+    f"{LOCAL_ROOT_ENV}=<mirror root> in the shell that starts snakemake"
 )
 
 
@@ -171,9 +179,9 @@ class CfSource:
         index
             Position in the source list, used for error messages.
         local_root
-            ``godeeep_cf_registry.local_root``: the root of a ``local`` source
-            that sets no ``root`` of its own. With neither, the source is
-            inactive (see :attr:`active`).
+            The root of a ``local`` source that sets no ``root`` of its own,
+            already normalised by :func:`load_sources`. With neither, the
+            source is inactive (see :attr:`active`).
 
         Raises
         ------
@@ -219,7 +227,7 @@ class CfSource:
 
         root = raw.get("root")
         if kind == "local":
-            root = _clean_root(root, f"{where}.root") or _clean_root(local_root, f"{REGISTRY_KEY}.local_root")
+            root = _clean_root(root) or local_root
 
         return cls(
             kind=kind,
@@ -275,21 +283,19 @@ class CfResolution:
         return self.path if self.kind == "local" else f"zenodo:{self.record_id}"
 
 
-def _clean_root(value, where: str) -> str | None:
-    """Normalise a local source root; ``None`` when it is unset.
+def _clean_root(value) -> str | None:
+    """Normalise a local source root to an absolute path; ``None`` when unset.
 
     ``snakemake --config`` passes every value as a string, so the spellings of
-    "unset" (``null``, ``None``, ``~``) count as unset too. A root must be an
-    absolute path (``~`` is expanded): the retrieve rule symlinks to it from
-    another directory, where a relative path would dangle.
+    "unset" (``null``, ``None``) count as unset too. A leading ``~`` is expanded
+    and a relative path is resolved against the working directory (``workflow/``
+    for a snakemake run): the retrieve rule symlinks to the root from another
+    directory, where a relative path would dangle.
     """
     text = str(value if value is not None else "").strip()
-    if text.lower() in ("", "null", "none", "~"):
+    if text.lower() in ("", "null", "none"):
         return None
-    path = Path(text).expanduser()
-    if not path.is_absolute():
-        raise ValueError(f"{where} must be an absolute path, got {text!r}.")
-    return str(path)
+    return os.path.abspath(os.path.expanduser(text))
 
 
 def parse_years(spec) -> list[int]:
@@ -494,9 +500,10 @@ def load_sources(config: Mapping) -> list[CfSource]:
         )
 
     default_copy_local = bool(registry.get("copy_local", False))
+    local_root = _clean_root(registry.get("local_root")) or _clean_root(os.environ.get(LOCAL_ROOT_ENV))
     sources: list[CfSource] = []
     for index, raw in enumerate(raw_sources):
-        source = CfSource.from_config(raw, index, local_root=registry.get("local_root"))
+        source = CfSource.from_config(raw, index, local_root=local_root)
         if isinstance(raw, Mapping) and "copy_local" not in raw:
             source = replace(source, copy_local=default_copy_local)
         sources.append(source)
@@ -575,13 +582,18 @@ def resolve_cf(config: Mapping, technology: str, planning_horizon=None) -> CfRes
         if skipped and (key, year) not in _WARNED_INACTIVE:
             _WARNED_INACTIVE.add((key, year))
             logger.warning(
-                "GODEEEP CF %s %s is served by [%s] %s: a local source also declares it but has no root. "
-                "To read the local mirror instead, %s.",
+                "GODEEEP CF %s %s: a local source declares this dataset and year but has no root, so "
+                "the file comes from [%s] %s instead. That file may differ from the local mirror's "
+                "(the 2012 historical files are not byte-identical), which changes the model inputs. "
+                "To read the local mirror, %s. Then delete data/godeeep/%s/%s if it was already "
+                "retrieved: under --rerun-triggers mtime an existing file is kept.",
                 key,
                 year,
                 source.kind,
                 source.name,
                 SITE_CONFIG_HINT,
+                scenario,
+                filename,
             )
         if source.kind == "local":
             relative = source.layout.format(

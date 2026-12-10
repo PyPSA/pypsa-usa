@@ -379,10 +379,24 @@ godeeep_cf_registry:
   local_root: /path/to/GoDEEEP_Capacity_Factors_compressed
 ```
 
-`local_root` must be an absolute path (a leading `~` is expanded).
-With `local_root` unset (`null`, the default) the local source is inactive: requests fall
-through to Zenodo, and a year only the mirror holds fails at parse time with a message saying to
-set `local_root`. A `local` source that sets its own `root:` uses it and ignores `local_root`.
+A leading `~` is expanded, and a relative path is resolved against the directory snakemake runs
+in (`workflow/`). When `local_root` is unset, the `GODEEEP_LOCAL_ROOT` environment variable is
+read instead, which serves checkouts that have no site file (a fresh clone, a git worktree):
+
+```console
+export GODEEEP_LOCAL_ROOT=/path/to/GoDEEEP_Capacity_Factors_compressed
+```
+
+With neither set the local source is inactive: requests fall through to Zenodo, and a year only
+the mirror holds fails at parse time with a message saying to set `local_root`. A `local` source
+that sets its own `root:` uses it and ignores both.
+
+A year that both sources declare (historical 2012) is then taken from Zenodo, with a warning,
+because the Zenodo file is not guaranteed to match the mirror's: the 2012 files are not
+byte-identical. The resolved source is a parameter of `retrieve_godeeep_cf`, so snakemake
+retrieves the file again once you set the root. Under `--rerun-triggers mtime` (the default of
+`run_slurm_weather_years.sh`) parameters are ignored: delete
+`workflow/data/godeeep/<scenario>/<file>` to switch source.
 
 | Dataset key | `godeeep_wind_height` | Local mirror | Zenodo |
 |---|---|---|---|

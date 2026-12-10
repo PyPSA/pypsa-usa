@@ -11,6 +11,7 @@ No seeding step: ``workflow/Snakefile`` reads its whole layered base and the
 ``init_pypsa_usa.sh`` having been run.
 """
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -88,7 +89,9 @@ def test_mirror_only_year_without_local_root_fails_at_parse_time():
     An empty ``local_root`` is passed explicitly so a developer's own
     config/config.site.yaml cannot turn this into a pass (``--config`` reads
     values with YAML's BaseLoader, so ``null`` would arrive as the string "null").
+    The GODEEEP_LOCAL_ROOT fallback is dropped from the environment likewise.
     """
+    env = {k: v for k, v in os.environ.items() if k != "GODEEEP_LOCAL_ROOT"}
     result = subprocess.run(
         [
             "snakemake",
@@ -102,6 +105,7 @@ def test_mirror_only_year_without_local_root_fails_at_parse_time():
             "godeeep_cf_registry={local_root: ''}",
         ],
         cwd=WORKFLOW_DIR,
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -111,6 +115,7 @@ def test_mirror_only_year_without_local_root_fails_at_parse_time():
     assert "solar_historical_compressed" in output
     assert "2019" in output
     assert "config/config.site.yaml" in output
+    assert "GODEEEP_LOCAL_ROOT" in output
 
 
 @pytest.mark.fast

@@ -40,6 +40,13 @@ from godeeep_cf_registry import (
 
 pytestmark = pytest.mark.fast
 
+
+@pytest.fixture(autouse=True)
+def _no_local_root_env(monkeypatch):
+    """A developer's own GODEEEP_LOCAL_ROOT must not activate the rootless sources."""
+    monkeypatch.delenv("GODEEEP_LOCAL_ROOT", raising=False)
+
+
 OAK_ROOT = "/oak/stanford/groups/iazevedo/GoDEEEP_Capacity_Factors_compressed"
 
 LOCAL_SOURCE = {
@@ -429,6 +436,7 @@ def test_mirror_only_year_with_inactive_local_source_says_how_to_configure_it():
     assert "inactive" in message
     assert "local_root" in message
     assert "config/config.site.yaml" in message
+    assert "GODEEEP_LOCAL_ROOT" in message
     # The parse-time gate carries the same hint.
     with pytest.raises(CfNotAvailableError) as excinfo:
         validate_godeeep_cf_config(config)
@@ -539,7 +547,7 @@ def test_validate_skips_non_godeeep_datasets():
     assert validate_godeeep_cf_config(config) == []
 
 
-@pytest.mark.parametrize("local_root", ["null", "None", "~", "  "])
+@pytest.mark.parametrize("local_root", ["null", "None", "  "])
 def test_string_spellings_of_unset_local_root_are_inactive(local_root):
     """``snakemake --config`` delivers ``null`` as the string "null"."""
     config = with_local_root(
@@ -548,20 +556,37 @@ def test_string_spellings_of_unset_local_root_are_inactive(local_root):
     assert not load_sources(config)[0].active
 
 
-def test_relative_local_root_is_rejected():
+def test_relative_roots_resolve_against_the_working_directory(tmp_path, monkeypatch):
+    """Both ``local_root`` and a source's own ``root`` (e.g. with ``copy_local: true``)."""
+    monkeypatch.chdir(tmp_path)
+    expected = os.path.join(os.getcwd(), "mirror", "cf")
     config = with_local_root(
         make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]), "mirror/cf"
     )
-    with pytest.raises(ValueError, match=r"local_root must be an absolute path"):
-        load_sources(config)
+    assert load_sources(config)[0].root == expected
+    own_root = make_config([{**LOCAL_SOURCE, "root": "mirror/cf", "copy_local": True}, ZENODO_SOURCE])
+    assert load_sources(own_root)[0].root == expected
+    assert resolve_cf(own_root, "solar").path.startswith(expected + os.sep)
 
 
-def test_home_relative_local_root_is_expanded():
+@pytest.mark.parametrize("local_root,suffix", [("~/cf", "/cf"), ("~", "")])
+def test_home_relative_local_root_is_expanded(local_root, suffix):
     config = with_local_root(
-        make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]), "~/cf"
+        make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]), local_root
     )
-    root = load_sources(config)[0].root
-    assert root.endswith("/cf") and not root.startswith("~")
+    assert load_sources(config)[0].root == os.path.expanduser("~") + suffix
+
+
+def test_env_var_supplies_the_root_when_local_root_is_unset(monkeypatch):
+    monkeypatch.setenv("GODEEEP_LOCAL_ROOT", OAK_ROOT)
+    config = make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2019])
+    resolution = resolve_cf(config, "solar")
+    assert resolution.path == f"{OAK_ROOT}/historical/solar/solar_gen_cf_2019_compressed.nc"
+    # The config value, and a source's own root, win over the environment.
+    assert load_sources(with_local_root(config, "/site/mirror"))[0].root == "/site/mirror"
+    assert load_sources(make_config([LOCAL_SOURCE]))[0].root == OAK_ROOT
+    monkeypatch.setenv("GODEEEP_LOCAL_ROOT", "/elsewhere")
+    assert load_sources(make_config([LOCAL_SOURCE]))[0].root == OAK_ROOT
 
 
 def test_falling_through_an_inactive_local_source_warns_once(caplog):
@@ -575,4 +600,13 @@ def test_falling_through_an_inactive_local_source_warns_once(caplog):
     assert first.kind == "zenodo"
     warnings = [record.getMessage() for record in caplog.records]
     assert len(warnings) == 1
-    assert "config.site.yaml" in warnings[0]
+    # The warning names the provenance change, both fixes and the stale file.
+    for needle in (
+        "has no root",
+        "[zenodo]",
+        "may differ",
+        "config.site.yaml",
+        "GODEEEP_LOCAL_ROOT",
+        "delete data/godeeep/historical/solar_gen_cf_2012_compressed.nc",
+    ):
+        assert needle in warnings[0], needle

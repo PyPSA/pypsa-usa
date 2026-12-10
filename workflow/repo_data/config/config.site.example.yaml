@@ -14,5 +14,6 @@ godeeep_cf_registry:
   # It activates the `local` source of godeeep_cf_registry in
   # config.common.yaml (historical 1980-2022, 100 m and 125 m wind). An
   # optional SHA256SUMS file at the root is used to verify each file.
-  # Must be an absolute path (a leading ~ is expanded).
+  # A leading ~ is expanded; a relative path is resolved against workflow/.
+  # When this key is unset, the GODEEEP_LOCAL_ROOT environment variable is read.
   local_root: /path/to/GoDEEEP_Capacity_Factors_compressed

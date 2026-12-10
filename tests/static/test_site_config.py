@@ -41,6 +41,12 @@ SHERLOCK_ROOT = "/oak/stanford/groups/iazevedo/GoDEEEP_Capacity_Factors_compress
 HISTORICAL_2012 = {"renewable_scenarios": ["historical"], "renewable_weather_years": [2012]}
 
 
+@pytest.fixture(autouse=True)
+def _no_local_root_env(monkeypatch):
+    """A developer's own GODEEEP_LOCAL_ROOT must not stand in for a site file."""
+    monkeypatch.delenv("GODEEEP_LOCAL_ROOT", raising=False)
+
+
 def _merge(a: dict, b: dict) -> dict:
     """Deep-merge b into a; b wins on conflict (snakemake's configfile merge)."""
     out = dict(a)
@@ -119,3 +125,11 @@ def test_without_site_file_2012_comes_from_zenodo_and_2019_fails_with_a_hint():
     with pytest.raises(CfNotAvailableError) as excinfo:
         resolve_cf(config, "solar")
     assert "config/config.site.yaml" in str(excinfo.value)
+
+
+@pytest.mark.fast
+def test_retrieve_rule_reruns_when_the_resolved_source_changes():
+    """The winning source is a rule param, so setting local_root later re-retrieves."""
+    rules = (WORKFLOW_DIR / "rules" / "retrieve.smk").read_text(encoding="utf-8")
+    rule = rules.split("rule retrieve_godeeep_cf:")[1].split("\nrule ")[0]
+    assert re.search(r"params:\s*\n\s+source=godeeep_cf_source,", rule)

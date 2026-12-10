@@ -88,6 +88,21 @@ for mail, so `workflow/slurm_submit.sh` reads these two and passes them as `--ma
 Load any modules your site needs (a Gurobi license, a newer `git`) before starting the driver: the
 rule jobs inherit its environment.
 
+Paths that belong to the cluster go in `workflow/config/config.site.yaml`, which is not tracked
+and so has to be created in every checkout (clone or git worktree). The one such path today is the
+root of a local GODEEEP capacity-factor mirror, which any historical weather year other than 2012
+needs (for example `config.california.yaml`):
+
+```console
+cp workflow/repo_data/config/config.site.example.yaml workflow/config/config.site.yaml
+# then set godeeep_cf_registry: local_root: to the mirror's root
+```
+
+Alternatively, `export GODEEEP_LOCAL_ROOT=/path/to/mirror` next to the `SBATCH_*` variables; it is
+read when `local_root` is unset and covers every checkout at once. Without either, such a run
+stops at parse time with a message naming both, and historical 2012 is downloaded from Zenodo
+instead of read from the mirror (see {ref}`config`).
+
 ### 2. Run the driver inside a job, not on a login node
 
 `run_slurm.sh` is the snakemake scheduler. It stays alive for the whole workflow, submitting rule
@@ -143,6 +158,7 @@ bash run_slurm_weather_years.sh ca2040_wy2019_z4.yaml ca2040_wy2019_county.yaml
 ```
 
 `CONCURRENCY` sets how many overlays run at once. Driver logs land in `workflow/logs/drivers/`.
+The weather years come from the local GODEEEP mirror, so set its root first (step 1 above).
 
 ## Examine Results
 

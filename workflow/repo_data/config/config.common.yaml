@@ -208,7 +208,7 @@ nrel_caps_reassign:                     # out-of-footprint caps recovery for foo
 # docs : GODEEEP_CF_REGISTRY
 godeeep_cf_registry:
   copy_local: false                     # false = the retrieve rule symlinks local hits (no duplication); true = copy into the run's data/
-  local_root: null                      # root of a local GODEEEP CF mirror; machine-specific, so set it in config/config.site.yaml. null = local source inactive
+  local_root: null                      # root of a local GODEEEP CF mirror; machine-specific, so set it in config/config.site.yaml. null = read the GODEEEP_LOCAL_ROOT environment variable; without that the local source is inactive
   sources:
     # ---- 1. Local mirror: full 1980-2022 historical archive, both hub heights.
     #         Its path is `local_root` (a source's own `root:` takes precedence).
