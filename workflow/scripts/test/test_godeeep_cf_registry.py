@@ -360,7 +360,6 @@ def test_load_sources_requires_the_registry_block():
     "bad_source",
     [
         {"kind": "s3", "datasets": {}},  # unknown kind
-        {"kind": "local", "datasets": {}},  # local without a root
         {"kind": "local", "root": "/tmp", "datasets": {"k": "nineteen-eighty"}},  # bad years
         {"kind": "zenodo", "datasets": {"k": {"years": [2012]}}},  # zenodo without a record
         {"kind": "zenodo", "datasets": [1, 2, 3]},  # datasets not a mapping
@@ -369,6 +368,80 @@ def test_load_sources_requires_the_registry_block():
 def test_load_sources_rejects_malformed_sources(bad_source):
     with pytest.raises(ValueError):
         load_sources(make_config([bad_source]))
+
+
+# --------------------------------------------------------------------------
+# local_root — a local source without its own root (the shipped default)
+# --------------------------------------------------------------------------
+
+ROOTLESS_LOCAL_SOURCE = {key: value for key, value in LOCAL_SOURCE.items() if key != "root"}
+
+
+def with_local_root(config, local_root):
+    config["godeeep_cf_registry"]["local_root"] = local_root
+    return config
+
+
+@pytest.mark.parametrize("local_root", ["absent", None, ""])
+def test_rootless_local_source_is_inactive(local_root):
+    config = make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012])
+    if local_root != "absent":
+        with_local_root(config, local_root)
+    sources = load_sources(config)
+    assert sources[0].root is None
+    assert not sources[0].active
+    # 2012 is declared by both sources; the inactive mirror is skipped.
+    resolution = resolve_cf(config, "solar")
+    assert resolution.kind == "zenodo"
+    assert resolution.source_index == 1
+    assert resolution.record_id == "20127513"
+
+
+def test_local_root_activates_rootless_local_source():
+    config = with_local_root(
+        make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]),
+        OAK_ROOT,
+    )
+    resolution = resolve_cf(config, "solar")
+    assert resolution.kind == "local"
+    assert resolution.source_index == 0
+    assert resolution.path == f"{OAK_ROOT}/historical/solar/solar_gen_cf_2012_compressed.nc"
+    assert load_sources(config)[0].root == OAK_ROOT
+
+
+def test_explicit_root_is_not_overridden_by_local_root():
+    config = with_local_root(
+        make_config([LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2012]),
+        "/somewhere/else",
+    )
+    resolution = resolve_cf(config, "solar")
+    assert resolution.kind == "local"
+    assert resolution.path == f"{OAK_ROOT}/historical/solar/solar_gen_cf_2012_compressed.nc"
+
+
+def test_mirror_only_year_with_inactive_local_source_says_how_to_configure_it():
+    config = make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[1999])
+    with pytest.raises(CfNotAvailableError) as excinfo:
+        resolve_cf(config, "solar")
+    message = str(excinfo.value)
+    assert "solar_historical_compressed" in message
+    assert "1999" in message
+    assert "inactive" in message
+    assert "local_root" in message
+    assert "config/config.site.yaml" in message
+    # The parse-time gate carries the same hint.
+    with pytest.raises(CfNotAvailableError) as excinfo:
+        validate_godeeep_cf_config(config)
+    assert "config/config.site.yaml" in str(excinfo.value)
+
+
+def test_year_no_source_declares_keeps_the_generic_fix():
+    config = make_config([ROOTLESS_LOCAL_SOURCE, ZENODO_SOURCE], renewable_weather_years=[2023])
+    with pytest.raises(CfNotAvailableError) as excinfo:
+        resolve_cf(config, "solar")
+    message = str(excinfo.value)
+    assert "request a year listed above" in message
+    assert "inactive" in message  # the report still flags the unconfigured mirror
 
 
 # --------------------------------------------------------------------------

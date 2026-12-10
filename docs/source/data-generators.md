@@ -92,7 +92,7 @@ The default capacity-factor source (`renewable.dataset: godeeep`) is the [GODEEE
 - **Four future climate scenarios** — `rcp45hotter`, `rcp45cooler`, `rcp85hotter`, `rcp85cooler` — under the RCP4.5 and RCP8.5 emissions pathways, downscaled with two GCM ensemble members per pathway.
 - **Three planning horizons** (2030, 2040, 2050) per future scenario, drawn from contiguous 20-year (wind) or 40-year (solar) windows. Under a climate scenario the profile year is the `planning_horizons` wildcard, not `renewable_weather_years`.
 
-The raw GODEEEP files are large (~4.4 GB per `(tech, scenario, year)` triple). PyPSA-USA consumes a uint8-quantized + zlib-compressed variant (~350 MB for solar, ~800 MB for wind). Each compressed file is placed by `rule retrieve_godeeep_cf` from the sources declared in the `godeeep_cf_registry` config block — a local mirror (on Sherlock, the full 1980–2022 historical archive at both hub heights) and Zenodo records keyed by `(tech, scenario)`. Only part of the matrix is on Zenodo; see [`renewable: godeeep`](godeeep_cf) for exactly which `(dataset, year)` pairs each source holds.
+The raw GODEEEP files are large (~4.4 GB per `(tech, scenario, year)` triple). PyPSA-USA consumes a uint8-quantized + zlib-compressed variant (~350 MB for solar, ~800 MB for wind). Each compressed file is placed by `rule retrieve_godeeep_cf` from the sources declared in the `godeeep_cf_registry` config block — a local mirror of the full 1980–2022 historical archive at both hub heights, active once its root is set as `godeeep_cf_registry: local_root:` in `workflow/config/config.site.yaml`, and Zenodo records keyed by `(tech, scenario)`. Only part of the matrix is on Zenodo; see [`renewable: godeeep`](godeeep_cf) for exactly which `(dataset, year)` pairs each source holds.
 
 GODEEEP capacity factors are re-aggregated to PyPSA-USA bus polygons using a runtime weighting step:
 
@@ -111,7 +111,7 @@ which registry **source** holds the compressed per-cell file:
 
 | Source (first match wins) | Solar | Wind 100 m | Wind 125 m |
 | --- | --- | --- | --- |
-| Local (Oak) mirror, SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
+| Local mirror (`local_root`), SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
 | Zenodo records | 2012 | — | 2012 |
 
 A `(dataset, year)` combination no configured source declares fails at snakemake parse time with

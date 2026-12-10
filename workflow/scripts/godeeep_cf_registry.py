@@ -10,10 +10,13 @@ year/hub-height than the one requested.
 This module replaces that with a single declarative registry read from
 ``config["godeeep_cf_registry"]``:
 
-* every source (local Oak mirror, Zenodo) declares which ``(dataset key, year)``
+* every source (local mirror, Zenodo) declares which ``(dataset key, year)``
   pairs it actually holds,
-* :func:`resolve_cf` walks the sources IN CONFIG ORDER and the first source that
-  holds the requested pair wins,
+* a local source takes its path from its own ``root`` or from
+  ``godeeep_cf_registry.local_root`` (set per machine in
+  ``workflow/config/config.site.yaml``); with neither it is inactive,
+* :func:`resolve_cf` walks the active sources IN CONFIG ORDER and the first
+  source that holds the requested pair wins,
 * an unresolvable request raises :class:`CfNotAvailableError` naming the dataset
   key, the requested year and the available years per source.
 
@@ -70,6 +73,12 @@ _YEAR_RANGE_RE = re.compile(r"^\s*(\d{4})\s*-\s*(\d{4})\s*$")
 
 _KNOWN_SOURCE_KINDS = ("local", "zenodo")
 
+#: Where a user points the local source at a mirror without editing tracked files.
+SITE_CONFIG_HINT = (
+    "set godeeep_cf_registry.local_root to the mirror's root in workflow/config/config.site.yaml "
+    "(template: workflow/repo_data/config/config.site.example.yaml)"
+)
+
 
 class CfNotAvailableError(Exception):
     """A requested GODEEEP CF dataset/year is not declared by any config source.
@@ -118,7 +127,7 @@ class CfSource:
     """Dataset key -> the years this source holds."""
 
     root: str | None = None
-    """Filesystem root of a ``local`` source."""
+    """Filesystem root of a ``local`` source; ``None`` leaves the source inactive."""
 
     layout: str = "{scenario}/{tech_dir}/{filename}"
     """Path template of a ``local`` source, relative to ``root``."""
@@ -132,6 +141,11 @@ class CfSource:
     name: str = ""
     """Human-readable label used in error messages."""
 
+    @property
+    def active(self) -> bool:
+        """Whether resolution may use this source: a ``local`` source needs a root."""
+        return self.kind != "local" or bool(self.root)
+
     def has(self, key: str, year: int) -> bool:
         """Whether this source declares ``year`` for dataset ``key``."""
         return int(year) in self.years.get(key, ())
@@ -141,7 +155,7 @@ class CfSource:
         return self.years.get(key, ())
 
     @classmethod
-    def from_config(cls, raw: Mapping, index: int) -> CfSource:
+    def from_config(cls, raw: Mapping, index: int, local_root: str | None = None) -> CfSource:
         """Build a source from its raw config mapping.
 
         Parameters
@@ -150,12 +164,16 @@ class CfSource:
             One entry of ``godeeep_cf_registry: sources:``.
         index
             Position in the source list, used for error messages.
+        local_root
+            ``godeeep_cf_registry.local_root``: the root of a ``local`` source
+            that sets no ``root`` of its own. With neither, the source is
+            inactive (see :attr:`active`).
 
         Raises
         ------
         ValueError
-            If the entry is malformed (unknown kind, missing root, unparseable
-            years, zenodo dataset without a record id).
+            If the entry is malformed (unknown kind, unparseable years, zenodo
+            dataset without a record id).
         """
         where = f"godeeep_cf_registry.sources[{index}]"
         if not isinstance(raw, Mapping):
@@ -195,9 +213,7 @@ class CfSource:
 
         root = raw.get("root")
         if kind == "local":
-            if not root:
-                raise ValueError(f"{where}.root is required for a local source.")
-            root = str(root)
+            root = str(root or local_root or "") or None
 
         return cls(
             kind=kind,
@@ -206,7 +222,7 @@ class CfSource:
             layout=str(raw.get("layout") or "{scenario}/{tech_dir}/{filename}"),
             records=records,
             copy_local=bool(raw.get("copy_local", False)),
-            name=str(raw.get("name") or (root if kind == "local" else "zenodo")),
+            name=str(raw.get("name") or ((root or "local mirror") if kind == "local" else "zenodo")),
         )
 
 
@@ -457,7 +473,7 @@ def load_sources(config: Mapping) -> list[CfSource]:
     default_copy_local = bool(registry.get("copy_local", False))
     sources: list[CfSource] = []
     for index, raw in enumerate(raw_sources):
-        source = CfSource.from_config(raw, index)
+        source = CfSource.from_config(raw, index, local_root=registry.get("local_root"))
         if isinstance(raw, Mapping) and "copy_local" not in raw:
             source = replace(source, copy_local=default_copy_local)
         sources.append(source)
@@ -475,6 +491,8 @@ def _availability_report(sources: Sequence[CfSource], key: str) -> str:
             available = "(declared, but no years published)"
         else:
             available = _format_years(source.years[key])
+        if not source.active:
+            available += " (inactive: no root configured)"
         lines.append(f"    - [{source.kind}] {source.name}: {available}")
     return "\n".join(lines) if lines else "    (no sources configured)"
 
@@ -493,7 +511,7 @@ def resolve_cf(config: Mapping, technology: str, planning_horizon=None) -> CfRes
     """Resolve a GODEEEP CF request to exactly one source, or raise.
 
     Walks ``godeeep_cf_registry.sources`` in configured order and returns the
-    first source declaring the requested ``(dataset key, year)``. There is no
+    first active source declaring the requested ``(dataset key, year)``. There is no
     fallback after resolution: the winning source must serve that exact file.
 
     Parameters
@@ -528,7 +546,7 @@ def resolve_cf(config: Mapping, technology: str, planning_horizon=None) -> CfRes
     sources = load_sources(config)
 
     for index, source in enumerate(sources):
-        if not source.has(key, year):
+        if not source.active or not source.has(key, year):
             continue
         if source.kind == "local":
             relative = source.layout.format(
@@ -570,13 +588,19 @@ def resolve_cf(config: Mapping, technology: str, planning_horizon=None) -> CfRes
             source_index=index,
         )
 
+    if any(not source.active and source.has(key, year) for source in sources):
+        fix = f"a local source declares this year but has no root: {SITE_CONFIG_HINT}."
+    else:
+        fix = (
+            f"request a year listed above, add the dataset/year to {REGISTRY_KEY}.sources, "
+            "or point a local source at a mirror that holds it."
+        )
     raise CfNotAvailableError(
         f"No configured GODEEEP CF source provides dataset {key!r} for year {year}.\n"
         f"  requested: technology={technology!r} scenario={scenario!r} "
         f"hub_height={spec.wind_height or 'n/a'!r} file={filename!r}\n"
         f"  available years per source:\n{_availability_report(sources, key)}\n"
-        f"  Fix: request a year listed above, add the dataset/year to "
-        f"{REGISTRY_KEY}.sources, or point a local source at a mirror that holds it.",
+        f"  Fix: {fix}",
     )
 
 

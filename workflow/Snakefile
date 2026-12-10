@@ -128,6 +128,13 @@ if os.path.exists("config/config.sector.yaml"):
     configfile: "config/config.sector.yaml"
 
 
+# Machine/site-specific paths (e.g. godeeep_cf_registry.local_root), never
+# scenario settings. Not seeded: copy repo_data/config/config.site.example.yaml.
+if os.path.exists("config/config.site.yaml"):
+
+    configfile: "config/config.site.yaml"
+
+
 # EIA API key. The environment wins over the YAML so the key can stay out of
 # the checkout entirely; config/config.api.yaml remains the fallback. Resolved
 # here, once, because a dozen rules dereference config["api"]["eia"] directly

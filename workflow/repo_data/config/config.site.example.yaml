@@ -1,0 +1,17 @@
+# Site configuration: paths that belong to one machine or cluster, not to a
+# scenario. Copy this file to workflow/config/config.site.yaml (gitignored);
+# workflow/Snakefile loads that copy, when it exists, after the other per-user
+# overlays. Files passed with --configfile still win over it.
+#
+# Keep only machine-specific keys here; scenario settings belong in the
+# config you pass with --configfile.
+
+godeeep_cf_registry:
+  # Root of a local mirror of the compressed GODEEEP capacity-factor files,
+  # laid out as {scenario}/{tech_dir}/{filename}, e.g.
+  #   <local_root>/historical/solar/solar_gen_cf_2019_compressed.nc
+  #   <local_root>/historical/wind_125m/wind_gen_cf_2019_125m_compressed.nc
+  # It activates the `local` source of godeeep_cf_registry in
+  # config.common.yaml (historical 1980-2022, 100 m and 125 m wind). An
+  # optional SHA256SUMS file at the root is used to verify each file.
+  local_root: /path/to/GoDEEEP_Capacity_Factors_compressed

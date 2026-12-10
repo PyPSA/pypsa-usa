@@ -30,6 +30,11 @@ CALIFORNIA_COUNTY_OVERRIDE = [
     "model_topology={topological_boundaries: 'county'}",
 ]
 
+# The California config runs historical weather year 2019, which only a local
+# GODEEEP CF mirror holds. On a real machine its root comes from
+# config/config.site.yaml; a dry run never opens the file, so any path will do.
+LOCAL_MIRROR_OVERRIDE = ["godeeep_cf_registry={local_root: /path/to/godeeep_mirror}"]
+
 
 @pytest.mark.fast
 @pytest.mark.parametrize(
@@ -40,12 +45,12 @@ CALIFORNIA_COUNTY_OVERRIDE = [
         ("repo_data/config/config.tutorial.yaml", "solve_network", ["scenario={sector: E-H}"]),
         ("repo_data/config/config.default.yaml", "cluster_network", []),
         ("repo_data/config/config.test.yaml", "cluster_network", []),
-        ("repo_data/config/config.california.yaml", "cluster_network", []),
-        ("repo_data/config/config.california.yaml", "solve_network", []),
+        ("repo_data/config/config.california.yaml", "cluster_network", LOCAL_MIRROR_OVERRIDE),
+        ("repo_data/config/config.california.yaml", "solve_network", LOCAL_MIRROR_OVERRIDE),
         (
             "repo_data/config/config.california.yaml",
             "cluster_network",
-            CALIFORNIA_COUNTY_OVERRIDE,
+            CALIFORNIA_COUNTY_OVERRIDE + LOCAL_MIRROR_OVERRIDE,
         ),
     ],
     ids=lambda v: "+".join(v) if isinstance(v, list) else v,
@@ -74,6 +79,38 @@ def test_snakemake_dryrun_resolves(configfile, target, overrides):
         f"stderr:\n{result.stderr}\n"
         f"stdout (last 50 lines):\n" + "\n".join(result.stdout.splitlines()[-50:])
     )
+
+
+@pytest.mark.fast
+def test_mirror_only_year_without_local_root_fails_at_parse_time():
+    """Without a local mirror, weather year 2019 must fail early and say how to configure one.
+
+    An empty ``local_root`` is passed explicitly so a developer's own
+    config/config.site.yaml cannot turn this into a pass (``--config`` reads
+    values with YAML's BaseLoader, so ``null`` would arrive as the string "null").
+    """
+    result = subprocess.run(
+        [
+            "snakemake",
+            "-n",
+            "--quiet",
+            "--configfile",
+            "repo_data/config/config.california.yaml",
+            "--until",
+            "cluster_network",
+            "--config",
+            "godeeep_cf_registry={local_root: ''}",
+        ],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    output = result.stdout + result.stderr
+    assert "solar_historical_compressed" in output
+    assert "2019" in output
+    assert "config/config.site.yaml" in output
 
 
 @pytest.mark.fast
