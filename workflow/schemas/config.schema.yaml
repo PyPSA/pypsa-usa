@@ -431,18 +431,26 @@ properties:
     required: [atb, aeo, dollar_year]
     properties:
       dollar_year: {type: integer}
-      regional_multipliers:
+      regional:
         type: object
         additionalProperties: false
         properties:
-          enable: {type: boolean}
-          renewable_interconnection: {type: boolean}
-          renewable_interconnection_reinforcement: {enum: [auto, true, false]}
-          column_to_tech:
-            type: [object, "null"]
-            additionalProperties:
-              type: array
-              items: {type: string}
+          capex_multipliers:
+            type: object
+            additionalProperties: false
+            properties:
+              source: {enum: [reeds_county, eia_state, none]}
+              column_to_tech:
+                type: [object, "null"]
+                additionalProperties:
+                  type: array
+                  items: {type: string}
+          renewable_interconnection_costs:
+            type: object
+            additionalProperties: false
+            properties:
+              enable: {type: boolean}
+              reinforcement_component: {enum: [auto, true, false]}
       atb:
         type: object
         additionalProperties: false

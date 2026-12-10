@@ -388,11 +388,11 @@ def test_shared_config_pins_the_regional_capital_costs_off(shared_name):
     config_dir = Path(__file__).resolve().parents[2] / "workflow" / "repo_data" / "config"
     shared = yaml.safe_load((config_dir / shared_name).read_text())
     develop = yaml.safe_load((config_dir / "config.default.yaml").read_text())
-    assert develop["costs"]["regional_multipliers"]["enable"], "the default no longer needs pinning off"
+    assert develop["costs"]["regional"]["capex_multipliers"]["source"] == "reeds_county", "the default no longer needs pinning"
     update_config(develop, copy.deepcopy(shared))
 
     differences = [
-        d for d in context.config_differences(shared, develop) if str(d["key"]).startswith("costs.regional_multipliers")
+        d for d in context.config_differences(shared, develop) if str(d["key"]).startswith("costs.regional")
     ]
     assert differences == []
-    assert develop["costs"]["regional_multipliers"]["enable"] is False
+    assert develop["costs"]["regional"]["capex_multipliers"] == {"source": "eia_state", "column_to_tech": None}

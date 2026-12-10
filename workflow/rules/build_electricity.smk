@@ -20,6 +20,7 @@ from godeeep_cf_registry import (
     validate_godeeep_cf_config,
 )
 from regional_cost import (
+    regional_cost_config,
     renewable_interconnection_enabled,
     resolve_interconnection_reinforcement,
 )
@@ -288,7 +289,7 @@ def validate_reeds_vre_config(config):
     unknown value and an explicit ``true`` while the interconnection cost is off.
     """
     resolve_interconnection_reinforcement(
-        config["costs"].get("regional_multipliers"),
+        config["costs"],
         config["model_topology"]["topological_boundaries"],
     )
     if config["renewable"]["dataset"] != "reeds":
@@ -312,20 +313,25 @@ validate_reeds_vre_config(config)
 
 def reeds_interconnection_enabled():
     """Whether wind/solar take the ReEDS per-site interconnection cost."""
-    return renewable_interconnection_enabled(
-        config["costs"].get("regional_multipliers")
-    )
+    return renewable_interconnection_enabled(config["costs"])
+
+
+def reg_cap_cost_diff_input():
+    """ReEDS county overnight-capex multiplier table, when ``capex_multipliers.source`` uses it."""
+    if regional_cost_config(config["costs"]).capex_source != "reeds_county":
+        return []
+    return "repo_data/costs/reg_cap_cost_diff_default.csv"
 
 
 def interconnection_reinforcement(w):
-    """Resolved ``renewable_interconnection_reinforcement`` (auto | true | false) as a bool.
+    """Resolved ``reinforcement_component`` (auto | true | false) as a bool.
 
     A param of ``build_renewable_profiles`` and ``add_electricity``: a change of
     ``topological_boundaries`` that flips it reruns them, one that does not leaves
     them alone. False while the interconnection cost is off.
     """
     return resolve_interconnection_reinforcement(
-        config_provider("costs", "regional_multipliers")(w),
+        config_provider("costs")(w),
         config_provider("model_topology", "topological_boundaries")(w),
     )
 
@@ -1134,11 +1140,7 @@ rule add_electricity:
         hydro_breakthrough=DATA + "breakthrough_network/base_grid/hydro.csv",
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         busmap_s=BUSMAPS + "{interconnect}/busmap_s{simpl}.csv",
-        reg_cap_cost_diff=(
-            "repo_data/costs/reg_cap_cost_diff_default.csv"
-            if config["costs"].get("regional_multipliers", {}).get("enable", False)
-            else []
-        ),
+        reg_cap_cost_diff=reg_cap_cost_diff_input(),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
         pudl_fuel_costs=PRICES + "{interconnect}/pudl_fuel_costs.csv",
         specs_egs=(
@@ -1378,11 +1380,7 @@ rule add_extra_components:
             else []
         ),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
-        reg_cap_cost_diff=(
-            "repo_data/costs/reg_cap_cost_diff_default.csv"
-            if config["costs"].get("regional_multipliers", {}).get("enable", False)
-            else []
-        ),
+        reg_cap_cost_diff=reg_cap_cost_diff_input(),
     params:
         retirement=config["electricity"].get("retirement", "technical"),
         demand_response=config["electricity"].get("demand_response", {}),

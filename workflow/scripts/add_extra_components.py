@@ -1532,11 +1532,12 @@ def main(snakemake) -> None:
         everywhere_carriers,
     )
 
-    # ReEDS county overnight-capex multipliers for new builds (None when disabled,
-    # which leaves every capital cost at its uniform national value)
+    # ReEDS county overnight-capex multipliers for new builds (None unless
+    # capex_multipliers.source is reeds_county, which leaves every capital cost at
+    # its uniform national value)
     bus_multipliers = build_bus_multipliers(
         n,
-        snakemake.params.costs.get("regional_multipliers"),
+        snakemake.params.costs,
         snakemake.input.get("reg_cap_cost_diff"),
         snakemake.input.get("county_shapes"),
     )

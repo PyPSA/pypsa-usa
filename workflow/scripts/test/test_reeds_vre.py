@@ -345,7 +345,17 @@ def test_rule_param_switches_reinforcement_in_load_reeds_sites(tmp_path, flag, e
     assert sites["interconnection_cost"].tolist() == pytest.approx([expected])
 
 
-_ON = {"enable": True, "renewable_interconnection": True}
+def _costs_cfg(enable=True, source="reeds_county", **interconnection) -> dict:
+    """A ``costs:`` config with the interconnection cost on or off; extra keys go into its block."""
+    return {
+        "regional": {
+            "capex_multipliers": {"source": source},
+            "renewable_interconnection_costs": {"enable": enable, **interconnection},
+        },
+    }
+
+
+SOURCES = ["reeds_county", "eia_state", "none"]
 
 
 @pytest.mark.fast
@@ -361,11 +371,15 @@ _ON = {"enable": True, "renewable_interconnection": True}
     ],
 )
 def test_reinforcement_setting_resolves_from_topological_boundaries(setting, boundaries, expected):
-    """``auto`` follows the boundaries; an explicit boolean overrides them; a missing key means ``auto``."""
-    cfg = {**_ON, "renewable_interconnection_reinforcement": setting}
-    assert resolve_interconnection_reinforcement(cfg, boundaries) is expected
-    if setting == "auto":
-        assert resolve_interconnection_reinforcement(_ON, boundaries) is expected
+    """``auto`` follows the boundaries; an explicit boolean overrides them; a missing key means ``auto``.
+
+    The multiplier source plays no part.
+    """
+    for source in SOURCES:
+        cfg = _costs_cfg(source=source, reinforcement_component=setting)
+        assert resolve_interconnection_reinforcement(cfg, boundaries) is expected
+        if setting == "auto":
+            assert resolve_interconnection_reinforcement(_costs_cfg(source=source), boundaries) is expected
 
 
 @pytest.mark.fast
@@ -379,35 +393,29 @@ def test_reinforcement_setting_resolves_from_topological_boundaries(setting, bou
     ],
 )
 def test_unknown_reinforcement_setting_or_boundaries_raise(setting, boundaries, match):
-    cfg = {**_ON, "renewable_interconnection_reinforcement": setting}
+    cfg = _costs_cfg(reinforcement_component=setting)
     with pytest.raises(ValueError, match=match):
         resolve_interconnection_reinforcement(cfg, boundaries)
 
 
 @pytest.mark.fast
-@pytest.mark.parametrize(
-    "off",
-    [
-        {"enable": True, "renewable_interconnection": False},
-        {"enable": False, "renewable_interconnection": True},
-        None,
-    ],
-)
-def test_reinforcement_without_the_interconnection_cost(off):
+@pytest.mark.parametrize("source", SOURCES)
+def test_reinforcement_without_the_interconnection_cost(source):
     """Off resolves to False whatever the boundaries, so topology cannot rebuild profiles; explicit true is rejected."""
     for setting in ("auto", False):
         for boundaries in ("county", "reeds_zone", "state"):
-            cfg = {**(off or {}), "renewable_interconnection_reinforcement": setting}
+            cfg = _costs_cfg(enable=False, source=source, reinforcement_component=setting)
             assert resolve_interconnection_reinforcement(cfg, boundaries) is False
-    assert resolve_interconnection_reinforcement(off, "reeds_zone") is False
-    with pytest.raises(ValueError, match="has no effect"):
+    assert resolve_interconnection_reinforcement(_costs_cfg(enable=False, source=source), "reeds_zone") is False
+    assert resolve_interconnection_reinforcement(None, "reeds_zone") is False
+    with pytest.raises(ValueError, match="reinforcement_component: true has no effect"):
         resolve_interconnection_reinforcement(
-            {**(off or {}), "renewable_interconnection_reinforcement": True},
+            _costs_cfg(enable=False, source=source, reinforcement_component=True),
             "reeds_zone",
         )
     with pytest.raises(ValueError, match="must be 'auto', true or false"):
         resolve_interconnection_reinforcement(
-            {**(off or {}), "renewable_interconnection_reinforcement": "yes"},
+            _costs_cfg(enable=False, source=source, reinforcement_component="yes"),
             "reeds_zone",
         )
 
@@ -488,10 +496,11 @@ def test_share_defaults_to_the_whole_capacity():
 
 
 @pytest.mark.fast
-def test_enable_switch_needs_both_keys():
-    assert renewable_interconnection_enabled({"enable": True, "renewable_interconnection": True})
-    assert not renewable_interconnection_enabled({"enable": False, "renewable_interconnection": True})
-    assert not renewable_interconnection_enabled({"enable": True})
+@pytest.mark.parametrize("source", SOURCES)
+def test_enable_switch_does_not_depend_on_the_multiplier_source(source):
+    assert renewable_interconnection_enabled(_costs_cfg(source=source))
+    assert not renewable_interconnection_enabled(_costs_cfg(enable=False, source=source))
+    assert not renewable_interconnection_enabled({"regional": {"capex_multipliers": {"source": source}}})
     assert not renewable_interconnection_enabled(None)
 
 

@@ -96,7 +96,7 @@ REEDS_INTERCONNECTION_COST_FIELDS = {
 #: interconnection and a load centre. It stands in for transmission a zonal
 #: model cannot see; ReEDS drops it at county resolution, where that
 #: transmission is an explicit investment. Added to the fields above where
-#: ``costs: regional_multipliers: renewable_interconnection_reinforcement``
+#: ``costs: regional: renewable_interconnection_costs: reinforcement_component``
 #: resolves to true (``regional_cost.resolve_interconnection_reinforcement``).
 REEDS_INTERCONNECTION_REINFORCEMENT_FIELD = "cost_reinforcement_usd_per_mw"
 

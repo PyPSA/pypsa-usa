@@ -8,6 +8,7 @@ from snakemake.remote.HTTP import RemoteProvider as HTTPRemoteProvider
 HTTP = HTTPRemoteProvider()
 
 import os
+import sys
 from os.path import normpath
 from itertools import chain
 from pathlib import Path
@@ -134,6 +135,17 @@ if os.path.exists("config/config.sector.yaml"):
 # at parse time (below, via the include: statements).
 config.setdefault("api", {})
 config["api"]["eia"] = os.environ.get("EIA_API_KEY") or config["api"].get("eia")
+
+
+# costs.regional_multipliers became costs.regional. Say where each key went
+# before the schema answers a config that still has it with a bare "additional
+# properties" error. Also rejects an unknown capex_multipliers.source.
+sys.path.insert(
+    0, os.path.dirname(workflow.source_path("scripts/regional_cost.py"))
+)
+from regional_cost import regional_cost_config
+
+regional_cost_config(config.get("costs"))
 
 
 # Validate the fully merged config. Catches typo'd keys inside the closed

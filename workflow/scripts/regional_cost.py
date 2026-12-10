@@ -39,23 +39,32 @@ Component overnight-capex multipliers (region)
 ``reg_cap_cost_diff_default.csv`` is indexed by county (``p`` + 5-digit FIPS) with
 ``|``-delimited technology-group columns whose values are relative differences
 centred on 0 (ReEDS applies them as ``1 + x``). They scale the **overnight** capex
-only -- never FOM/VOM -- and are dimensionless. The group -> pypsa-carrier mapping
-comes from config ``costs: regional_multipliers: column_to_tech``. Buses are mapped
-to counties geographically (point in polygon, nearest polygon as fallback), because
-clustered buses no longer carry a reliable ``county``.
+only -- never FOM/VOM -- and are dimensionless. They are used with ``costs:
+regional: capex_multipliers: source: reeds_county``, and the group -> pypsa-carrier
+mapping comes from ``column_to_tech`` beside it. Buses are mapped to counties
+geographically (point in polygon, nearest polygon as fallback), because clustered
+buses no longer carry a reliable ``county``. Carriers the mapping leaves out, and
+every carrier under ``source: eia_state``, take the EIA state multiplier of
+``constants.CAPEX_LOCATIONAL_MULTIPLIER`` in ``add_electricity``; ``source: none``
+applies neither.
 
 Wind and solar interconnection cost (site)
 ------------------------------------------
 ``reg_cap_cost_diff`` has no wind or UPV column. Wind and solar instead get the
 ReEDS per-site interconnection cost (spur line + point of interconnection, plus
 the export cable offshore; network reinforcement where
-``resolve_interconnection_reinforcement`` says so), capacity-weighted per bus in ``build_renewable_profiles``
-and stored in the profile as ``constants.RENEWABLE_INTERCONNECTION_COL``. It replaces
+``resolve_interconnection_reinforcement`` says so), capacity-weighted per bus in
+``build_renewable_profiles`` and stored in the profile as ``constants.RENEWABLE_INTERCONNECTION_COL``. It replaces
 the ATB's uniform ``capex_grid_connection_per_kw``, which ``annualized_capex_fom``
 already holds, so the generic connection cost is not counted twice. It is switched
-on with ``costs: regional_multipliers: renewable_interconnection`` and works with
-every ``renewable.dataset``. A carrier priced this way does not also take the EIA
-state locational multiplier.
+on with ``costs: regional: renewable_interconnection_costs: enable`` and works with
+every ``renewable.dataset`` and every ``capex_multipliers: source``. A carrier
+priced this way does not also take the EIA state locational multiplier.
+
+Config
+------
+:func:`regional_cost_config` is the one reader of the ``costs: regional`` block;
+the functions here take the ``costs:`` config and go through it.
 
 Clustering
 ----------
@@ -523,23 +532,83 @@ def bus_multiplier_table(buses: pd.DataFrame, county_table: pd.DataFrame, county
     return table
 
 
-def build_bus_multipliers(n, cfg: dict | None, reg_cap_cost_diff_fn: str | None, county_shapes_fn: str | None):
-    """Bus multiplier table for the AC buses of ``n``, or ``None`` when disabled.
+#: ``costs: regional: capex_multipliers: source`` values. ``reeds_county``: ReEDS
+#: county multipliers for the carriers of ``column_to_tech``, EIA state multipliers
+#: for the rest; ``eia_state``: EIA state multipliers only; ``none``: neither.
+CAPEX_MULTIPLIER_SOURCES = ("reeds_county", "eia_state", "none")
 
-    Also ``None`` when ``column_to_tech`` maps no carrier, which is how the ReEDS
-    wind/solar interconnection cost is used without the county multipliers.
+#: Keys of the removed ``costs: regional_multipliers`` block -> their place under ``costs:``.
+LEGACY_REGIONAL_KEYS = {
+    "enable": "regional.capex_multipliers.source (true -> reeds_county, false -> eia_state)",
+    "column_to_tech": "regional.capex_multipliers.column_to_tech",
+    "renewable_interconnection": "regional.renewable_interconnection_costs.enable",
+    "renewable_interconnection_reinforcement": "regional.renewable_interconnection_costs.reinforcement_component",
+}
+
+
+@dataclass(frozen=True)
+class RegionalCostConfig:
+    """The ``costs: regional`` block, flattened."""
+
+    capex_source: str
+    column_to_tech: dict | None
+    interconnection: bool
+    reinforcement: object  # "auto" | True | False; resolve_interconnection_reinforcement checks it
+
+
+def regional_cost_config(costs_cfg: dict | None) -> RegionalCostConfig:
+    """Read ``costs: regional`` out of the ``costs:`` config.
+
+    A missing key takes the value that changes nothing: EIA state multipliers only
+    (what the model did before the ReEDS tables), no interconnection cost,
+    reinforcement ``auto``. The removed ``costs: regional_multipliers`` block raises
+    with the new place of each of its keys.
     """
-    cfg = cfg or {}
-    if not cfg.get("enable", False):
+    costs_cfg = costs_cfg or {}
+    if "regional_multipliers" in costs_cfg:
+        moved = "\n".join(
+            f"  costs.regional_multipliers.{old} -> costs.{new}" for old, new in LEGACY_REGIONAL_KEYS.items()
+        )
+        raise ValueError(
+            "costs.regional_multipliers was replaced by costs.regional. Move its keys:\n"
+            f"{moved}\n"
+            "The interconnection cost no longer needs the county multipliers (see the release notes).",
+        )
+    regional = costs_cfg.get("regional") or {}
+    multipliers = regional.get("capex_multipliers") or {}
+    interconnection = regional.get("renewable_interconnection_costs") or {}
+    source = multipliers.get("source", "eia_state")
+    if source not in CAPEX_MULTIPLIER_SOURCES:
+        raise ValueError(
+            f"costs.regional.capex_multipliers.source must be one of {list(CAPEX_MULTIPLIER_SOURCES)}; "
+            f"received {source!r}.",
+        )
+    return RegionalCostConfig(
+        capex_source=source,
+        column_to_tech=multipliers.get("column_to_tech"),
+        interconnection=bool(interconnection.get("enable", False)),
+        reinforcement=interconnection.get("reinforcement_component", "auto"),
+    )
+
+
+def build_bus_multipliers(n, costs_cfg: dict | None, reg_cap_cost_diff_fn: str | None, county_shapes_fn: str | None):
+    """ReEDS county multiplier table for the AC buses of ``n``, or ``None`` without one.
+
+    ``None`` unless ``capex_multipliers.source`` is ``reeds_county``, and also when
+    ``column_to_tech`` maps no carrier.
+    """
+    cfg = regional_cost_config(costs_cfg)
+    if cfg.capex_source != "reeds_county":
         return None
-    if not cfg.get("column_to_tech"):
-        logger.info("costs.regional_multipliers.column_to_tech is empty; no county overnight-capex multipliers.")
+    if not cfg.column_to_tech:
+        logger.info("costs.regional.capex_multipliers.column_to_tech is empty; no county overnight-capex multipliers.")
         return None
     if not reg_cap_cost_diff_fn or not county_shapes_fn:
         raise ValueError(
-            "costs.regional_multipliers.enable is true but the reg_cap_cost_diff or county_shapes input is missing.",
+            "costs.regional.capex_multipliers.source is reeds_county but the reg_cap_cost_diff or county_shapes "
+            "input is missing.",
         )
-    county_table = county_multiplier_table(load_reg_cap_cost_diff(reg_cap_cost_diff_fn), cfg.get("column_to_tech"))
+    county_table = county_multiplier_table(load_reg_cap_cost_diff(reg_cap_cost_diff_fn), cfg.column_to_tech)
     ac_buses = n.buses[n.buses.carrier == "AC"] if "carrier" in n.buses.columns else n.buses
     return bus_multiplier_table(ac_buses, county_table, county_shapes_fn)
 
@@ -607,10 +676,9 @@ def regional_capital_cost(costs: pd.DataFrame, carrier: str, buses, bus_multipli
     return overnight_delta_capital_cost(base, overnight, carrier_capital_charge_rate(costs, carrier), multiplier)
 
 
-def renewable_interconnection_enabled(cfg: dict | None) -> bool:
-    """True when ``costs: regional_multipliers`` switches the ReEDS wind/solar interconnection cost on."""
-    cfg = cfg or {}
-    return bool(cfg.get("enable", False) and cfg.get("renewable_interconnection", False))
+def renewable_interconnection_enabled(costs_cfg: dict | None) -> bool:
+    """True when ``costs: regional: renewable_interconnection_costs: enable`` is on."""
+    return regional_cost_config(costs_cfg).interconnection
 
 
 #: ``model_topology: topological_boundaries`` -> whether ``auto`` adds ReEDS's
@@ -620,27 +688,27 @@ def renewable_interconnection_enabled(cfg: dict | None) -> bool:
 REINFORCEMENT_BY_BOUNDARY = {"county": False, "reeds_zone": True, "state": True}
 
 
-def resolve_interconnection_reinforcement(cfg: dict | None, topological_boundaries: str) -> bool:
+def resolve_interconnection_reinforcement(costs_cfg: dict | None, topological_boundaries: str) -> bool:
     """Whether the ReEDS wind/solar interconnection cost includes network reinforcement.
 
-    Resolves ``costs: regional_multipliers: renewable_interconnection_reinforcement``
+    Resolves ``costs: regional: renewable_interconnection_costs: reinforcement_component``
     (``auto``, ``true`` or ``false``); ``auto`` follows
     :data:`REINFORCEMENT_BY_BOUNDARY`. Always False while the interconnection cost
     itself is off, where an explicit ``true`` would do nothing and is rejected.
     """
-    cfg = cfg or {}
-    setting = cfg.get("renewable_interconnection_reinforcement", "auto")
+    cfg = regional_cost_config(costs_cfg)
+    setting = cfg.reinforcement
     if not (isinstance(setting, bool) or setting == "auto"):
         raise ValueError(
-            "costs.regional_multipliers.renewable_interconnection_reinforcement must be "
+            "costs.regional.renewable_interconnection_costs.reinforcement_component must be "
             f"'auto', true or false; received {setting!r}.",
         )
-    if not renewable_interconnection_enabled(cfg):
+    if not cfg.interconnection:
         if setting is True:
             raise ValueError(
-                "costs.regional_multipliers.renewable_interconnection_reinforcement: true has no effect "
-                "unless regional_multipliers.enable and renewable_interconnection are both true. "
-                "Turn those on, or set it to 'auto' or false.",
+                "costs.regional.renewable_interconnection_costs.reinforcement_component: true has no effect "
+                "while renewable_interconnection_costs.enable is false. "
+                "Turn that on, or set reinforcement_component to 'auto' or false.",
             )
         return False
     if setting != "auto":
@@ -648,7 +716,7 @@ def resolve_interconnection_reinforcement(cfg: dict | None, topological_boundari
     if topological_boundaries not in REINFORCEMENT_BY_BOUNDARY:
         raise ValueError(
             f"model_topology.topological_boundaries must be one of {list(REINFORCEMENT_BY_BOUNDARY)} to resolve "
-            f"renewable_interconnection_reinforcement: auto; received {topological_boundaries!r}.",
+            f"reinforcement_component: auto; received {topological_boundaries!r}.",
         )
     return REINFORCEMENT_BY_BOUNDARY[topological_boundaries]
 
@@ -669,7 +737,7 @@ def check_profile_reinforcement(attrs: dict, include_reinforcement: bool, profil
         raise ValueError(
             f"{profile} holds a ReEDS interconnection cost that {wording[in_profile]} network reinforcement, "
             f"but this run {wording[wanted]} it "
-            "(costs.regional_multipliers.renewable_interconnection_reinforcement). The profile is stale: "
+            "(costs.regional.renewable_interconnection_costs.reinforcement_component). The profile is stale: "
             "rerun build_renewable_profiles (snakemake -R build_renewable_profiles, or delete the file).",
         )
 

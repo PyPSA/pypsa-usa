@@ -3,7 +3,7 @@
 Wind and solar resource from the NREL ReEDS supply curves.
 
 ``renewable.dataset: reeds`` builds the per-bus capacity-factor profiles from the
-ReEDS hourly CF tables, and ``costs.regional_multipliers.renewable_interconnection``
+ReEDS hourly CF tables, and ``costs.regional.renewable_interconnection_costs.enable``
 takes the per-bus interconnection cost from the ReEDS interconnection tables. Both
 start from the same supply-curve sites, so both are built here.
 
