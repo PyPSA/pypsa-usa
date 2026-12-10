@@ -29,7 +29,8 @@ rule plot_network_maps:
             for fig in FIGURES_MAPS
         },
     log:
-        LOGS + "plot_figures/{interconnect}_{simpl}_{clusters}_l{ll}_{opts}_{sector}_maps.log",
+        LOGS
+        + "plot_figures/{interconnect}_{simpl}_{clusters}_l{ll}_{opts}_{sector}_maps.log",
     threads: 1
     resources:
         mem_mb=14000,
@@ -80,7 +81,8 @@ rule export_statistics:
         global_constraints=RESULTS
         + "{interconnect}/figures/s{simpl}_cluster_{clusters}/l{ll}_{opts}_{sector}/statistics/global_constraints.csv",
     log:
-        LOGS + "plot_figures/{interconnect}_{simpl}_{clusters}_l{ll}_{opts}_{sector}_export_statistics.log",
+        LOGS
+        + "plot_figures/{interconnect}_{simpl}_{clusters}_l{ll}_{opts}_{sector}_export_statistics.log",
     threads: 1
     resources:
         mem_mb=20000,
@@ -133,7 +135,8 @@ rule plot_statistics:
             for fig in FIGURES_SYSTEM
         },
     log:
-        LOGS + "plot_figures/{interconnect}_{simpl}_{clusters}_l{ll}_{opts}_{sector}_statistics.log",
+        LOGS
+        + "plot_figures/{interconnect}_{simpl}_{clusters}_l{ll}_{opts}_{sector}_statistics.log",
     threads: 1
     resources:
         mem_mb=20000,
