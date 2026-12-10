@@ -450,6 +450,7 @@ properties:
           model_case: {enum: ["R&D", "R&D + TC", "Exp", "Exp + TC"]}
           scenario: {enum: ["Advanced", "Conservative", "Moderate"]}
           overrides: {type: [object, "null"]}
+          onwind_class: {type: [string, "null"]}
       aeo:
         type: object
         additionalProperties: false
