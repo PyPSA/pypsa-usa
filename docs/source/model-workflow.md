@@ -65,12 +65,16 @@ resources and demand.
 |------|--------|-------------|
 | `aggregate_to_substations` | `aggregate_to_substations.py` | `resources/networks/elec_b.nc`, `resources/busmaps/busmap_b.csv` |
 | `cluster_resources` | `cluster_simpl.py` | `resources/networks/elec_s{simpl}.nc`, `resources/geospatial/regions_*_s{simpl}.geojson`, `resources/busmaps/busmap_s{simpl}.csv` |
+| `build_substation_resource_potential` (if `weighting_strategy: resource`) | `build_substation_resource_potential.py` | `resources/geospatial/substation_resource/{scenario}{year}_table.csv`, `_cf_{resolution}.parquet`, `_adjacency_{connectivity}.csv` |
 
 `aggregate_to_substations` is a pure topology reduction: nodal buses collapse onto
 their substations, preserving electrical connectivity. `cluster_resources` then runs
 kmeans (or modularity) clustering to the `{simpl}` resolution, honoring the
 `model_topology: topological_boundaries` setting so clusters never straddle county,
-state, or REeDS-zone lines. Its outputs — the clustered network, the
+state, or REeDS-zone lines. With `weighting_strategy: resource` it instead groups
+substations by renewable resource quality, from the per-substation potential and
+capacity-factor profiles of `build_substation_resource_potential` (see
+{ref}`simpl-resource-regions`). Its outputs — the clustered network, the
 matching cluster regions, and the busmap — define the spatial frame everything below
 is built in. (In configuration, this stage's options live under
 `clustering: simplify_network:`, a historical name kept for compatibility.)

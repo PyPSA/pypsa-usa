@@ -123,6 +123,57 @@ scenario:
 
 This setup, using an `m` after the `clusters` wildcard, results in a model with 10 transmission nodes and 100 distinct renewable resource zones, allowing for more granular modeling of renewable resource distribution while keeping the transmission network simplified: only conventional generators are aggregated to the 10 transmission zones, while renewable resources remain at the 100 `simpl` zones. If you use a `c` after the `clusters` wildcard, the reverse applies — conventional resources from the `simpl` step will not be clustered, while all other resources are. If you input an `a` after the `clusters` wildcard, no resources will be clustered beyond the `simpl` level.
 
+(simpl-resource-regions)=
+### Resource-quality `{simpl}` regions
+
+By default the `{simpl}` regions come from a k-means clustering of the substations weighted by
+population (`clustering: simplify_network: weighting_strategy: demand-capacity` or
+`population`; before loads are attached both mean `load_weight`). The regions therefore
+follow where people live: a sparsely populated area with very different wind or solar
+resource can end up inside one large region, and its renewable generators are averaged
+over very different capacity factors.
+
+Setting `weighting_strategy: resource` groups substations by the similarity of their
+renewable resource instead:
+
+```yaml
+clustering:
+  simplify_network:
+    weighting_strategy: resource
+```
+
+1. **Weight.** For each clustering carrier (every entry of `electricity: renewable_carriers`
+   except `hydro`) the potential energy of a substation is its NREL `p_nom_max` times its
+   mean capacity factor times the hours of a year, normalised to the footprint total.
+   Onshore carriers weigh equally; the offshore carriers (`offwind`, `offwind_floating`)
+   together get `offshore_share` (default 0.1). The weight of a substation blends this
+   resource weight with population: `resource_share` (default 0.8) of the resource weight
+   plus the rest of its population share.
+2. **Allocation.** The `{simpl}` regions are allocated to the `(country, sub_network)`
+   groups in proportion to the summed weight (the exact integer allocation, at least one
+   region per group). `focus_weights` apply as for the population clustering.
+3. **Partition.** Within each group, Ward hierarchical clustering on the substations'
+   standardised daily capacity-factor profiles (one block per carrier), constrained so
+   that a region only joins substations whose Voronoi polygons touch (buffered by
+   `polygon_buffer_m`). Regions stay contiguous, and a substation with no polygon
+   neighbour is linked through its grid lines.
+
+The capacity factors are those of the GODEEEP file the run already uses for its renewable
+profiles (the scenario of `renewable_scenarios`, the year of `renewable_weather_years` for
+`historical` or the first planning horizon for a climate scenario), so the option needs no
+extra download. To fix the regions to one historical weather year whatever the run's
+weather year, set `resource_weighting: base_weather_year`; that year must be served by a
+`godeeep_cf_registry` source (Zenodo publishes 2012 only; other historical years need a
+local mirror). The option needs `renewable: dataset: godeeep` and `renewable_land_access`;
+the rule `build_substation_resource_potential` computes the per-substation table, the
+capacity-factor profiles and the adjacency, and every check runs when the workflow is
+parsed. `partition: kmeans` (weighted k-means on position plus annual capacity factor),
+`cf_resolution: hourly` and `connectivity: grid` are alternatives for experiments. The
+default stays the population clustering, so results do not change unless you opt in.
+
+`workflow/scripts/plot_simpl_resource_regions.py` compares the busmaps of two runs (for
+example the default and `resource`) on maps and per-region capacity-factor statistics.
+
 ## Configuring Transmission Resolution
 
 ### Transmission Network Selection

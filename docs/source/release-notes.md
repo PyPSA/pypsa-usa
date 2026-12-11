@@ -22,6 +22,20 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### New features
+
+- **Resource-quality `{simpl}` regions** (`clustering: simplify_network:
+  weighting_strategy: resource`, opt-in). Substations are grouped by the
+  similarity of their renewable resource instead of by population: regions are
+  allocated to each zone by renewable potential energy blended with population
+  (`resource_weighting: resource_share`, `offshore_share`) and placed by Ward
+  hierarchical clustering on daily capacity-factor profiles, contiguous over
+  the substation polygons. The profiles come from the GODEEEP file the run
+  already uses, or from a pinned historical `base_weather_year`. New rule
+  `build_substation_resource_potential`; comparison figures from
+  `scripts/plot_simpl_resource_regions.py`. The default stays the population
+  k-means, so default results do not change. See {ref}`simpl-resource-regions`.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
