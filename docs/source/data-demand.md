@@ -335,7 +335,9 @@ computed:
 
 Either way, a bus's allocation factor is its share of the summed weight in its state or
 balancing area (state-level factors, `LAF_state`, are precomputed in `build_base_network` so
-that states split across interconnects are handled consistently). These weights are summed as
+that states split across interconnects are handled consistently; balancing-area factors,
+`LAF_ba`, are precomputed the same way on the national bus set, so a balancing area that the
+model footprint cuts brings in only the share of its EIA demand that lies inside). These weights are summed as
 the network is aggregated to substations and clustered to `{simpl}` resolution, so demand is
 allocated at the same resolution the rest of the model is built at: `add_demand` reads
 `elec_s{simpl}.nc` and writes `elec_s{simpl}_dem.nc` before generators are attached in

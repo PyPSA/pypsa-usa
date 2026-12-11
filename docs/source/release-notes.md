@@ -22,6 +22,20 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### Correctness fixes
+
+These change results for the runs they affect.
+
+- **A balancing area cut by the model footprint brings in only its share of EIA demand**
+  (`electricity: demand: profile: eia`). Each balancing area's demand was spread over its
+  buses inside the footprint, so a footprint holding a small part of an area (PACW and WALC
+  in a California run) received all of that area's demand. `build_base_network` now sets a
+  per-bus `LAF_ba`, the bus's share of its balancing area's load weight on the national bus
+  set, the same way `LAF_state` is set for states, and `build_demand` weights by it. Runs
+  whose footprint holds whole balancing areas are unchanged. A base network built before
+  this release has no `LAF_ba` and keeps the old weights; rebuild `elec_base_network.nc` to
+  pick up the fix.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
