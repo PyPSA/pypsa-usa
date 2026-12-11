@@ -991,4 +991,3 @@ def test_zero_emission_feasibility_check_skips_what_the_cap_allows(multi_period_
     # nothing extendable: the cap is not added, so nothing to check
     n.generators["p_nom_extendable"] = False
     check_zero_emission_feasibility(n, 2040, config)
-
