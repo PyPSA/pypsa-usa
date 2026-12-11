@@ -74,8 +74,9 @@ rows and so take 53 y and 55 y.
 
 - **Data:** EIA-860 through PUDL, table `out_eia__yearly_generators`, the latest
   report of each generator (`plant_id_eia`, `generator_id`), restricted to the
-  four natural-gas technologies below. The current table uses report year 2024
-  (`pudl.sqlite` dated 2025-02-11).
+  four natural-gas technologies below. The checked-in table was computed from
+  a PUDL `pudl.sqlite` dated 2025-02-11, EIA-860 report year 2024 (see
+  [Data vintage](#data-vintage)).
 - **Survival curve:** for each age `a`, only units old enough to have reached
   it are eligible (operating year <= last report year - `a`). `S(a)` is the
   share of eligible capacity (MW) that had not retired before age `a`. Ages with
@@ -102,7 +103,7 @@ engines and 49 y for steam turbines, far below what the survival curves show.
 
 Unit counts and capacities are in `eia_unit_lifetimes.csv`.
 
-**Decision (2026-10-02):** use the US medians, per EIA technology, for
+**Decision:** use the US medians, per EIA technology, for
 existing units, and the same values as the cost-table lifetime of new builds
 of the carrier (OCGT 53 y, CCGT 55 y). Existing OCGT units whose EIA technology
 is not in the table take the cost-table OCGT lifetime, 53 y.
@@ -117,6 +118,25 @@ Capacity-weighted survival of gas units in the US and in California
 retirement rules. The figure predates the decision: its "model lifetime 55 y"
 line is the value in force before it.
 :::
+
+### Data vintage
+
+The table is a recorded decision, not a workflow output: no rule regenerates
+it, so a newer PUDL release changes the model only when the table is rewritten
+by hand. Run on PUDL `v2026.10.0`, the release `pudl_path` points to, the
+command in [Regenerating the table](#regenerating-the-table) gives different
+medians, because one more report year moves the older cohorts:
+
+| EIA technology | lifetime in the table (y), report year 2024 | rule applied to PUDL `v2026.10.0` (y) |
+|---|---|---|
+| Natural Gas Fired Combined Cycle | 55 (median not reached) | 68 |
+| Natural Gas Fired Combustion Turbine | 53 | 54 |
+| Natural Gas Steam Turbine | 64 | 62 |
+| Natural Gas Internal Combustion Engine | 55 (median not reached) | 55 (median not reached) |
+
+In that release 88 % of eligible combined-cycle capacity is still operating at
+55 y, and the curve first reaches 50 % at 68 y. The checked-in values are kept
+until a decision to adopt the newer ones.
 
 ### Caveats
 
@@ -148,7 +168,8 @@ line is the value in force before it.
 
 `eia_unit_survival.py` is a command-line script, not a snakemake rule. From
 `workflow/`, with `--pudl` the PUDL parquet prefix of `pudl_path` (or a
-`pudl.sqlite` file):
+`pudl.sqlite` file). On `v2026.10.0` it writes the values of the right-hand
+column in [Data vintage](#data-vintage), not the checked-in ones:
 
 ```bash
 python scripts/eia_unit_survival.py \
