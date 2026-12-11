@@ -495,9 +495,26 @@ properties:
         type: object
         additionalProperties: false
         properties:
-          weighting_strategy: {enum: [population, demand-capacity]}
+          weighting_strategy: {enum: [population, demand-capacity, resource]}
           algorithm: {enum: [kmeans, modularity]}
           feature: {type: string}
+          resource_weighting:
+            description: >
+              Resource-quality simpl clustering, read only when weighting_strategy
+              is resource. The carriers are derived (electricity.renewable_carriers
+              minus hydro); cross-key checks run at parse time in
+              scripts/simpl_weighting_config.py.
+            type: object
+            additionalProperties: false
+            properties:
+              base_weather_year: {type: [integer, "null"]}
+              resource_share: {type: number, minimum: 0, maximum: 1}
+              offshore_share: {type: number, minimum: 0, exclusiveMaximum: 1}
+              partition: {enum: [hac, kmeans]}
+              cf_resolution: {enum: [daily, hourly]}
+              connectivity: {enum: [polygon, grid]}
+              polygon_buffer_m: {type: number, minimum: 0}
+              cf_feature_km: {type: number, minimum: 0}
       cluster_network:
         type: object
         additionalProperties: false

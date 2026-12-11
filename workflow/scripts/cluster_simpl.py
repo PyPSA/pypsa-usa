@@ -1,22 +1,33 @@
 # BY PyPSA-USA Authors
-"""Optional k-means clustering of the substation-level network to ``{simpl}`` clusters.
+"""Optional clustering of the substation-level network to ``{simpl}`` clusters.
 
 Second stage of the topology-aggregation pipeline. Consumes the substation-level
 topology produced by :mod:`aggregate_to_substations` (buses, lines, links only —
 no loads, generators, or storage attached) and either:
 
 - When ``{simpl}`` is empty: pass-through the substation-level network and regions.
-- When ``{simpl}=N``: k-means cluster to N buses using ``n.buses.load_weight`` as the static
-  per-bus weight (i.e. ``weighting_strategy=population``), then dissolve the
-  substation Voronoi cells accordingly.
+- When ``{simpl}=county``: one bus per county (county FIPS busmap).
+- When ``{simpl}=N`` and ``simplify_network.weighting_strategy`` is ``population``
+  or ``demand-capacity``: k-means cluster to N buses using ``n.buses.load_weight``
+  as the static per-bus weight (i.e. ``weighting_strategy=population``), then
+  dissolve the substation Voronoi cells accordingly.
+- When ``{simpl}=N`` and ``weighting_strategy`` is ``resource``: allocate the N
+  regions to the ``(country, sub_network)`` groups by a blend of renewable
+  potential energy (every profiled renewable carrier, offshore carriers sharing
+  ``resource_weighting.offshore_share``) and population, then partition each
+  group by Ward HAC on the substations' CF profiles under a
+  substation-polygon contiguity constraint (or by resource k-means). Inputs come
+  from rule ``build_substation_resource_potential``; see
+  :mod:`resource_clustering`. For ``county`` and ``""`` the resource strategy is
+  a logged no-op.
 
-Because the input network has no time-varying data attached, this script always
-uses the ``population`` weighting branch regardless of the configured
-``simplify_network.weighting_strategy``. Demand-capacity weighting requires loads
-to be attached, which only happens at the downstream ``cluster_network`` step.
+Because the input network has no time-varying data attached, the k-means path
+always uses the ``population`` weighting branch for ``population`` and
+``demand-capacity``. Demand-capacity weighting requires loads to be attached,
+which only happens at the downstream ``cluster_network`` step.
 
-HAC clustering is no longer supported; ``cluster_network.busmap_for_n_clusters``
-will raise if selected.
+HAC on bus coordinates is no longer supported; ``cluster_network.busmap_for_n_clusters``
+will raise if ``algorithm: hac`` is selected (the resource path's Ward HAC is separate).
 """
 
 import logging
@@ -25,7 +36,19 @@ import geopandas as gpd
 import pandas as pd
 import pypsa
 from _helpers import configure_logging, log_network_schema, plot_geojson, update_p_nom_max
-from cluster_network import cluster_regions, clustering_for_n_clusters
+from cluster_network import apply_focus_weights, cluster_regions, clustering_for_n_clusters, normed
+from resource_clustering import (
+    adjacency_matrix,
+    allocate_regions,
+    busmap_by_hac,
+    busmap_by_kmeans_groups,
+    cf_steps_from_long,
+    hac_features,
+    kmeans_features,
+    resource_bus_weights,
+    sorted_ids,
+)
+from simpl_weighting_config import RESOURCE_WEIGHTING_DEFAULTS
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +111,103 @@ def build_county_busmap(n: "pypsa.Network") -> "pd.Series":
     return busmap.rename("busmap")
 
 
+def build_resource_busmap(
+    n: "pypsa.Network",
+    table: "pd.DataFrame",
+    cf_long: "pd.DataFrame",
+    edges: "pd.DataFrame",
+    resource_weighting: dict,
+    carriers: list[str],
+    n_clusters: int,
+    focus_weights: dict | None = None,
+) -> "pd.Series":
+    """Resource-quality busmap sub_id -> ``f"{country}{sub_network} {i}"``.
+
+    ``table``, ``cf_long`` and ``edges`` are the outputs of rule
+    ``build_substation_resource_potential`` for the same ``elec_b``. Steps:
+    topology; per-substation weight; factors per ``(country, sub_network)``;
+    ``apply_focus_weights``; exact integer allocation; HAC or k-means per group.
+    """
+    rw = {**RESOURCE_WEIGHTING_DEFAULTS, **(resource_weighting or {})}
+    n.determine_network_topology()
+    buses = n.buses.copy()
+    buses.index = buses.index.astype(str)
+    ids = sorted_ids(buses.index)
+
+    table = table.copy()
+    table.index = table.index.astype(str)
+    if set(table.index) != set(ids):
+        raise ValueError(
+            "substation resource table does not match the network buses "
+            f"({len(table.index.difference(ids))} extra, {len(ids.difference(table.index))} missing); "
+            "it was built for another elec_b.",
+        )
+    table = table.loc[ids]
+    for col in ("country", "sub_network"):
+        if not (table[col].astype(str) == buses.loc[ids, col].astype(str)).all():
+            raise ValueError(f"substation resource table column {col!r} disagrees with the network; stale table.")
+    # The rule's output names carry the CF file, resolution and connectivity but
+    # not the carrier set, so a table built for other carriers must fail loudly here.
+    have = set(cf_long["carrier"].astype(str).unique())
+    missing = [c for c in carriers if f"share_{c}" not in table.columns or c not in have]
+    if missing:
+        raise ValueError(
+            f"substation resource outputs lack carriers {missing}; they were built for another "
+            "electricity.renewable_carriers. Rerun rule build_substation_resource_potential (-R).",
+        )
+
+    w = resource_bus_weights(
+        table,
+        table["load_weight"],
+        carriers,
+        float(rw["resource_share"]),
+        float(rw["offshore_share"]),
+    )
+    keys = [buses.loc[ids, "country"].astype(str).to_numpy(), buses.loc[ids, "sub_network"].astype(str).to_numpy()]
+    factors = w.groupby(keys).sum()
+    factors.index.names = ["country", "sub_network"]
+    factors = factors.pipe(normed)
+    if focus_weights:
+        factors = apply_focus_weights(factors, focus_weights)
+    upper = buses.groupby([buses["country"].astype(str), buses["sub_network"].astype(str)]).size()
+    upper.index.names = ["country", "sub_network"]
+    alloc = allocate_regions(factors, n_clusters, upper)
+
+    prefix = pd.Series(
+        [c + s for c, s in alloc.index],
+        index=alloc.index,
+    )
+    if prefix.duplicated().any():
+        raise ValueError(f"(country, sub_network) label prefixes collide: {prefix[prefix.duplicated()].tolist()}")
+    n_per_group = pd.Series(alloc.to_numpy(), index=prefix.to_numpy())
+    groups = pd.Series(
+        (buses.loc[ids, "country"].astype(str) + buses.loc[ids, "sub_network"].astype(str)).to_numpy(),
+        index=ids,
+    )
+    logger.info(
+        "Resource simpl allocation of %d regions over %d groups (partition %s): %s",
+        n_clusters,
+        len(alloc),
+        rw["partition"],
+        n_per_group[n_per_group > 1].to_dict(),
+    )
+
+    if rw["partition"] == "hac":
+        features = hac_features(cf_steps_from_long(cf_long, carriers), ids)
+        busmap = busmap_by_hac(features, ids, groups, n_per_group, adjacency_matrix(edges, ids))
+    elif rw["partition"] == "kmeans":
+        features = kmeans_features(table, carriers, float(rw["cf_feature_km"]))
+        busmap = busmap_by_kmeans_groups(features, w, groups, n_per_group)
+    else:
+        raise ValueError(f"resource_weighting.partition must be 'hac' or 'kmeans', got {rw['partition']!r}")
+
+    if busmap.nunique() != n_clusters:
+        raise AssertionError(f"resource busmap has {busmap.nunique()} regions, expected {n_clusters}")
+    busmap = busmap.reindex(n.buses.index.astype(str))
+    busmap.index = n.buses.index
+    return busmap.rename("busmap")
+
+
 if __name__ == "__main__":
     if "snakemake" not in globals():
         from _helpers import mock_snakemake
@@ -105,11 +225,45 @@ if __name__ == "__main__":
     schema_entry = log_network_schema(n, stage="entry")
 
     simpl_mode = resolve_simpl_mode(snakemake.wildcards.simpl)
-    if simpl_mode in ("kmeans", "county"):
-        configured_strategy = params.simplify_network.get(
-            "weighting_strategy",
-            "population",
+    configured_strategy = params.simplify_network.get(
+        "weighting_strategy",
+        "population",
+    )
+    if configured_strategy == "resource" and simpl_mode != "kmeans":
+        logger.info(
+            "weighting_strategy 'resource' is a no-op for simpl=%r (no partition runs).",
+            snakemake.wildcards.simpl,
         )
+    if simpl_mode == "kmeans" and configured_strategy == "resource":
+        n_clusters = int(snakemake.wildcards.simpl)
+        busmap = build_resource_busmap(
+            n,
+            pd.read_csv(
+                snakemake.input.resource_table,
+                index_col="sub_id",
+                dtype={"sub_id": str, "country": str, "sub_network": str},
+            ),
+            pd.read_parquet(snakemake.input.resource_cf),
+            pd.read_csv(snakemake.input.resource_adjacency, dtype={"sub_a": str, "sub_b": str}),
+            params.simplify_network.get("resource_weighting") or {},
+            list(params.resource_carriers),
+            n_clusters,
+            focus_weights=params.focus_weights or None,
+        )
+        clustering = clustering_for_n_clusters(
+            n,
+            0,
+            custom_busmap=busmap,
+            aggregation_strategies=params.aggregation_strategies,
+            line_length_factor=params.length_factor,
+        )
+        busmap = clustering.busmap
+        n = clustering.n
+        if len(n.buses) != n_clusters:
+            raise AssertionError(f"resource simpl network has {len(n.buses)} buses, expected {n_clusters}")
+
+        cluster_regions((busmap,), snakemake.input, snakemake.output)
+    elif simpl_mode in ("kmeans", "county"):
         if configured_strategy != "population":
             logger.info(
                 "cluster_simpl runs before loads/generators are attached; using "

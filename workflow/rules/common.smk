@@ -12,6 +12,7 @@ path = workflow.source_path("../scripts/_helpers.py")
 # same source-cache dir, or those imports fail under a fresh cache.
 workflow.source_path("../scripts/constants.py")
 workflow.source_path("../scripts/godeeep_cf_registry.py")
+workflow.source_path("../scripts/simpl_weighting_config.py")
 workflow.source_path("../scripts/tax_credits.py")  # imported by _helpers
 sys.path.insert(0, os.path.dirname(path))
 
@@ -23,6 +24,25 @@ from _helpers import (
 from constants import HOURS_PER_YEAR
 from snakemake.logging import logger
 from snakemake.utils import update_config
+from simpl_weighting_config import (
+    resource_cf_year,
+    resource_weighting_enabled,
+    resource_weighting_settings,
+    validate_simpl_resource_weighting,
+)
+
+# Resource-quality simpl clustering (clustering.simplify_network.weighting_strategy:
+# resource). A no-op for every other strategy; otherwise raises one ValueError
+# naming each problem (carriers the resource path cannot serve, a pinned base
+# weather year no registry source holds, ...). The RW_* values go into the
+# build_substation_resource_potential output names, so a changed CF file,
+# resolution or connectivity never reuses a stale file under --rerun-triggers mtime.
+validate_simpl_resource_weighting(config)
+SIMPL_RESOURCE = resource_weighting_enabled(config)
+_RW = resource_weighting_settings(config)
+RW_SCENARIO, RW_YEAR = resource_cf_year(config) if SIMPL_RESOURCE else ("none", 0)
+RW_RESOLUTION = str(_RW["cf_resolution"])
+RW_CONNECTIVITY = str(_RW["connectivity"])
 
 # Carriers listed under the wrong component are skipped without a word by the
 # scripts that read the lists, so say it once here, before any rule runs.

@@ -429,9 +429,19 @@ costs:
 # ====================================================================
 # docs : CLUSTERING
 clustering:
-  simplify_network:                        # kmeans pre-clustering at the {simpl} wildcard
-    weighting_strategy: demand-capacity    # population | demand-capacity
-    algorithm: kmeans                      # kmeans | modularity (HAC removed in v1)
+  simplify_network:                        # pre-clustering at the {simpl} wildcard
+    weighting_strategy: demand-capacity    # population | demand-capacity | resource; at simpl the first two both mean load_weight k-means
+    algorithm: kmeans                      # kmeans | modularity (HAC removed in v1); population path only
+    resource_weighting:                    # read only when weighting_strategy == resource (regions follow renewable resource quality)
+      base_weather_year: null              # null = the run's own GODEEEP CF file (first planning horizon); a year = the historical CF file of that year
+      resource_share: 0.8                  # w = share * S + (1 - share) * P/sum(P); S = sum_c a_c * E_c/sum(E_c)
+      offshore_share: 0.1                  # a_c summed over offshore carriers (offwind*), split equally; onshore split the rest equally
+                                           # carriers are DERIVED: electricity.renewable_carriers minus hydro (no list key)
+      partition: hac                       # hac (Ward, contiguous) | kmeans (position + cf_feature_km x CF)
+      cf_resolution: daily                 # daily (365 steps) | hourly (8760) HAC features
+      connectivity: polygon                # polygon (buffered substation polygons) | grid (lines and links)
+      polygon_buffer_m: 1000               # polygons within this distance (each buffered by it) are adjacent
+      cf_feature_km: 10                    # kmeans only: km of distance per CF percentage point
   cluster_network:                         # final clustering at the {clusters} wildcard
     weighting_strategy: demand-capacity    # population | demand-capacity
     algorithm: kmeans                      # kmeans | modularity

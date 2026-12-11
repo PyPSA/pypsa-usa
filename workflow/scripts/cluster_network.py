@@ -84,6 +84,28 @@ def weighting_for_region(n, x, weighting_strategy=None):
     return (weighting * (100.0 / weighting.max())).clip(lower=1.0).astype(int)
 
 
+def apply_focus_weights(factors, focus_weights):
+    """Override the per-(country, sub_network) cluster shares with ``focus_weights``.
+
+    Each focus country gets its weight split equally over its sub-networks;
+    the remaining groups share ``1 - sum(focus_weights)`` in proportion to
+    their original factors. Mutates and returns ``factors``. Used by
+    :func:`distribute_clusters` and by the resource path of ``cluster_simpl``.
+    """
+    total_focus = sum(list(focus_weights.values()))
+
+    assert total_focus <= 1.0, "The sum of focus weights must be less than or equal to 1."
+
+    for country, weight in focus_weights.items():
+        factors[country] = weight / len(factors[country])
+
+    remainder = [c not in focus_weights.keys() for c in factors.index.get_level_values("country")]
+    factors[remainder] = factors.loc[remainder].pipe(normed) * (1 - total_focus)
+
+    logger.warning("Using custom focus weights for determining number of clusters.")
+    return factors
+
+
 # solvers linopy can hand a quadratic objective with integer variables
 MIQP_SOLVERS = ["gurobi", "scip", "cplex", "xpress", "copt", "mosek"]
 
@@ -151,17 +173,7 @@ def distribute_clusters(
     )
 
     if focus_weights is not None:
-        total_focus = sum(list(focus_weights.values()))
-
-        assert total_focus <= 1.0, "The sum of focus weights must be less than or equal to 1."
-
-        for country, weight in focus_weights.items():
-            factors[country] = weight / len(factors[country])
-
-        remainder = [c not in focus_weights.keys() for c in factors.index.get_level_values("country")]
-        factors[remainder] = factors.loc[remainder].pipe(normed) * (1 - total_focus)
-
-        logger.warning("Using custom focus weights for determining number of clusters.")
+        factors = apply_focus_weights(factors, focus_weights)
 
     assert np.isclose(
         factors.sum(),

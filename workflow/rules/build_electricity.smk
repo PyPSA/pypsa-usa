@@ -19,6 +19,11 @@ from godeeep_cf_registry import (
     resolve_weather_year,
     validate_godeeep_cf_config,
 )
+from simpl_weighting_config import (
+    nrel_artifact_name,
+    resource_carriers,
+    substation_resource_paths,
+)
 
 
 rule build_shapes:
@@ -365,34 +370,30 @@ def godeeep_cf_artifact(wildcards):
     return DATA + f"godeeep/{scenario}/{filename}"
 
 
+def nrel_exclusion_path(kind, technology):
+    """Path of the NREL exclusion artifact ``kind`` (``avail``/``caps``) of ``technology``.
+
+    The artifact is named ``{kind}_{tech}_{access}{_cec}{_boem}.nc``
+    (``simpl_weighting_config.nrel_artifact_name``). Returns no input when
+    ``renewable_land_access`` is unset.
+    """
+    name = nrel_artifact_name(kind, technology, config)
+    if name is None:
+        return []
+    return DATA + f"nrel_exclusion/derived/{name}.nc"
+
+
 def nrel_exclusion_artifact(kind):
     """Input function for the NREL exclusion artifact of the given ``kind``.
 
-    ``kind`` is either ``avail`` or ``caps``; the artifact is named
-    ``{kind}_{tech}_{access}{_cec}{_boem}.nc``. Returns no input when
-    ``renewable_land_access`` is unset.
+    ``kind`` is either ``avail`` or ``caps``; see :func:`nrel_exclusion_path`.
     """
 
     def _inner(w):
-        access = config.get("renewable_land_access")
         # reeds reads its own supply curves; the NREL artifacts feed godeeep/atlite
-        if not access or RENEWABLE_DATASET == "reeds":
+        if RENEWABLE_DATASET == "reeds":
             return []
-        cec = (
-            "_cec"
-            if config.get("apply_cec_basescreen")
-            and w.technology in ("onwind", "solar")
-            else ""
-        )
-        boem = (
-            "_boem"
-            if config.get("apply_boem_osw") and w.technology.startswith("offwind")
-            else ""
-        )
-        return (
-            DATA
-            + f"nrel_exclusion/derived/{kind}_{w.technology}_{access}{cec}{boem}.nc"
-        )
+        return nrel_exclusion_path(kind, w.technology)
 
     return _inner
 
@@ -1212,6 +1213,74 @@ if "EGS" in config["electricity"]["extendable_carriers"]["Generator"]:
             "../scripts/aggregate_egs.py"
 
 
+# Resource-quality simpl clustering (weighting_strategy: resource). Outputs carry
+# the CF file's scenario and year, the CF resolution and the connectivity in
+# their names (RW_* in common.smk), so a change to any of them never reuses a
+# stale file.
+SUBRES = GEOSPATIAL + "{interconnect}/substation_resource/"
+SUBRES_TAG = f"{RW_SCENARIO}{RW_YEAR}"
+SUBRES_OUTPUTS = {
+    "table": SUBRES + f"{SUBRES_TAG}_table.csv",
+    "cf": SUBRES + f"{SUBRES_TAG}_cf_{RW_RESOLUTION}.parquet",
+    "adjacency": SUBRES + f"{SUBRES_TAG}_adjacency_{RW_CONNECTIVITY}.csv",
+}
+
+
+def substation_resource_inputs(wildcards):
+    """GODEEEP CF file and NREL avail/caps per derived clustering carrier.
+
+    The CF file is ``simpl_weighting_config.resource_cf_year``: the run's own
+    file for the first planning horizon, or the historical file of a pinned
+    ``resource_weighting.base_weather_year``. It never depends on the
+    ``{planning_horizon}`` wildcard (``wildcards`` is ignored), so the simpl
+    busmap is the same for every horizon.
+    """
+    return substation_resource_paths(config, DATA)
+
+
+def simpl_resource_potential(wildcards):
+    """``cluster_resources`` inputs of the resource path; none for any other strategy or simpl."""
+    if not (SIMPL_RESOURCE and wildcards.simpl.isdigit()):
+        return {}
+    return {f"resource_{key}": path for key, path in SUBRES_OUTPUTS.items()}
+
+
+rule build_substation_resource_potential:
+    params:
+        # only the keys the outputs depend on; resource_share, offshore_share and
+        # partition act in cluster_resources and never rerun this rule
+        resource_weighting={
+            key: _RW[key]
+            for key in (
+                "cf_resolution",
+                "connectivity",
+                "polygon_buffer_m",
+            )
+        },
+        cf_year=RW_YEAR,
+        carriers=resource_carriers(config),
+        mapping_cache_dir=PROFILES + "{interconnect}/nrel_mapping_cache",
+    input:
+        unpack(substation_resource_inputs),
+        network=NETWORKS + "{interconnect}/elec_b.nc",
+        regions_onshore=GEOSPATIAL + "{interconnect}/regions_onshore.geojson",
+        regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore.geojson",
+    output:
+        **SUBRES_OUTPUTS,
+    log:
+        LOGS + "{interconnect}/build_substation_resource_potential.log",
+    benchmark:
+        BENCHMARKS + "{interconnect}/build_substation_resource_potential"
+    threads: 1
+    resources:
+        mem_mb=4000,
+        walltime=config_provider(
+            "walltime", "build_substation_resource_potential", default="00:30:00"
+        ),
+    script:
+        "../scripts/build_substation_resource_potential.py"
+
+
 rule cluster_resources:
     params:
         aggregation_strategies=config["clustering"].get("aggregation_strategies", {}),
@@ -1219,7 +1288,9 @@ rule cluster_resources:
         focus_weights=config_provider("focus_weights", default=False),
         simplify_network=config_provider("clustering", "simplify_network"),
         planning_horizons=config_provider("scenario", "planning_horizons"),
+        resource_carriers=resource_carriers(config) if SIMPL_RESOURCE else [],
     input:
+        unpack(simpl_resource_potential),
         network=NETWORKS + "{interconnect}/elec_b.nc",
         regions_onshore=GEOSPATIAL + "{interconnect}/regions_onshore.geojson",
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore.geojson",
