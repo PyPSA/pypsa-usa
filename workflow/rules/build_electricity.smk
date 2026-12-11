@@ -1221,7 +1221,7 @@ SUBRES = GEOSPATIAL + "{interconnect}/substation_resource/"
 SUBRES_TAG = f"{RW_SCENARIO}{RW_YEAR}"
 SUBRES_OUTPUTS = {
     "table": SUBRES + f"{SUBRES_TAG}_table.csv",
-    "cf": SUBRES + f"{SUBRES_TAG}_cf_{RW_RESOLUTION}.parquet",
+    "cf": SUBRES + f"{SUBRES_TAG}_cf_{RW_RESOLUTION}.nc",
     "adjacency": SUBRES + f"{SUBRES_TAG}_adjacency_{RW_CONNECTIVITY}.csv",
 }
 
@@ -1273,7 +1273,9 @@ rule build_substation_resource_potential:
         BENCHMARKS + "{interconnect}/build_substation_resource_potential"
     threads: 1
     resources:
-        mem_mb=4000,
+        # one carrier's hourly CF series (substations x 8760 h, float32) is held at a
+        # time, whatever cf_resolution; the CF output is written one carrier at a time
+        mem_mb=lambda wildcards, attempt: 4000 * attempt,
         walltime=config_provider(
             "walltime", "build_substation_resource_potential", default="00:30:00"
         ),

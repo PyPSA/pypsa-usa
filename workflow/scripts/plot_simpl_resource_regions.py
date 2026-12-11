@@ -83,6 +83,8 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from resource_clustering import active_carriers, read_cf_steps  # noqa: E402
+
 SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e1"
 CAT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]  # categorical slots 1-5, fixed order
 FLAG = "#d03b3b"  # status red: flags only
@@ -171,15 +173,14 @@ def table_carriers(table: pd.DataFrame) -> list[str]:
 
 
 def read_daily(path: Path, carriers: list[str]) -> dict[str, pd.DataFrame]:
-    cf = pd.read_parquet(path)
-    cf["sub_id"] = norm_id(cf["sub_id"].astype(str))
-    cf["carrier"] = cf["carrier"].astype(str)
+    steps = read_cf_steps(path, carriers)
     out = {}
     for c in carriers:
-        d = cf[cf.carrier == c]
-        if d.empty:
-            raise ValueError(f"{path}: no CF rows for carrier {c}")
-        out[c] = d.pivot(index="sub_id", columns="step", values="cf").sort_index().astype(float)
+        if c not in steps:
+            raise ValueError(f"{path}: no CF for carrier {c}")
+        d = steps[c].astype(float)
+        d.index = norm_id(d.index)
+        out[c] = d.sort_index()
     return out
 
 
@@ -218,7 +219,8 @@ def load_case(name: str, spec: Mapping, base: Path) -> Case:
 
     main = spec["main"]
     table = read_table(p(main["table"]))
-    carriers = table_carriers(table)
+    # as the pipeline: a carrier without potential energy in the footprint takes no part
+    carriers = active_carriers(table, table_carriers(table))
     case = Case(
         name=str(name),
         table=table,

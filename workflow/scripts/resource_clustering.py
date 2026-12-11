@@ -4,7 +4,9 @@ Used by ``cluster_simpl.py`` when
 ``clustering.simplify_network.weighting_strategy: resource``. Inputs come from
 rule ``build_substation_resource_potential`` (one row per substation: NREL
 ``p_nom_max`` and mean CF of the clustering weather year per carrier, the CF series at daily or
-hourly steps, and an adjacency edge list).
+hourly steps (:func:`write_cf_steps` / :func:`read_cf_steps`), and an adjacency edge list).
+Only the carriers with potential energy in the footprint take part
+(:func:`active_carriers`).
 
 Three steps:
 
@@ -34,6 +36,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+import xarray as xr
 from scipy.sparse.csgraph import connected_components
 from simpl_weighting_config import is_offshore
 
@@ -137,18 +140,57 @@ def allocate_regions(factors: pd.Series, n_clusters: int, upper: pd.Series) -> p
     return pd.Series(n, index=factors.index, name="n_clusters")
 
 
-# ---------------------------------------------------------------- features
+def active_carriers(table: pd.DataFrame, carriers: Sequence[str]) -> list[str]:
+    """Carriers with potential energy in the footprint (``share_<c>`` sums to > 0), in the order given.
+
+    An offshore carrier on a footprint without offshore regions (an inland
+    footprint) has zero energy and share in the substation table and no CF; it
+    takes no part in the weight or the partition.
+    """
+    return [c for c in carriers if float(table[f"share_{c}"].fillna(0.0).sum()) > 0]
 
 
-def cf_steps_from_long(cf_long: pd.DataFrame, carriers: Sequence[str]) -> dict[str, pd.DataFrame]:
-    """Pivot the long CF table (sub_id, carrier, step, cf) to one wide frame per carrier."""
+# ---------------------------------------------------------------- CF file
+#
+# The CF output of rule build_substation_resource_potential is a netCDF file
+# with one float32 variable ``cf_<carrier>`` per carrier, dims
+# ``(sub_id_<carrier>, step)``; the coordinate holds the substation ids that
+# have the carrier (all substations for onshore carriers, the coastal ones for
+# offshore). A carrier without CF (offshore on an inland footprint) has no variable.
+
+
+def write_cf_steps(path, carrier: str, ids: Sequence, values: np.ndarray, append: bool) -> None:
+    """Write one carrier's ``(n_sub, n_step)`` CF steps to the CF file (``append`` adds to an existing file)."""
+    dim = f"sub_id_{carrier}"
+    da = xr.DataArray(
+        np.asarray(values, dtype=np.float32),
+        dims=(dim, "step"),
+        coords={dim: np.asarray([str(i) for i in ids], dtype=object)},
+    )
+    name = f"cf_{carrier}"
+    da.to_dataset(name=name).to_netcdf(
+        path,
+        mode="a" if append else "w",
+        encoding={name: {"zlib": True, "complevel": 4}},
+    )
+
+
+def read_cf_steps(path, carriers: Sequence[str]) -> dict[str, pd.DataFrame]:
+    """One float32 frame per carrier of ``carriers`` present in the CF file: rows = sub ids (sorted), columns = steps."""
     out = {}
-    for c in carriers:
-        part = cf_long[cf_long["carrier"].astype(str) == c]
-        wide = part.pivot(index="sub_id", columns="step", values="cf")
-        wide.index = wide.index.astype(str)
-        out[c] = wide.sort_index(axis=1).astype(np.float64)
+    with xr.open_dataset(path) as ds:
+        for c in carriers:
+            name = f"cf_{c}"
+            if name not in ds:
+                continue
+            da = ds[name]
+            ids = pd.Index([str(i) for i in da[f"sub_id_{c}"].values], dtype=object)
+            frame = pd.DataFrame(da.values, index=ids, columns=pd.RangeIndex(da.sizes["step"]))
+            out[c] = frame.sort_index()
     return out
+
+
+# ---------------------------------------------------------------- features
 
 
 def hac_features(cf_steps: Mapping[str, pd.DataFrame], ids: pd.Index) -> np.ndarray:

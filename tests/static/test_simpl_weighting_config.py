@@ -381,6 +381,7 @@ def test_resource_dryrun_has_one_resource_job_on_the_right_file(tmp_path, extra,
     inputs = re.search(r"^\s+input: (.*)$", block, re.MULTILINE).group(1)
     assert f"_{year}_" in inputs
     assert f"historical{year}_table.csv" in block
+    assert f"historical{year}_cf_daily.nc" in block
     other = "2013" if year == "2004" else "2004"
     assert f"_{other}_" not in inputs
 

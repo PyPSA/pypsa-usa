@@ -13,6 +13,7 @@ from shapely.geometry import box
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 import plot_simpl_resource_regions as psr
+from resource_clustering import write_cf_steps
 
 CARRIERS = ["onwind", "solar", "offwind_floating"]
 SIDE = 10_000.0  # m, square substation polygons in EPSG:5070
@@ -44,8 +45,8 @@ def _write_case(tmp_path):
     t["load_weight"] = rng.uniform(1, 10, len(ids))
     t["coastal"] = coastal
     days = np.arange(365)
-    rows = []
-    for c in CARRIERS:
+    cf_path = tmp_path / "wy2013_cf_daily.nc"
+    for k, c in enumerate(CARRIERS):
         have = ids[coastal] if c.startswith("offwind") else ids
         base = {"onwind": 0.2 + 0.05 * g.i, "solar": 0.28 + 0.002 * g.j, "offwind_floating": 0.45 + 0.0 * g.i}[c]
         cf = base.reindex(have)
@@ -55,17 +56,12 @@ def _write_case(tmp_path):
         t[f"cf_basis_{c}"] = np.where(ids.isin(have), "avail", "none")
         t[f"energy_{c}_mwh"] = (caps * cf * 8760).reindex(ids).fillna(0.0)
         t[f"share_{c}"] = t[f"energy_{c}_mwh"] / t[f"energy_{c}_mwh"].sum()
-        for s in have:
-            prof = cf[s] + 0.05 * np.sin(2 * np.pi * days / 365 + 0.3 * g.i[s]) + rng.normal(0, 0.01, 365)
-            rows.append(
-                pd.DataFrame(
-                    {"sub_id": str(s), "carrier": c, "step": days.astype(np.int16), "cf": prof.astype(np.float32)}
-                )
-            )
+        profiles = [
+            cf[s] + 0.05 * np.sin(2 * np.pi * days / 365 + 0.3 * g.i[s]) + rng.normal(0, 0.01, 365) for s in have
+        ]
+        write_cf_steps(cf_path, c, [str(s) for s in have], np.array(profiles), append=k > 0)
     t.index.name = "sub_id"
     t.reset_index().to_csv(tmp_path / "wy2013_table.csv", index=False)
-    cf = pd.concat(rows, ignore_index=True).astype({"sub_id": "category", "carrier": "category"})
-    cf.to_parquet(tmp_path / "wy2013_cf_daily.parquet", compression="zstd")
 
     # adjacency: touching squares are polygon edges; the island gets a bridge to its nearest substation
     edges = []
@@ -126,7 +122,7 @@ def _write_case(tmp_path):
         }
     ).to_csv(tmp_path / "reference.csv", index=False)
 
-    run = {"table": "wy2013_table.csv", "cf": "wy2013_cf_daily.parquet", "adjacency": "wy2013_adjacency_polygon.csv"}
+    run = {"table": "wy2013_table.csv", "cf": "wy2013_cf_daily.nc", "adjacency": "wy2013_adjacency_polygon.csv"}
     spec = {
         "reference_metrics": "reference.csv",
         "counties": "no_such_counties.shp",

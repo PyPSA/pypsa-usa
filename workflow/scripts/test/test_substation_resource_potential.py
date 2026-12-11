@@ -1,10 +1,13 @@
 """Rule build_substation_resource_potential: CF series, table, adjacency.
 
 Synthetic GODEEEP-like grids, availability and polygons only; no data/ access.
+The networks are built here rather than from conftest's ``base_network``: the
+adjacency tests need buses at chosen EPSG:5070 positions with matching polygons.
 """
 
 import os
 import sys
+from types import SimpleNamespace
 
 import geopandas as gpd
 import numpy as np
@@ -21,14 +24,15 @@ from build_substation_resource_potential import (
     annual_mean,
     caps_per_bus,
     carrier_cf,
-    cf_long_frame,
     coastal_substation_ids,
+    main,
     substation_adjacency,
     substation_cf_series,
     substation_table,
     to_steps,
 )
 from nrel_exclusion.aggregate_godeeep_weighted import weighted_bus_aggregation
+from resource_clustering import read_cf_steps
 from test_aggregate_godeeep_weighted import NX, NY, make_avail, mapping_from
 
 pytestmark = pytest.mark.fast
@@ -62,6 +66,25 @@ def test_series_equals_weighted_bus_aggregation_and_area_fallback():
     assert area.tolist() == [False, False, True]
     area_mean = cf.values[:, [1, 1], [1, 2]].mean(axis=1)
     np.testing.assert_allclose(series[2], area_mean, atol=1e-6)
+
+
+def test_nan_cf_on_a_zero_availability_cell_is_ignored():
+    """A NaN CF cell with zero availability leaves the series finite (production drops such cells too)."""
+    cf = make_cf_t(48)
+    cf.values[:, 0, 1] = np.nan  # cell (0, 1): availability 0 below
+    cf.values[:5, 1, 1] = np.nan  # cell (1, 1): NaN in the first 5 hours only
+    avail = make_avail([1.0, 0.0, 0.5, 0.0, 0.0, 0.0])
+    mapping = mapping_from({"10": [(0, 0), (0, 1)], "20": [(0, 2), (0, 1)], "30": [(1, 1), (1, 2)]})
+    ids = pd.Index(["10", "20", "30"])
+    series, area = substation_cf_series(cf, avail, mapping, ids, chunk_t=20)
+    assert area.tolist() == [False, False, True]
+    np.testing.assert_allclose(series[0], cf.values[:, 0, 0], atol=1e-6)
+    np.testing.assert_allclose(series[1], cf.values[:, 0, 2], atol=1e-6)
+    # area fallback: the mean over the finite cells, so cell (1, 2) alone while (1, 1) is NaN
+    np.testing.assert_allclose(series[2, :5], cf.values[:5, 1, 2], atol=1e-6)
+    np.testing.assert_allclose(series[2, 5:], cf.values[5:, 1, 1:3].mean(axis=1), atol=1e-6)
+    ref = weighted_bus_aggregation(cf, avail, mapping)["profile"].to_pandas().T
+    np.testing.assert_allclose(series[0], ref.loc["10"].to_numpy(), atol=1e-6)
 
 
 def test_series_grid_mismatch_raises():
@@ -129,6 +152,20 @@ def test_zero_footprint_energy_raises():
     basis = pd.DataFrame({"onwind": "avail"}, index=buses.index)
     with pytest.raises(ValueError, match="zero potential energy"):
         substation_table(buses, caps, annual, basis, ["onwind"])
+
+
+def test_carrier_without_cf_gets_zero_energy_and_share():
+    buses = _buses(["1", "2"])
+    caps = {"onwind": pd.Series([10.0, 30.0], index=buses.index), "offwind": pd.Series(0.0, index=buses.index)}
+    annual = pd.DataFrame({"onwind": [0.3, 0.3], "offwind": [np.nan, np.nan]}, index=buses.index)
+    basis = pd.DataFrame({"onwind": "avail", "offwind": np.nan}, index=buses.index)
+    table = substation_table(buses, caps, annual, basis, ["onwind", "offwind"], without_cf=["offwind"])
+    assert table["energy_offwind_mwh"].tolist() == [0.0, 0.0]
+    assert table["share_offwind"].tolist() == [0.0, 0.0]
+    assert table["cf_basis_offwind"].tolist() == ["none", "none"]
+    assert table["share_onwind"].tolist() == pytest.approx([0.25, 0.75])
+    with pytest.raises(ValueError, match="no clustering carrier has a CF cell"):
+        substation_table(buses, caps, annual, basis, ["offwind"], without_cf=["offwind"])
 
 
 def _cf_dataset(nt=24):
@@ -220,28 +257,17 @@ def test_grid_connectivity_uses_lines_only_and_bus_without_polygon_keeps_its_lin
     assert _edges(grid) == {("2", "3"): "grid", ("1", "2"): "bridge"}
 
 
-# ---------------------------------------------------------------- test 14: parquet
-
-
-def test_cf_parquet_schema_and_round_trip(tmp_path):
-    rng = np.random.default_rng(2)
-    steps = {
-        "onwind": (pd.Index(["1", "2", "3"]), rng.uniform(0, 1, (3, 365))),
-        "offwind_floating": (pd.Index(["2"]), rng.uniform(0, 1, (1, 365))),
-    }
-    df = cf_long_frame(steps)
-    path = tmp_path / "cf.parquet"
-    df.to_parquet(path, compression="zstd", index=False)
-    back = pd.read_parquet(path)
-    assert list(back.columns) == ["sub_id", "carrier", "step", "cf"]
-    assert isinstance(back["sub_id"].dtype, pd.CategoricalDtype)
-    assert isinstance(back["carrier"].dtype, pd.CategoricalDtype)
-    assert back["step"].dtype == np.int16 and back["cf"].dtype == np.float32
-    assert len(back) == 4 * 365
-    assert set(back.loc[back["carrier"] == "offwind_floating", "sub_id"].astype(str)) == {"2"}
-    on = back[back["carrier"] == "onwind"].pivot(index="sub_id", columns="step", values="cf")
-    on.index = on.index.astype(str)
-    np.testing.assert_array_equal(on.loc[["1", "2", "3"]].to_numpy(), steps["onwind"][1].astype(np.float32))
+def test_polygon_neighbours_in_another_group_do_not_drop_grid_edges():
+    """1 and 2 (group A) touch only polygons of group B, so their grid line is kept as their edge."""
+    w = 10_000.0
+    boxes = {"1": (0, 0, w, w), "3": (w, 0, 2 * w, w), "4": (3 * w, 0, 4 * w, w), "2": (4 * w, 0, 5 * w, w)}
+    n = _network(
+        {"1": (5e3, 5e3), "2": (45e3, 5e3), "3": (15e3, 5e3), "4": (35e3, 5e3)},
+        lines=[("1", "2")],
+        groups={"1": "A", "2": "A", "3": "B", "4": "B"},
+    )
+    edges = substation_adjacency(_regions(boxes), n, "polygon", 1000.0)
+    assert _edges(edges) == {("1", "3"): "polygon", ("2", "4"): "polygon", ("1", "2"): "grid", ("3", "4"): "bridge"}
 
 
 # ---------------------------------------------------------------- inland footprint
@@ -264,3 +290,92 @@ def test_inland_footprint_has_no_coastal_substations(tmp_path):
     back = gpd.read_file(path)
     assert back.empty
     assert len(coastal_substation_ids(back, bus_ids)) == 0
+
+
+def _write_inland_case(tmp_path, carriers, year=2013):
+    """Four substations on a 4 x 6 GODEEEP-like grid in Utah, an empty offshore layer; rule inputs on disk."""
+    ny, nx = 4, 6
+    lon, lat = np.meshgrid(np.linspace(-112.0, -111.0, nx), np.linspace(39.0, 39.6, ny))
+    time = pd.date_range(f"{year}-01-01 01:00", periods=8760, freq="h")  # hour-ending, as raw GODEEEP
+    ids = ["1", "2", "3", "4"]
+    boxes = {  # lon/lat boxes holding 2 x 3 cell centres each
+        "1": (-112.1, 38.9, -111.5, 39.3),
+        "2": (-111.5, 38.9, -110.9, 39.3),
+        "3": (-112.1, 39.3, -111.5, 39.7),
+        "4": (-111.5, 39.3, -110.9, 39.7),
+    }
+    regions = gpd.GeoDataFrame({"name": ids}, geometry=[box(*b) for b in boxes.values()], crs=4326)
+    x, y = [(b[0] + b[2]) / 2 for b in boxes.values()], [(b[1] + b[3]) / 2 for b in boxes.values()]
+    files = {
+        "regions_onshore": tmp_path / "regions_onshore.geojson",
+        "regions_offshore": tmp_path / "regions_offshore.geojson",
+        "network": tmp_path / "elec_b.nc",
+    }
+    regions.to_file(files["regions_onshore"])
+    gpd.GeoDataFrame(geometry=[], crs=4326).to_file(files["regions_offshore"])
+    n = pypsa.Network()
+    n.add("Bus", ids, x=x, y=y, carrier="AC", v_nom=230.0)
+    n.add("Line", ["l12", "l24", "l43"], bus0=["1", "2", "4"], bus1=["2", "4", "3"], x=0.1, s_nom=1.0)
+    n.buses["country"] = "p1"
+    n.buses["load_weight"] = [1.0, 2.0, 3.0, 4.0]
+    n.export_to_netcdf(files["network"])
+    for k, c in enumerate(carriers):
+        rng = np.random.default_rng(k)
+        cf = rng.uniform(0.05, 0.6, (len(time), ny, nx)).astype(np.float32)
+        files[f"godeeep_cf_{c}"] = tmp_path / f"cf_{c}.nc"
+        xr.Dataset(
+            {"capacity_factor": (("Time", "south_north", "west_east"), cf)},
+            coords={
+                "Time": time,
+                "XLONG": (("south_north", "west_east"), lon),
+                "XLAT": (("south_north", "west_east"), lat),
+            },
+        ).to_netcdf(files[f"godeeep_cf_{c}"])
+        files[f"nrel_avail_{c}"] = tmp_path / f"avail_{c}.nc"
+        xr.DataArray(np.full((ny, nx), 0.5), dims=("south_north", "west_east"), name="avail").to_netcdf(
+            files[f"nrel_avail_{c}"],
+        )
+        files[f"nrel_caps_{c}"] = tmp_path / f"caps_{c}.nc"
+        mw = [100.0, 200.0, 50.0, 25.0]  # offshore MW on inland buses is dropped with a warning
+        xr.Dataset({"p_nom_max": ("bus", mw)}, coords={"bus": [f"{i}.0" for i in ids]}).to_netcdf(
+            files[f"nrel_caps_{c}"],
+        )
+    return files
+
+
+def test_inland_footprint_with_an_offshore_carrier(tmp_path, caplog):
+    """No offshore region: the offshore carrier gets zero energy and weight and no CF; the busmap ignores it."""
+    from cluster_simpl import build_resource_busmap
+
+    carriers = ["onwind", "solar", "offwind_floating"]
+    files = _write_inland_case(tmp_path, carriers)
+    out = SimpleNamespace(table=tmp_path / "table.csv", cf=tmp_path / "cf_daily.nc", adjacency=tmp_path / "adj.csv")
+    snakemake = SimpleNamespace(
+        input=SimpleNamespace(**files),
+        output=out,
+        params=SimpleNamespace(
+            resource_weighting={"cf_resolution": "daily", "connectivity": "polygon", "polygon_buffer_m": 1000},
+            carriers=carriers,
+            cf_year=2013,
+            mapping_cache_dir=str(tmp_path / "cache"),
+        ),
+    )
+    main(snakemake)
+    assert "offwind_floating: no substation owns an offshore region" in caplog.text
+
+    table = pd.read_csv(out.table, index_col="sub_id", dtype={"sub_id": str, "country": str, "sub_network": str})
+    assert table["energy_offwind_floating_mwh"].sum() == 0.0
+    assert (table["share_offwind_floating"] == 0.0).all()
+    assert table["energy_onwind_mwh"].sum() > 0 and table["energy_solar_mwh"].sum() > 0
+    steps = read_cf_steps(out.cf, carriers)
+    assert list(steps) == ["onwind", "solar"]
+    assert steps["onwind"].shape == (4, 365)
+    assert steps["onwind"].notna().all().all()
+
+    edges = pd.read_csv(out.adjacency, dtype={"sub_a": str, "sub_b": str})
+    n = pypsa.Network(files["network"])
+    rw = {"resource_share": 0.8, "offshore_share": 0.1}
+    with_off = build_resource_busmap(n, table, steps, edges, rw, carriers, 2)
+    without = build_resource_busmap(n, table, steps, edges, rw, ["onwind", "solar"], 2)
+    pd.testing.assert_series_equal(with_off, without)
+    assert with_off.nunique() == 2

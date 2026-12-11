@@ -170,6 +170,9 @@ capacity-factor profiles and the adjacency, and every check runs when the workfl
 parsed. `partition: kmeans` (weighted k-means on position plus annual capacity factor),
 `cf_resolution: hourly` and `connectivity: grid` are alternatives for experiments. The
 default stays the population clustering, so results do not change unless you opt in.
+On a footprint without offshore regions (an inland state), an offshore carrier in
+`renewable_carriers` has no capacity factor and is left out of the weight and the
+partition, with a warning.
 
 Changing these settings on a run that already has its `elec_s{simpl}.nc`: with Snakemake's
 default rerun triggers, `weighting_strategy`, every `resource_weighting` key and the

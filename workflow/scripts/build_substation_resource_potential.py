@@ -16,17 +16,19 @@ see ``simpl_weighting_config.resource_cf_year``):
 Onshore carriers map cells on ``regions_onshore.geojson``; offshore carriers on
 ``regions_offshore.geojson``, whose cells are named after the onshore
 substation they attach to (the "coastal" substations). Offshore carriers have
-no CF and no energy on inland substations.
+no CF and no energy on inland substations; on a footprint without offshore
+regions they have no CF at all, and zero energy and weight.
 
-Outputs: ``table`` (one row per substation), ``cf`` (long
-parquet, zstd) and ``adjacency`` (edge list for the HAC contiguity constraint:
-buffered onshore-polygon adjacency, grid edges for substations without a
-polygon neighbour, and geographic bridges between the components of a
+Outputs: ``table`` (one row per substation), ``cf`` (netCDF, one float32
+array per carrier, ``resource_clustering.write_cf_steps``) and ``adjacency``
+(edge list for the HAC contiguity constraint: buffered onshore-polygon
+adjacency, grid edges for substations without a polygon neighbour in their
+group, and geographic bridges between the components of a
 ``(country, sub_network)`` group).
 """
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 import geopandas as gpd
 import numpy as np
@@ -36,7 +38,7 @@ import scipy.sparse as sp
 import xarray as xr
 from constants import HOURS_PER_YEAR
 from nrel_exclusion.aggregate_godeeep_weighted import _map_with_int_fallback
-from resource_clustering import id_sort_key, sorted_ids
+from resource_clustering import id_sort_key, sorted_ids, write_cf_steps
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from simpl_weighting_config import is_offshore
@@ -97,9 +99,11 @@ def substation_cf_series(
     ``cf`` is ``(time, south_north, west_east)``; ``avail`` ``(south_north,
     west_east)``; ``mapping_sub`` has ``[name, NS, EW]`` rows with ``name`` in
     ``ids``. Where a substation's availability sums to > 0 the series equals
-    ``weighted_bus_aggregation``'s profile; otherwise it is the plain mean of
-    its cells (``area_fallback`` True). Every id must have at least one mapped
-    cell. Streams ``chunk_t`` time slabs through a sparse ``W @ block``.
+    ``weighted_bus_aggregation``'s profile: only its cells with availability
+    > 0 enter, so a NaN CF on a zero-availability cell is ignored. Otherwise
+    it is the mean of its cells, NaN cells left out (``area_fallback`` True).
+    Every id must have at least one mapped cell. Streams ``chunk_t`` time slabs
+    through a sparse ``W @ block``.
     """
     ids = pd.Index(ids).astype(str)
     names = mapping_sub["name"].astype(str)
@@ -119,23 +123,37 @@ def substation_cf_series(
     if av.shape != (cf.sizes["south_north"], nx):
         raise ValueError(f"availability grid {av.shape} does not match the CF grid {(cf.sizes['south_north'], nx)}")
     w = av[ns, ew]
-    w = np.where(np.isfinite(w) & (w > 0), w, 0.0)
+    positive = np.isfinite(w) & (w > 0)
+    area_fallback = np.bincount(rows[positive], weights=w[positive], minlength=len(ids)) == 0
+    # Zero-availability cells are left out of the matrix (no explicit zeros: 0 x NaN
+    # would make the whole series NaN); a fallback substation takes all its cells at weight 1.
+    use = positive | area_fallback[rows]
     shape = (len(ids), len(used))
-    wmat = sp.csr_matrix((w, (rows, col)), shape=shape)
+    wmat = sp.csr_matrix((np.where(positive, w, 1.0)[use], (rows[use], col[use])), shape=shape)
     rowsum = np.asarray(wmat.sum(axis=1)).ravel()
-    area_fallback = rowsum == 0
-    if area_fallback.any():
-        w_area = sp.csr_matrix((np.ones(len(rows)), (rows, col)), shape=shape)
-        wmat = sp.diags((~area_fallback).astype(float)) @ wmat + sp.diags(area_fallback.astype(float)) @ w_area
-        rowsum = np.asarray(wmat.sum(axis=1)).ravel()
     wmat = sp.csr_matrix(sp.diags(1.0 / rowsum) @ wmat)
+    fallback = np.flatnonzero(area_fallback)
+    if len(fallback):
+        fb_mat = sp.csr_matrix(
+            (np.ones(int(area_fallback[rows].sum())), (rows[area_fallback[rows]], col[area_fallback[rows]])),
+            shape=shape,
+        )[fallback]
 
     n_t = cf.sizes["time"]
     series = np.empty((len(ids), n_t), dtype=np.float32)
     for t0 in range(0, n_t, chunk_t):
         t1 = min(t0 + chunk_t, n_t)
-        block = np.asarray(cf.isel(time=slice(t0, t1)).values).reshape(t1 - t0, -1)[:, used]
-        series[:, t0:t1] = (wmat @ block.T.astype(np.float64)).astype(np.float32)
+        block = np.asarray(cf.isel(time=slice(t0, t1)).values).reshape(t1 - t0, -1)[:, used].astype(np.float64)
+        out = wmat @ block.T
+        if len(fallback):
+            # Fallback substations: mean over their finite cells where a cell is NaN.
+            bad = ~np.isfinite(out[fallback])
+            if bad.any():
+                finite = np.isfinite(block)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    nanmean = (fb_mat @ np.where(finite, block, 0.0).T) / (fb_mat @ finite.T.astype(np.float64))
+                out[fallback] = np.where(bad, nanmean, out[fallback])
+        series[:, t0:t1] = out.astype(np.float32)
     return series, area_fallback
 
 
@@ -147,13 +165,16 @@ def to_steps(series: np.ndarray, resolution: str) -> np.ndarray:
     if resolution == "daily":
         return hours.reshape(len(series), DAYS, 24).mean(axis=2)
     if resolution == "hourly":
-        return hours.copy()
+        return np.ascontiguousarray(hours)  # no copy when the series has exactly one year of hours
     raise ValueError(f"cf_resolution must be 'daily' or 'hourly', got {resolution!r}")
 
 
-def annual_mean(series: np.ndarray) -> np.ndarray:
-    """Mean CF over the same hours :func:`to_steps` uses."""
-    return series[:, :HOURS].astype(np.float64).mean(axis=1)
+def annual_mean(series: np.ndarray, chunk_rows: int = 1000) -> np.ndarray:
+    """Mean CF over the same hours :func:`to_steps` uses (in float64, ``chunk_rows`` substations at a time)."""
+    return np.concatenate(
+        [series[i : i + chunk_rows, :HOURS].astype(np.float64).mean(axis=1) for i in range(0, len(series), chunk_rows)]
+        or [np.empty(0)],
+    )
 
 
 # ---------------------------------------------------------------- table
@@ -165,14 +186,17 @@ def substation_table(
     annual_cf: pd.DataFrame,
     basis: pd.DataFrame,
     carriers: Sequence[str],
+    without_cf: Collection[str] = (),
 ) -> pd.DataFrame:
     """One row per substation; no blend of carriers or population.
 
     ``buses``: index sub_id, columns ``country, sub_network, x_km, y_km,
     load_weight, coastal``. ``caps[c]``: MW per sub_id (0 where none).
     ``annual_cf``/``basis``: per sub_id x carrier, NaN / "none" where the
-    substation has no cell for the carrier. Raises if a carrier's footprint
-    energy is 0.
+    substation has no cell for the carrier. ``without_cf``: carriers with no
+    cell in the footprint (offshore carriers on an inland footprint); they get
+    zero energy and zero share. Raises if any other carrier's footprint energy
+    is 0, or if no carrier has energy.
     """
     out = buses[["country", "sub_network", "x_km", "y_km", "load_weight", "coastal"]].copy()
     for c in carriers:
@@ -180,7 +204,11 @@ def substation_table(
         cf = annual_cf[c].reindex(out.index).astype(float)
         energy = (p * cf.fillna(0.0) * HOURS).astype(float)
         total = energy.sum()
-        if not total > 0:
+        if c in without_cf:
+            share = pd.Series(0.0, index=out.index)
+        elif total > 0:
+            share = energy / total
+        else:
             raise ValueError(
                 f"carrier {c!r} has zero potential energy in the footprint (sum E = {total}); "
                 "remove it from electricity.renewable_carriers.",
@@ -189,30 +217,11 @@ def substation_table(
         out[f"cf_{c}"] = cf
         out[f"cf_basis_{c}"] = basis[c].reindex(out.index).fillna("none")
         out[f"energy_{c}_mwh"] = energy
-        out[f"share_{c}"] = energy / total
+        out[f"share_{c}"] = share
+    if all(c in without_cf for c in carriers):
+        raise ValueError(f"no clustering carrier has a CF cell in the footprint: {list(carriers)}")
     out.index.name = "sub_id"
     return out
-
-
-def cf_long_frame(steps: Mapping[str, tuple[pd.Index, np.ndarray]]) -> pd.DataFrame:
-    """Long ``sub_id, carrier, step, cf`` frame (categoricals, int16, float32)."""
-    parts = []
-    for c, (ids, values) in steps.items():
-        n_sub, n_step = values.shape
-        parts.append(
-            pd.DataFrame(
-                {
-                    "sub_id": np.repeat(np.asarray(ids, dtype=object), n_step),
-                    "carrier": c,
-                    "step": np.tile(np.arange(n_step, dtype=np.int16), n_sub),
-                    "cf": values.astype(np.float32).ravel(),
-                },
-            ),
-        )
-    df = pd.concat(parts, ignore_index=True)
-    df["sub_id"] = df["sub_id"].astype("category")
-    df["carrier"] = pd.Categorical(df["carrier"], categories=list(steps))
-    return df
 
 
 # ---------------------------------------------------------------- adjacency
@@ -248,7 +257,8 @@ def substation_adjacency(
 
     ``polygon``: onshore substation polygons in EPSG:5070, buffered by
     ``buffer_m``, are adjacent when they intersect; a substation with no polygon
-    neighbour (or no polygon) gets its grid edges (``kind=grid``) instead.
+    neighbour in its own ``(country, sub_network)`` group (or no polygon) gets
+    its grid edges (``kind=grid``) as well.
     ``grid``: grid edges only. Then, per ``(country, sub_network)`` group, the
     components of the group subgraph are joined by their shortest geographic
     substation-pair edges (Kruskal over components, ties by sorted ids;
@@ -259,6 +269,8 @@ def substation_adjacency(
     ids = sorted_ids(n.buses.index)
     edges: dict[tuple[str, str], tuple[str, float]] = {}
     grid = _grid_edges(n)
+    groups = _bus_groups(n)
+    groups.index = groups.index.astype(str)
 
     if connectivity == "polygon":
         reg = regions_onshore[regions_onshore["name"].isin(ids)][["name", "geometry"]]
@@ -269,9 +281,10 @@ def substation_adjacency(
         for i, j in zip(left, right, strict=True):
             if i < j:
                 edges[_ordered(names[i], names[j])] = ("polygon", np.nan)
-        # A substation without a polygon neighbour (or without a polygon) keeps
-        # its grid edges; the edge is symmetric, so its far end is linked too.
-        has_neighbour = {x for e in edges for x in e}
+        # A substation without a polygon neighbour in its own (country, sub_network)
+        # group (the partition never uses edges across groups), or without a
+        # polygon, keeps its grid edges; the edge is symmetric, so its far end is linked too.
+        has_neighbour = {x for a, b in edges if groups[a] == groups[b] for x in (a, b)}
         for a, b in grid:
             if a not in has_neighbour or b not in has_neighbour:
                 edges.setdefault(_ordered(a, b), ("grid", np.nan))
@@ -284,8 +297,6 @@ def substation_adjacency(
     pts = gpd.GeoSeries(gpd.points_from_xy(n.buses["x"], n.buses["y"]), index=n.buses.index.astype(str), crs=4326)
     pts = pts.to_crs(EQUAL_AREA_CRS)
     xy = pd.DataFrame({"x": pts.x / 1e3, "y": pts.y / 1e3}, index=pts.index)
-    groups = _bus_groups(n)
-    groups.index = groups.index.astype(str)
     for prefix in sorted(groups.unique()):
         members = sorted_ids(groups.index[groups == prefix])
         bridges = _bridges(members, edges, xy)
@@ -441,7 +452,8 @@ def main(snakemake) -> None:
     )
     logger.info(f"{len(buses)} substations, {int(buses.coastal.sum())} coastal (own an offshore cell).")
 
-    caps, annual, basis, steps = {}, {}, {}, {}
+    # The CF file is written one carrier at a time, so only one carrier's series is in memory.
+    caps, annual, basis, without_cf, written = {}, {}, {}, [], False
     for c in carriers:
         mw, lost = caps_per_bus(xr.open_dataset(getattr(snakemake.input, f"nrel_caps_{c}")), bus_ids)
         if is_offshore(c):
@@ -459,6 +471,16 @@ def main(snakemake) -> None:
             shapes = snakemake.input.regions_onshore
         caps[c] = mw
         logger.info(f"{c}: {mw.sum():.1f} MW NREL capacity in the footprint; {lost:.1f} MW of entries match no bus.")
+        if not len(ids):
+            # An inland footprint has no offshore regions: no cell, no CF, zero energy and weight.
+            logger.warning(
+                f"{c}: no substation owns an offshore region in this footprint; {c} gets zero potential "
+                "energy and weight and is left out of the CF features.",
+            )
+            annual[c] = pd.Series(dtype=float)
+            basis[c] = pd.Series(dtype=object)
+            without_cf.append(c)
+            continue
 
         ds = fix_godeeep_time(xr.open_dataset(getattr(snakemake.input, f"godeeep_cf_{c}")), year)
         mapping = get_cell_to_bus_mapping(
@@ -471,18 +493,18 @@ def main(snakemake) -> None:
         ids, series, b = carrier_cf(c, ds, avail, mapping, bus_ids, ids, buses, mw)
         annual[c] = pd.Series(annual_mean(series), index=ids)
         basis[c] = b
-        steps[c] = (ids, to_steps(series, resolution))
+        write_cf_steps(snakemake.output.cf, c, ids, to_steps(series, resolution), append=written)
+        written = True
         logger.info(
             f"{c}: CF over {len(ids)} substations, mean {annual[c].mean():.3f}; basis counts "
             f"{b.value_counts().to_dict()}",
         )
         del series, ds
 
-    table = substation_table(buses, caps, pd.DataFrame(annual), pd.DataFrame(basis), carriers)
+    table = substation_table(buses, caps, pd.DataFrame(annual), pd.DataFrame(basis), carriers, without_cf)
     for c in carriers:
         logger.info(f"{c}: footprint potential energy {table[f'energy_{c}_mwh'].sum() / 1e6:,.1f} TWh/yr")
     table.to_csv(snakemake.output.table)
-    cf_long_frame(steps).to_parquet(snakemake.output.cf, compression="zstd", index=False)
 
     regions_on = regions_on.assign(name=normalise_names(regions_on["name"], bus_ids).to_numpy()).dropna(
         subset=["name"],

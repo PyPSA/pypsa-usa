@@ -33,8 +33,10 @@
   the substation polygons. The profiles come from the GODEEEP file the run
   already uses, or from a pinned historical `base_weather_year`. New rule
   `build_substation_resource_potential`; comparison figures from
-  `scripts/plot_simpl_resource_regions.py`. The default stays the population
-  k-means, so default results do not change. See {ref}`simpl-resource-regions`.
+  `scripts/plot_simpl_resource_regions.py`. On a footprint without offshore
+  regions an offshore carrier is left out with a warning. The default stays the
+  population k-means, so default results do not change. See
+  {ref}`simpl-resource-regions`.
 
 ## v1.1.0 (2026-12-05)
 

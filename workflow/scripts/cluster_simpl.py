@@ -38,13 +38,14 @@ import pypsa
 from _helpers import configure_logging, log_network_schema, plot_geojson, update_p_nom_max
 from cluster_network import apply_focus_weights, cluster_regions, clustering_for_n_clusters, normed
 from resource_clustering import (
+    active_carriers,
     adjacency_matrix,
     allocate_regions,
     busmap_by_hac,
     busmap_by_kmeans_groups,
-    cf_steps_from_long,
     hac_features,
     kmeans_features,
+    read_cf_steps,
     resource_bus_weights,
     sorted_ids,
 )
@@ -129,7 +130,7 @@ def build_county_busmap(n: "pypsa.Network") -> "pd.Series":
 def build_resource_busmap(
     n: "pypsa.Network",
     table: "pd.DataFrame",
-    cf_long: "pd.DataFrame",
+    cf_steps: "dict[str, pd.DataFrame]",
     edges: "pd.DataFrame",
     resource_weighting: dict,
     carriers: list[str],
@@ -138,10 +139,13 @@ def build_resource_busmap(
 ) -> "pd.Series":
     """Resource-quality busmap sub_id -> ``f"{country}{sub_network} {i}"``.
 
-    ``table``, ``cf_long`` and ``edges`` are the outputs of rule
-    ``build_substation_resource_potential`` for the same ``elec_b``. Steps:
-    topology; per-substation weight; factors per ``(country, sub_network)``;
-    ``apply_focus_weights``; exact integer allocation; HAC or k-means per group.
+    ``table``, ``cf_steps`` (:func:`resource_clustering.read_cf_steps`) and
+    ``edges`` are the outputs of rule ``build_substation_resource_potential``
+    for the same ``elec_b``. Steps: topology; per-substation weight; factors
+    per ``(country, sub_network)``; ``apply_focus_weights``; exact integer
+    allocation; HAC or k-means per group. A carrier with zero potential energy
+    in the footprint (offshore on an inland footprint) is left out of the
+    weight and the features.
     """
     rw = {**RESOURCE_WEIGHTING_DEFAULTS, **(resource_weighting or {})}
     n.determine_network_topology()
@@ -163,18 +167,23 @@ def build_resource_busmap(
             raise ValueError(f"substation resource table column {col!r} disagrees with the network; stale table.")
     # The rule's output names carry the CF file, resolution and connectivity but
     # not the carrier set, so a table built for other carriers must fail loudly here.
-    have = set(cf_long["carrier"].astype(str).unique())
-    missing = [c for c in carriers if f"share_{c}" not in table.columns or c not in have]
+    missing = [c for c in carriers if f"share_{c}" not in table.columns]
+    active = active_carriers(table, carriers) if not missing else []
+    missing += [c for c in active if c not in cf_steps]
     if missing:
         raise ValueError(
             f"substation resource outputs lack carriers {missing}; they were built for another "
             "electricity.renewable_carriers. Rerun rule build_substation_resource_potential (-R).",
         )
+    if not active:
+        raise ValueError(f"no clustering carrier has potential energy in the footprint: {carriers}")
+    if dropped := [c for c in carriers if c not in active]:
+        logger.warning("Resource simpl: carriers %s have no potential energy in the footprint; left out.", dropped)
 
     w = resource_bus_weights(
         table,
         table["load_weight"],
-        carriers,
+        active,
         float(rw["resource_share"]),
         float(rw["offshore_share"]),
     )
@@ -208,10 +217,10 @@ def build_resource_busmap(
     )
 
     if rw["partition"] == "hac":
-        features = hac_features(cf_steps_from_long(cf_long, carriers), ids)
+        features = hac_features({c: cf_steps[c] for c in active}, ids)
         busmap = busmap_by_hac(features, ids, groups, n_per_group, adjacency_matrix(edges, ids))
     elif rw["partition"] == "kmeans":
-        features = kmeans_features(table, carriers, float(rw["cf_feature_km"]))
+        features = kmeans_features(table, active, float(rw["cf_feature_km"]))
         busmap = busmap_by_kmeans_groups(features, w, groups, n_per_group)
     else:
         raise ValueError(f"resource_weighting.partition must be 'hac' or 'kmeans', got {rw['partition']!r}")
@@ -252,6 +261,7 @@ if __name__ == "__main__":
         )
     if simpl_path == "resource":
         n_clusters = int(snakemake.wildcards.simpl)
+        resource_carriers = list(params.resource_carriers)
         busmap = build_resource_busmap(
             n,
             pd.read_csv(
@@ -259,10 +269,10 @@ if __name__ == "__main__":
                 index_col="sub_id",
                 dtype={"sub_id": str, "country": str, "sub_network": str},
             ),
-            pd.read_parquet(snakemake.input.resource_cf),
+            read_cf_steps(snakemake.input.resource_cf, resource_carriers),
             pd.read_csv(snakemake.input.resource_adjacency, dtype={"sub_a": str, "sub_b": str}),
             params.simplify_network.get("resource_weighting") or {},
-            list(params.resource_carriers),
+            resource_carriers,
             n_clusters,
             focus_weights=params.focus_weights or None,
         )

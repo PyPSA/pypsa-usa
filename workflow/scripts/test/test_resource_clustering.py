@@ -35,7 +35,9 @@ from resource_clustering import (
     carrier_shares,
     hac_features,
     kmeans_features,
+    read_cf_steps,
     resource_bus_weights,
+    write_cf_steps,
 )
 from simpl_toy import population_busmap, population_distribution, qp_solver
 from simpl_weighting_config import resource_carriers
@@ -504,22 +506,15 @@ def _resource_case():
         e = pd.Series(rng.uniform(0, 1, 16), index=ids) * (np.arange(16) >= 8) * scale + 0.01
         table[f"share_{c}"] = e / e.sum()
         table[f"cf_{c}"] = rng.uniform(0.1, 0.4, 16)
-    steps = rng.uniform(0, 0.6, (16, 365))
-    cf_long = pd.concat(
-        [
-            pd.DataFrame(
-                {"sub_id": np.repeat(ids, 365), "carrier": c, "step": np.tile(np.arange(365), 16), "cf": steps.ravel()},
-            )
-            for c in ("solar", "onwind")
-        ],
-    )
+    steps = rng.uniform(0, 0.6, (16, 365)).astype(np.float32)
+    cf_steps = {c: pd.DataFrame(steps, index=ids) for c in ("solar", "onwind")}
     edges = substation_adjacency(regions, n, "polygon", 1000.0)
-    return regions, n, table, cf_long, edges
+    return regions, n, table, cf_steps, edges
 
 
 def test_build_resource_busmap_end_to_end():
-    _regions, n, table, cf_long, edges = _resource_case()
-    busmap = build_resource_busmap(n, table, cf_long, edges, {"resource_share": 1.0}, ["solar", "onwind"], 6)
+    _regions, n, table, cf_steps, edges = _resource_case()
+    busmap = build_resource_busmap(n, table, cf_steps, edges, {"resource_share": 1.0}, ["solar", "onwind"], 6)
     assert busmap.nunique() == 6
     assert busmap.index.equals(n.buses.index)
     prefix = (n.buses["country"] + n.buses["sub_network"]).to_numpy()
@@ -530,9 +525,43 @@ def test_build_resource_busmap_end_to_end():
 
     stale = table.drop(index="0")
     with pytest.raises(ValueError, match="another elec_b"):
-        build_resource_busmap(n, stale, cf_long, edges, {}, ["solar", "onwind"], 6)
+        build_resource_busmap(n, stale, cf_steps, edges, {}, ["solar", "onwind"], 6)
     with pytest.raises(ValueError, match="lack carriers"):
-        build_resource_busmap(n, table, cf_long, edges, {}, ["solar", "onwind", "offwind_floating"], 6)
+        build_resource_busmap(n, table, cf_steps, edges, {}, ["solar", "onwind", "offwind_floating"], 6)
+    no_onwind_cf = {"solar": cf_steps["solar"]}
+    with pytest.raises(ValueError, match="lack carriers"):
+        build_resource_busmap(n, table, no_onwind_cf, edges, {}, ["solar", "onwind"], 6)
+
+
+@pytest.mark.parametrize("partition", ["hac", "kmeans"])
+def test_offshore_carrier_without_energy_is_left_out(partition):
+    """An inland footprint: offwind_floating has zero share and no CF; the busmap is the one without it."""
+    _regions, n, table, cf_steps, edges = _resource_case()
+    table["share_offwind_floating"] = 0.0
+    table["cf_offwind_floating"] = np.nan
+    rw = {"resource_share": 0.8, "offshore_share": 0.1, "partition": partition, "cf_feature_km": 0}
+    with_off = build_resource_busmap(n, table, cf_steps, edges, rw, ["solar", "onwind", "offwind_floating"], 6)
+    without = build_resource_busmap(n, table, cf_steps, edges, rw, ["solar", "onwind"], 6)
+    pd.testing.assert_series_equal(with_off, without)
+    no_energy = table.assign(share_solar=0.0, share_onwind=0.0)
+    with pytest.raises(ValueError, match="no clustering carrier has potential energy"):
+        build_resource_busmap(n, no_energy, cf_steps, edges, rw, ["solar", "onwind", "offwind_floating"], 6)
+
+
+def test_cf_steps_file_round_trip(tmp_path):
+    rng = np.random.default_rng(2)
+    onwind = rng.uniform(0, 1, (3, 365))
+    path = tmp_path / "cf.nc"
+    write_cf_steps(path, "onwind", ["10", "2", "3"], onwind, append=False)
+    write_cf_steps(path, "offwind_floating", ["2"], rng.uniform(0, 1, (1, 365)), append=True)
+    back = read_cf_steps(path, ["onwind", "offwind_floating", "solar"])
+    assert list(back) == ["onwind", "offwind_floating"]  # solar has no variable
+    assert back["onwind"].index.tolist() == ["10", "2", "3"]  # sorted as strings
+    assert back["onwind"].dtypes.unique().tolist() == [np.float32]
+    np.testing.assert_array_equal(back["onwind"].loc[["10", "2", "3"]].to_numpy(), onwind.astype(np.float32))
+    assert back["offwind_floating"].shape == (1, 365)
+    write_cf_steps(path, "solar", ["1"], np.zeros((1, 8760)), append=False)  # a new file, hourly
+    assert list(read_cf_steps(path, ["onwind", "solar"])) == ["solar"]
 
 
 # ---------------------------------------------------------------- cluster_simpl dispatch
@@ -560,7 +589,7 @@ def _run_cluster_simpl(tmp_path, strategy, solver_name="highs"):
     import runpy
     from types import SimpleNamespace
 
-    regions, n, table, cf_long, edges = _resource_case()
+    regions, n, table, cf_steps, edges = _resource_case()
     n.buses["v_nom"] = 230.0
     n.buses["Pd"] = n.buses["load_weight"]
     n.buses["LAF_state"] = 1.0 / len(n.buses)
@@ -575,14 +604,15 @@ def _run_cluster_simpl(tmp_path, strategy, solver_name="highs"):
         "regions_onshore": d / "regions_onshore.geojson",
         "regions_offshore": d / "regions_offshore.geojson",
         "resource_table": d / "table.csv",
-        "resource_cf": d / "cf.parquet",
+        "resource_cf": d / "cf.nc",
         "resource_adjacency": d / "adjacency.csv",
     }
     n.export_to_netcdf(paths["network"])
     regions.to_file(paths["regions_onshore"])
     gpd.GeoDataFrame(geometry=[], crs=4326).to_file(paths["regions_offshore"])
     table.rename_axis("sub_id").to_csv(paths["resource_table"])
-    cf_long.to_parquet(paths["resource_cf"], index=False)
+    for c, frame in cf_steps.items():
+        write_cf_steps(paths["resource_cf"], c, frame.index, frame.to_numpy(), append=c != "solar")
     edges.to_csv(paths["resource_adjacency"], index=False)
     snakemake = SimpleNamespace(
         rule="cluster_resources",
@@ -611,12 +641,12 @@ def _run_cluster_simpl(tmp_path, strategy, solver_name="highs"):
     scripts = Path(__file__).resolve().parents[1]
     runpy.run_path(str(scripts / "cluster_simpl.py"), init_globals={"snakemake": snakemake}, run_name="__main__")
     busmap = pd.read_csv(snakemake.output.busmap, dtype=str).set_index("sub_id")["cluster_bus"]
-    return busmap, (n, table, cf_long, edges)
+    return busmap, (n, table, cf_steps, edges)
 
 
 def test_cluster_simpl_script_takes_the_resource_path(tmp_path):
-    busmap, (n, table, cf_long, edges) = _run_cluster_simpl(tmp_path, "resource")
-    expected = build_resource_busmap(n, table, cf_long, edges, {"resource_share": 1.0}, ["solar", "onwind"], 6)
+    busmap, (n, table, cf_steps, edges) = _run_cluster_simpl(tmp_path, "resource")
+    expected = build_resource_busmap(n, table, cf_steps, edges, {"resource_share": 1.0}, ["solar", "onwind"], 6)
     expected.index = expected.index.astype(str)
     assert busmap.sort_index().to_dict() == expected.astype(str).sort_index().to_dict()
 
