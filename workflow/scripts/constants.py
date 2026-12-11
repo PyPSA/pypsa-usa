@@ -111,9 +111,16 @@ RENEWABLE_INTERCONNECTION_SHARE_COL = "interconnection_share"
 #: ``capital_cost`` already holds.
 REGIONAL_MULTIPLIER_COL = "regional_capex_multiplier"
 
-#: pypsa clustering strategy of the generator columns that regional capital costs
-#: are rebuilt from: the one pypsa applies to ``capital_cost``, which is linear in
-#: each of them, so the merged ``capital_cost`` and these columns stay consistent.
+#: Generator columns of EGS: the annualized supply-curve capex of the selected drilling cost
+#: (capex x annuity of attach_egs, USD/kW-yr) and its fixed O&M (USD/kW-yr), before any ITC.
+#: add_extra_components prices every EGS vintage from them with its build year's ITC.
+EGS_ANNUALIZED_CAPEX_COL = "egs_annualized_capex_per_kw"
+EGS_FOM_COL = "egs_opex_fixed_per_kw"
+
+#: pypsa clustering strategy of the generator columns that capital costs are rebuilt
+#: from (regional multiplier, interconnection cost, EGS supply curve): the one pypsa
+#: applies to ``capital_cost``, which is linear in each of them, so the merged
+#: ``capital_cost`` and these columns stay consistent.
 #: The weighted sum skips NaN, i.e. counts a member without a value as zero, which
 #: is why the interconnection cost needs its share column. Without a strategy
 #: pypsa's default "consense" raises when merged generators differ.
@@ -121,6 +128,8 @@ GENERATOR_CAPEX_STRATEGIES = {
     RENEWABLE_INTERCONNECTION_COL: "capacity_weighted_average",
     RENEWABLE_INTERCONNECTION_SHARE_COL: "capacity_weighted_average",
     REGIONAL_MULTIPLIER_COL: "capacity_weighted_average",
+    EGS_ANNUALIZED_CAPEX_COL: "capacity_weighted_average",
+    EGS_FOM_COL: "capacity_weighted_average",
 }
 
 #: pypsa clustering strategy of the StorageUnit vintage. pypsa's one-port default
