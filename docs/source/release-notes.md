@@ -22,6 +22,13 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### Correctness fixes
+
+- **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
+  the link index, which is not a string index when the network has no links, so every solve of
+  such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
+  solver.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
