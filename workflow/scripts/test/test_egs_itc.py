@@ -30,7 +30,7 @@ pytestmark = pytest.mark.fast
 
 ANNUITY = calculate_annuity(25, 0.07)
 CAPEX = {"base": [5000.0, 6000.0], "advanced": [4000.0, 4500.0]}  # USD/kW of sites b1, b2
-FOM = 100.0  # USD/kW-yr
+FOM = np.array([100.0, 120.0])  # USD/kW-yr of sites b1, b2: each site keeps its own
 PERIODS = [2030, 2040, 2050]
 
 
@@ -52,7 +52,7 @@ def _write_egs_inputs(tmp_path):
             "avail_capacity_mw": (("sub_id", "Quality"), [[100.0], [200.0]]),
             "capex_usd_kw": (("sub_id", "Quality"), [[c] for c in CAPEX["base"]]),
             "advanced_capex_usd_kw": (("sub_id", "Quality"), [[c] for c in CAPEX["advanced"]]),
-            "fixed_om": (("sub_id", "Quality"), [[FOM], [FOM]]),
+            "fixed_om": (("sub_id", "Quality"), [[f] for f in FOM]),
         },
         coords={"sub_id": subs, "Quality": [1]},
     )
