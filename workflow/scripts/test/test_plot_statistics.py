@@ -118,3 +118,50 @@ def test_original_p_nom_reads_the_stashed_capacity():
     )
     assert _original_p_nom(gens).to_dict() == {"gas existing": 8.0, "coal": 3.0}
     assert _original_p_nom(gens.drop(columns="p_nom_initial")).to_dict() == {"gas existing": 8.0, "coal": 3.0}
+
+
+def test_corrected_curtailment_is_indexed_by_nice_name():
+    """n.statistics() indexes rows by nice name; the corrected curtailment must match it."""
+    from plot_statistics import compute_corrected_curtailment
+
+    n = _period_capacity_network()
+    n.carriers.loc["solar", "nice_name"] = "Solar PV"
+    n.generators["p_nom_opt"] = 5.0
+
+    curtailment = compute_corrected_curtailment(n)
+
+    assert list(curtailment.index) == [("Generator", "Solar PV")]
+    assert curtailment.index.intersection(n.statistics().index).tolist() == [("Generator", "Solar PV")]
+
+
+def test_apply_per_period_capacity_writes_curtailment_under_nice_names():
+    """Each period's curtailment comes from that period's capacity: 5 MW x 2 h idle in 2030, none in 2040."""
+    from plot_statistics import apply_per_period_capacity
+
+    n = _period_capacity_network()
+    n.carriers.loc["solar", "nice_name"] = "Solar PV"
+
+    stats = apply_per_period_capacity(n, n.statistics().round(2))
+
+    row = ("Generator", "Solar PV")
+    assert stats.loc[row, ("Curtailment", 2030)] == pytest.approx(10.0)
+    assert stats.loc[row, ("Curtailment", 2040)] == pytest.approx(0.0)
+    assert stats.loc[row, ("Optimal Capacity", 2030)] == 5
+
+
+def test_apply_per_period_capacity_ignores_rows_not_active_in_the_period():
+    """A row built in 2040 has NaN in p_nom_opt_2030 (solve_network.record_period_capacity); 2030 is unaffected."""
+    from plot_statistics import apply_per_period_capacity
+
+    n = _period_capacity_network()
+    n.add("Generator", "g 2040", bus="z1", carrier="solar", p_nom_extendable=True, build_year=2040, lifetime=30)
+    n.generators.loc["g 2040", ["p_nom_opt", "p_nom_opt_2030", "p_nom_opt_2040"]] = [3.0, float("nan"), 3.0]
+    n.generators_t.p["g 2040"] = 0.0
+
+    stats = apply_per_period_capacity(n, n.statistics().round(2))
+
+    row = ("Generator", "solar")
+    assert stats.loc[row, ("Optimal Capacity", 2030)] == 5
+    assert stats.loc[row, ("Optimal Capacity", 2040)] == 3
+    assert stats.loc[row, ("Curtailment", 2030)] == pytest.approx(10.0)
+    assert stats.loc[row, ("Curtailment", 2040)] == pytest.approx(6.0)

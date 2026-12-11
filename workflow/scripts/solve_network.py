@@ -29,7 +29,8 @@ Under ``foresight: myopic`` the solved network carries, besides the usual
 ``*_opt`` columns (end-of-horizon capacity), the capacity solved in each
 planning horizon, clipped at zero: ``p_nom_opt_<year>`` on generators, storage
 units and links, ``s_nom_opt_<year>`` on lines and ``e_nom_opt_<year>`` on
-stores. ``plot_statistics`` reads them to report per-period capacity and capex.
+stores, NaN on rows not active in that horizon. ``plot_statistics`` reads them
+to report per-period capacity and capex.
 """
 
 import logging
@@ -321,13 +322,17 @@ def record_period_capacity(n: pypsa.Network, period: int) -> None:
 
     Under myopic foresight later solves overwrite ``<attr>_opt`` on the same rows
     (economic and forced retirement), so the final ``<attr>_opt`` is the
-    end-of-horizon capacity.
+    end-of-horizon capacity. Rows not active in ``period`` (built later, or
+    retired) get NaN: an extendable row built after the period has a variable
+    in the period's model but nothing that prices or uses it, so its solved
+    value means nothing.
     """
     for name, attr in PERIOD_CAPACITY_ATTRS.items():
         c = n.components[name]
         if c.static.empty or f"{attr}_opt" not in c.static:
             continue
-        c.static[f"{attr}_opt_{period}"] = c.static[f"{attr}_opt"].clip(lower=0.0)
+        active = c.get_active_assets(investment_period=period).reindex(c.static.index, fill_value=False)
+        c.static[f"{attr}_opt_{period}"] = c.static[f"{attr}_opt"].clip(lower=0.0).where(active.astype(bool))
 
 
 def freeze_prior_periods(n: pypsa.Network, prior_period: int):

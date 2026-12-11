@@ -8,6 +8,7 @@ would give a retirable row ``p_nom_max < p_nom_min``.
 import os
 import sys
 
+import pandas as pd
 import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
@@ -71,3 +72,32 @@ def test_record_period_capacity_writes_clipped_columns(economic_network):
     assert n.generators.at["wind1", "p_nom_opt"] == -1e-5
     # each component gets only its own attribute
     assert "s_nom_opt_2030" not in n.generators
+
+
+def test_record_period_capacity_leaves_inactive_rows_nan(economic_network):
+    """A row built after the period, or retired before it, has no capacity in it: NaN, not a solver value."""
+    n = economic_network
+    n.add(
+        "Generator",
+        "wind1 2040",
+        bus="z1",
+        carrier="onwind",
+        p_nom_extendable=True,
+        p_nom_max=500,
+        build_year=2040,
+        lifetime=30,
+    )
+    n.generators.loc["wind1 2040", "p_nom_opt"] = 37.0  # arbitrary: nothing priced it in 2030
+    n.generators.loc["wind1", "p_nom_opt"] = 12.0
+
+    record_period_capacity(n, 2030)
+    record_period_capacity(n, 2040)
+
+    assert pd.isna(n.generators.at["wind1 2040", "p_nom_opt_2030"])
+    assert n.generators.at["wind1 2040", "p_nom_opt_2040"] == 37.0
+    assert n.generators.at["wind1", "p_nom_opt_2030"] == 12.0
+    # gas_retiring (2025 + 10) has left by 2040
+    assert n.generators.at["gas_retiring", "p_nom_opt_2030"] == 150.0
+    assert pd.isna(n.generators.at["gas_retiring", "p_nom_opt_2040"])
+    # lines without build_year/lifetime are active throughout
+    assert n.lines["s_nom_opt_2040"].notna().all()

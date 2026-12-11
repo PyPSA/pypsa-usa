@@ -1352,8 +1352,9 @@ def compute_corrected_curtailment(n, groupby=None):
         curt_sum = curt.multiply(weights, axis=0).sum()
 
         if groupby is None:
-            carrier = n.generators.loc[active_gens, "carrier"].rename("carrier")
-            grouped = curt_sum.groupby(carrier).sum()
+            # nice names, as n.statistics() indexes its rows
+            carrier = pypsa.statistics.groupers["carrier"](n, "Generator", nice_names=True)
+            grouped = curt_sum.groupby(carrier.loc[active_gens].rename("carrier")).sum()
             idx = pd.MultiIndex.from_tuples(
                 [("Generator", c) for c in grouped.index],
                 names=["component", "carrier"],
@@ -1399,7 +1400,10 @@ def per_period_capacity_columns(n: pypsa.Network) -> dict[int, dict[str, str]]:
 def with_period_capacity(n: pypsa.Network, columns: dict[str, str]):
     """Put each component's period column in ``<attr>_opt`` for the duration of the block.
 
-    A NaN in the period column keeps the final value. ``<attr>_opt`` is restored on exit.
+    A NaN in the period column (a row not active in the period) keeps the final
+    value; ``n.statistics`` and ``compute_corrected_curtailment`` count only the
+    rows active in each period, so it does not enter that period's figures.
+    ``<attr>_opt`` is restored on exit.
     """
     saved = {}
     try:
