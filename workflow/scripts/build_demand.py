@@ -2469,9 +2469,9 @@ class WriteBalancingArea(WritePopulation):
     the base-network buses (``base_buses``, see :func:`load_base_buses`). Each
     cluster bus receives its share of every balancing area it overlaps.
 
-    Where the base buses carry ``LAF_ba`` (set by ``build_base_network`` on the
-    national bus set, before the model footprint is cut out), the share is that
-    national one, so a balancing area only partly inside the footprint brings in
+    Where the base buses carry ``LAF_ba`` (set by ``build_base_network`` over the
+    buses of the interconnect, before the model footprint is cut out), the share
+    is that one, so a balancing area only partly inside the footprint brings in
     only that part of its demand. Without the column the weights are normalised
     over the buses of the network, which gives a cut area all of its demand.
     """
@@ -2488,25 +2488,28 @@ class WriteBalancingArea(WritePopulation):
         without ``LAF_ba``, at most one with it.
         """
         national = "LAF_ba" in base_buses
+        if not national:
+            logger.warning(
+                "The base network has no LAF_ba column (built before it was added): balancing-area "
+                "weights are normalised over the network, so an area the footprint cuts brings in all "
+                "of its demand. Rebuild elec_base_network.nc to use the areas' shares.",
+            )
+        load_weight = pd.to_numeric(base_buses.load_weight, errors="coerce").fillna(0.0)
         df = pd.DataFrame(
             {
                 "bus": base_buses.bus,
                 "ba": base_buses.balancing_area.fillna("").astype(str).str.strip().replace(BA_DEMAND_KEYS, regex=True),
-                "load_weight": pd.to_numeric(
-                    base_buses.LAF_ba if national else base_buses.load_weight,
-                    errors="coerce",
-                ).fillna(0.0),
+                "weight": pd.to_numeric(base_buses.LAF_ba, errors="coerce").fillna(0.0) if national else load_weight,
             },
         )
-        df = df[df.load_weight > 0]
 
-        blank = df.ba == ""
+        blank = (df.ba == "") & (load_weight > 0)
         if blank.any():
             logger.warning(
                 "%d buses have demand weight but no balancing area; they receive no demand.",
                 int(blank.sum()),
             )
-            df = df[~blank]
+        df = df[(df.ba != "") & (df.weight > 0)]
 
         unknown = ~df.bus.isin(self.n.buses.index)
         if unknown.any():
@@ -2518,7 +2521,7 @@ class WriteBalancingArea(WritePopulation):
         weights = df.pivot_table(
             index="ba",
             columns="bus",
-            values="load_weight",
+            values="weight",
             aggfunc="sum",
             fill_value=0.0,
         )

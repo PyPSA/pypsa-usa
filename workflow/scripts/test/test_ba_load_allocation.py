@@ -1,5 +1,6 @@
-"""Balancing-area demand shares on the national bus set (``LAF_ba``), and their use by ``WriteBalancingArea``."""
+"""Balancing-area demand shares (``LAF_ba``), how build_base_network sets them, and their use by ``WriteBalancingArea``."""
 
+import logging
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from aggregate_to_substations import aggregate_to_substations, remove_transformers
-from build_base_network import ba_load_allocation_factors
+from build_base_network import add_buses_from_file, ba_load_allocation_factors, filter_to_model_topology
 from build_demand import WriteBalancingArea, load_base_buses
 from cluster_network import clustering_for_n_clusters
 
@@ -52,7 +53,7 @@ def test_bus_moved_to_another_area_keeps_both_areas_at_most_one():
     """
     A bus relabelled by the network (an island merged into a neighbouring substation).
 
-    It leaves the national total of its old area and joins that of its new one,
+    It leaves the total of its old area and joins that of its new one,
     so the area it joined still sums to one inside the network.
     """
     gdf = buses({1: ("CISO-PGAE", 50.0), 2: ("CISO-SCE", 40.0), 3: ("PACW", 10.0), 4: ("PACW", 90.0)})
@@ -71,10 +72,10 @@ def make_demand(**columns):
 @pytest.fixture
 def california():
     """
-    A California footprint cut out of a national bus set.
+    A California footprint cut out of an interconnect.
 
     PACW has 10 of its 100 units of load weight inside the footprint; CISO is
-    wholly inside. ``LAF_ba`` comes from the national set, as build_base_network
+    wholly inside. ``LAF_ba`` comes from the whole set, as build_base_network
     computes it before filtering the network to the footprint.
     """
     national = buses(
@@ -125,7 +126,7 @@ def test_laf_ba_above_one_is_rejected(california):
 
 # --- the column through the network stages -------------------------------------
 
-#: national bus: (sub_id, balancing_area, load_weight). or1 lies outside the footprint.
+#: interconnect bus: (sub_id, balancing_area, load_weight). or1 lies outside the footprint.
 NATIONAL = {
     "ca1": ("1", "CISO-PGAE", 20.0),
     "ca2": ("1", "CISO-PGAE", 10.0),
@@ -219,3 +220,68 @@ def test_cut_area_share_from_the_base_network_on_disk(tmp_path):
     assert out.sum(axis=1).tolist() == pytest.approx([113.0, 215.0])  # CISO + BANC + PACW / 10
     assert out["c1"].tolist() == pytest.approx([38.0, 69.0])  # 30 % of CISO, all of BANC
     assert out["c2"].tolist() == pytest.approx([75.0, 146.0])  # 70 % of CISO, 10 % of PACW
+
+
+# --- how build_base_network sets LAF_ba ----------------------------------------
+
+#: national bus file: bus_id -> (interconnect, reeds_state, balancing_area, load_weight).
+#: Bus 6 is an Eastern bus inside the NWMT polygon, as some Montana buses are.
+NATIONAL_FILE = {
+    1: ("Western", "CA", "CISO-PGAE", 30.0),
+    2: ("Western", "CA", "CISO-SCE", 70.0),
+    3: ("Western", "CA", "PACW", 10.0),
+    4: ("Western", "OR", "PACW", 90.0),
+    5: ("Western", "MT", "NWMT", 50.0),
+    6: ("Eastern", "MT", "NWMT", 50.0),
+}
+
+
+def interconnect_network(interconnect="Western"):
+    """The buses of one interconnect, read from the national bus file as build_base_network does."""
+    gdf = pd.DataFrame.from_dict(
+        NATIONAL_FILE,
+        orient="index",
+        columns=["interconnect", "reeds_state", "balancing_area", "load_weight"],
+    )
+    for col, value in {"Pd": 1.0, "baseKV": 230.0, "state": "x", "country": "US", "county": "c", "reeds_zone": "p", "reeds_ba": "p", "lon": 0.0, "lat": 0.0}.items():
+        gdf[col] = value
+    gdf["sub_id"] = gdf.index
+    n = add_buses_from_file(pypsa.Network(), gdf, interconnect, offshore_sub_id_min=None)
+    n.buses["reeds_state"] = gdf.reeds_state.set_axis(gdf.index.astype(str)).reindex(n.buses.index)
+    return n
+
+
+def row_sums(n):
+    return n.buses.LAF_ba.groupby(n.buses.balancing_area.replace({"^CISO.*": "CISO"}, regex=True)).sum()
+
+
+def test_footprint_cutting_an_area_keeps_its_share_inside():
+    n = filter_to_model_topology(interconnect_network(), {"reeds_state": ["CA"]})
+    assert row_sums(n).to_dict() == pytest.approx({"CISO": 1.0, "PACW": 0.1})
+
+
+def test_whole_interconnect_has_every_area_at_one():
+    """The Eastern bus in the NWMT polygon does not count: NWMT's EIA demand is western."""
+    n = filter_to_model_topology(interconnect_network(), None)
+    assert row_sums(n).to_dict() == pytest.approx({"CISO": 1.0, "PACW": 1.0, "NWMT": 1.0})
+
+
+def test_usa_counts_every_bus():
+    n = filter_to_model_topology(interconnect_network("usa"), None)
+    assert row_sums(n).to_dict() == pytest.approx({"CISO": 1.0, "PACW": 1.0, "NWMT": 1.0})
+    assert n.buses.LAF_ba.loc[["5", "6"]].tolist() == pytest.approx([0.5, 0.5])
+
+
+def test_blank_area_with_load_weight_still_warns(california, caplog):
+    n, base_buses = california
+    base_buses.loc["ca4"] = {"balancing_area": None, "load_weight": 5.0, "LAF_ba": 0.0, "bus": "c1"}
+    with caplog.at_level(logging.WARNING):
+        WriteBalancingArea(n, base_buses)
+    assert "1 buses have demand weight but no balancing area" in caplog.text
+
+
+def test_missing_laf_ba_is_logged(california, caplog):
+    n, base_buses = california
+    with caplog.at_level(logging.WARNING):
+        WriteBalancingArea(n, base_buses.drop(columns="LAF_ba"))
+    assert "no LAF_ba column" in caplog.text

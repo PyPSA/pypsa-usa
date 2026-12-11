@@ -598,15 +598,15 @@ def ba_load_allocation_factors(
     network_ba: pd.Series | None = None,
 ) -> pd.Series:
     """
-    Share of its balancing area's ``load_weight`` that each bus carries, on the national bus set.
+    Share of its balancing area's ``load_weight`` that each bus of ``gdf_bus`` carries.
 
     The balancing area is the key ``build_demand`` disaggregates EIA demand by:
     the EIA-930 code, with the sub-areas of an ISO collapsed
     (``_helpers.collapse_eia_balancing_areas``). ``network_ba`` is the area as
     the network ends up with it (``n.buses.balancing_area``, by bus name), which
     wins for the buses it holds, as in :func:`state_load_allocation_factors`.
-    Because the totals are national, an area that the model footprint cuts
-    (PACW, WALC in a California run) sums to its in-footprint share, not to one.
+    The totals are over all of ``gdf_bus``; :func:`filter_to_model_topology`
+    passes the buses of the interconnect before the footprint is cut out.
     A bus without a balancing area gets 0. Each bus counts once.
 
     Returned on the index of ``gdf_bus``.
@@ -621,6 +621,50 @@ def ba_load_allocation_factors(
     totals = unique.load_weight.groupby(key).sum()
     laf = (unique.load_weight / key.map(totals)).fillna(0.0)
     return laf.reindex(gdf_bus.index)
+
+
+def filter_to_model_topology(
+    n: pypsa.Network,
+    model_topology: dict | None,
+    is_hifld: bool = False,
+) -> pypsa.Network:
+    """
+    Cut the network to ``model_topology: include`` and set the balancing-area shares ``LAF_ba``.
+
+    EIA-930 demand is reported per balancing area, so an area the footprint
+    cuts (PACW, WALC in a California run) must bring in only its share inside.
+    ``LAF_ba`` is a bus's share of its area's ``load_weight`` over the buses of
+    the interconnect before the cut, so a run of a whole interconnect has every
+    area at exactly one. Buses of other interconnects that lie inside an area's
+    polygon are not counted: the area's EIA demand is that of this
+    interconnect. A bus counts for the area it ends up with, which
+    ``merge_footprint_islands`` may have changed.
+    """
+    interconnect_buses = n.buses[["balancing_area", "load_weight"]].copy()
+    if model_topology is not None:
+        for region_type in model_topology:
+            rm_buses = n.buses.loc[~(n.buses[f"{region_type}"].isin(model_topology[region_type]))]
+            rm_lines = n.lines.loc[(n.lines.bus0.isin(rm_buses.index)) | (n.lines.bus1.isin(rm_buses.index))]
+            rm_transformers = n.transformers.loc[
+                (n.transformers.bus0.isin(rm_buses.index)) | (n.transformers.bus1.isin(rm_buses.index))
+            ]
+            rm_links = n.links.loc[(n.links.bus0.isin(rm_buses.index)) | (n.links.bus1.isin(rm_buses.index))]
+            n.remove("Line", rm_lines.index.tolist())
+            n.remove("Transformer", rm_transformers.index.tolist())
+            n.remove("Link", rm_links.index.tolist())
+            n.remove("Bus", rm_buses.index.tolist())
+            logger.info(
+                f"Filtered network to {model_topology[region_type]}. Removed {len(rm_buses)} buses, {len(n.buses)} remaining.",
+            )
+            assert len(n.buses) > 0, (
+                "No buses remaining in network. Check your model_topology: inclusion:, you may be filtering the wrong zones for the selected interconnect"
+            )
+        if is_hifld:
+            n = merge_footprint_islands(n)
+
+    laf_ba = ba_load_allocation_factors(interconnect_buses, n.buses.balancing_area)
+    n.buses["LAF_ba"] = laf_ba.reindex(n.buses.index).fillna(0.0)
+    return n
 
 
 def assign_missing_regions(n: pypsa.Network):
@@ -840,43 +884,13 @@ def main(snakemake):
     laf_state = state_load_allocation_factors(gdf_bus, snakemake.input.reeds_memberships, n.buses.reeds_state)
     laf_state.index = laf_state.index.astype(str)
     n.buses["LAF_state"] = laf_state.reindex(n.buses.index)
-    # balancing areas of the whole interconnect, for LAF_ba below
-    network_ba = n.buses.balancing_area.copy()
     n.buses["rec_trading_zone"] = n.buses.reeds_state.map(REC_TRADING_ZONE_MAPPER).fillna(n.buses.reeds_state)
 
-    # Filter Network to Only Specified Regions
     if model_topology is not None:
         assert snakemake.params.topological_boundaries != "state", (
             "State level filtering does not support regional filtering. See https://github.com/PyPSA/pypsa-usa/issues/662. "
         )
-        for region_type in model_topology:
-            rm_buses = n.buses.loc[~(n.buses[f"{region_type}"].isin(model_topology[region_type]))]
-            rm_lines = n.lines.loc[(n.lines.bus0.isin(rm_buses.index)) | (n.lines.bus1.isin(rm_buses.index))]
-            rm_transformers = n.transformers.loc[
-                (n.transformers.bus0.isin(rm_buses.index)) | (n.transformers.bus1.isin(rm_buses.index))
-            ]
-            rm_links = n.links.loc[(n.links.bus0.isin(rm_buses.index)) | (n.links.bus1.isin(rm_buses.index))]
-            n.remove("Line", rm_lines.index.tolist())
-            n.remove("Transformer", rm_transformers.index.tolist())
-            n.remove("Link", rm_links.index.tolist())
-            n.remove("Bus", rm_buses.index.tolist())
-            logger.info(
-                f"Filtered network to {model_topology[region_type]}. Removed {len(rm_buses)} buses, {len(n.buses)} remaining.",
-            )
-            assert len(n.buses) > 0, (
-                "No buses remaining in network. Check your model_topology: inclusion:, you may be filtering the wrong zones for the selected interconnect"
-            )
-        if is_hifld:
-            n = merge_footprint_islands(n)
-
-    # same for balancing areas: EIA-930 demand is per balancing area, and one
-    # cut by the model footprint must only bring in its in-footprint share. The
-    # totals are national; a bus of the network counts for the balancing area it
-    # ends up with, which merge_footprint_islands may have changed.
-    network_ba.update(n.buses.balancing_area)
-    laf_ba = ba_load_allocation_factors(gdf_bus, network_ba)
-    laf_ba.index = laf_ba.index.astype(str)
-    n.buses["LAF_ba"] = laf_ba[~laf_ba.index.duplicated()].reindex(n.buses.index).fillna(0.0)
+    n = filter_to_model_topology(n, model_topology, is_hifld)
 
     col_list = ["poi_bus", "poi_sub", "poi"]
     n.buses = n.buses.drop(columns=[col for col in col_list if col in n.buses])
