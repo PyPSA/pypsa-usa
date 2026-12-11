@@ -22,6 +22,16 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### Correctness fixes
+
+- **A myopic run with custom global constraints solves past its first period.**
+  With `assign_all_duals` (the default), pypsa keeps the dual of each custom
+  `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
+  targets, RPS and CES, `ERM` reserve margins) in a global constraint whose bus
+  is None, and the next period's solve stopped on a `ConsistencyError` naming
+  them. `solve_network` now gives those rows an empty bus after each period;
+  their shadow prices are kept.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
