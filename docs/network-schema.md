@@ -38,7 +38,11 @@ are not repeated here.
 
 ## Generator
 
-(no custom columns observed yet — extend as later-stage smoke tests are added)
+| Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
+|--------|-------|----------|-------------|-------------|------------|-------------|
+| resource_region | str | resource_region.py (`assign_pre_clustering_regions`, `fill_region_columns`); candidates in add_extra_components.py | reporting only: no constraint, cost or aggregation reads it | per merged row (the region of the rows merged; empty when they span regions) | Never NaN; empty string when not applicable | The `{simpl}` region the row belongs to; empty for a cluster-level row or one behind the model boundary. |
+| region_level | str | as `resource_region` | reporting only | per merged row | Never NaN | `simpl`, `cluster` or `external`: the level `resource_region` refers to. |
+| cf_source | str | add_electricity.py (`attach_wind_and_solar`, `attach_egs`, remote contracted VRE); cleared by resource_region.py on merged rows | reporting only | kept on rows that stay per `{simpl}` region, else empty | Never NaN; empty string when the row has no single profile source | The `{simpl}` bus whose capacity-factor rows give the generator's `p_max_pu` (or the marker for a regional mean on a remote unit). |
 
 ## Line
 
@@ -59,7 +63,10 @@ are not repeated here.
 
 ## StorageUnit
 
-(no custom columns observed yet — extend as later-stage smoke tests are added)
+| Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
+|--------|-------|----------|-------------|-------------|------------|-------------|
+| resource_region | str | resource_region.py (`assign_pre_clustering_regions`, `fill_region_columns`); candidates in add_extra_components.py | reporting only: no constraint, cost or aggregation reads it | per merged row (the region of the rows merged; empty when they span regions) | Never NaN; empty string when not applicable | The `{simpl}` region the row belongs to; empty for a cluster-level row or one behind the model boundary. |
+| region_level | str | as `resource_region` | reporting only | per merged row | Never NaN | `simpl`, `cluster` or `external`: the level `resource_region` refers to. |
 
 ## Transformer
 

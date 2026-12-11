@@ -1193,6 +1193,7 @@ def attach_egs(
                 build_year=n.investment_periods[0],
                 lifetime=capital_recovery_period,
                 land_region=bus_list,
+                cf_source=bus_list,
             )
 
 

@@ -187,7 +187,7 @@ def clustering_resolution_stamp(wildcards):
         "clustering", "cluster_network", "exclude_carriers", default=[]
     )(wildcards)
     res = resolve_resolution(wildcards.clusters, block, exclude)
-    path = RESOURCES + f"clustering_resolution_c{wildcards.clusters}.yaml"
+    path = NETWORKS + f"clustering_resolution_c{wildcards.clusters}.yaml"
     write_if_changed(path, yaml.safe_dump(res.to_dict(), sort_keys=True))
     # Snakemake 7 caches directory listings (IOCache inventory): if the run's
     # resources/ folder was scanned, or found missing, before this function ran,

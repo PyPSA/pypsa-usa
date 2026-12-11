@@ -39,6 +39,21 @@ CALIFORNIA_COUNTY_OVERRIDE = [
 LOCAL_MIRROR_OVERRIDE = ["godeeep_cf_registry={local_root: /path/to/godeeep_mirror}"]
 
 
+# A dry run writes the clustering.resolution stamp of the run it resolves. The
+# cases below that change the block use their own run name, so they never
+# touch the stamp (and with it the up-to-date state) of a real ``test`` run.
+DRYRUN_RUN = "pytest-resolution-dryrun"
+DRYRUN_RUN_OVERRIDE = f"run={{name: {DRYRUN_RUN}}}"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _remove_dryrun_run_resources():
+    path = WORKFLOW_DIR / "resources" / DRYRUN_RUN
+    shutil.rmtree(path, ignore_errors=True)
+    yield
+    shutil.rmtree(path, ignore_errors=True)
+
+
 @pytest.mark.fast
 @pytest.mark.parametrize(
     "configfile,target,overrides",
@@ -60,9 +75,13 @@ LOCAL_MIRROR_OVERRIDE = ["godeeep_cf_registry={local_root: /path/to/godeeep_mirr
         (
             "repo_data/config/config.test.yaml",
             "cluster_network",
-            ["clustering={resolution: {existing: {thermal: base, storage: base}}}"],
+            ["clustering={resolution: {existing: {thermal: base, storage: base}}}", DRYRUN_RUN_OVERRIDE],
         ),
-        ("repo_data/config/config.test.yaml", "cluster_network", ["scenario={clusters: ['4a']}"]),
+        (
+            "repo_data/config/config.test.yaml",
+            "cluster_network",
+            ["scenario={clusters: ['4a']}", DRYRUN_RUN_OVERRIDE],
+        ),
     ],
     ids=lambda v: "+".join(v) if isinstance(v, list) else v,
 )
@@ -195,11 +214,11 @@ def test_resolution_stamp_changes_only_with_the_block(stamp_dir):
     so under ``--rerun-triggers mtime`` a changed block re-runs cluster_network and an unchanged one
     does not.
     """
-    stamp = stamp_dir / "clustering_resolution_c4.yaml"
+    stamp = stamp_dir / "networks" / "clustering_resolution_c4.yaml"
 
     out = _dryrun_cluster_network(None)
     match = re.search(r"^rule cluster_network:\n\s*input: (.*)$", out, re.MULTILINE)
-    assert match and f"resources/{STAMP_RUN}/clustering_resolution_c4.yaml" in match.group(1)
+    assert match and f"resources/{STAMP_RUN}/networks/clustering_resolution_c4.yaml" in match.group(1)
     default = yaml.safe_load(stamp.read_text())
     assert default["existing"] == {
         "hydro": "base",

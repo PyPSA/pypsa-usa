@@ -344,6 +344,19 @@ def test_thermal_base_warns_on_block_and_thermal_override_only():
     assert thermal_base_messages(resolve_resolution("4", {"existing": {"hydro": "base"}}), "4", RENEWABLES) == []
 
 
+def test_thermal_resource_region_warns_of_one_expansion_copy_per_region():
+    res = resolve_resolution("4", {"existing": {"thermal": "resource_region"}})
+    (msg,) = thermal_base_messages(res, "4", RENEWABLES)
+    assert "clustering.resolution.existing.thermal" in msg and "one thermal expansion copy per {simpl} region" in msg
+    res = resolve_resolution(
+        "4", {"existing": {"thermal": "base"}, "overrides": {"CCGT": {"existing": "resource_region"}}}
+    )
+    base, region = thermal_base_messages(res, "4", RENEWABLES)
+    assert "per-unit thermal expansion copies" in base and "overrides.CCGT.existing" in region
+    res = resolve_resolution("4", {"existing": {"hydro": "resource_region", "storage": "resource_region"}})
+    assert thermal_base_messages(res, "4", RENEWABLES) == []
+
+
 def test_thermal_base_is_a_warning_not_an_error():
     validate_clustering_resolution(_config(["4"], {"existing": {"thermal": "base"}}))
 

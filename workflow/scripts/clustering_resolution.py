@@ -167,6 +167,12 @@ _THERMAL_BASE_WARNING = (
     "per-unit thermal expansion copies, not one candidate per cluster bus (known issue, fixed by the "
     "generic thermal candidates follow-up)."
 )
+_THERMAL_REGION_WARNING = (
+    "scenario.clusters {wc!r}: {cells} merge existing thermal units per {{simpl}} region (level "
+    "'resource_region'). New thermal capacity is offered as a copy of each existing extendable thermal "
+    "row, so each cluster bus gets one thermal expansion copy per {{simpl}} region it contains; copies "
+    "of one carrier on one bus with equal costs make the LP degenerate."
+)
 _EXCLUDE_DEPRECATION = (
     "clustering.cluster_network.exclude_carriers is deprecated: {carriers} are translated into "
     "clustering.resolution.overrides at their native level. Write the overrides instead."
@@ -475,23 +481,30 @@ def thermal_base_messages(
     renewable_carriers: Iterable[str] = (),
     storage_carriers: Iterable[str] = (),
 ) -> list[str]:
-    """Warning when existing thermal rows stay per unit (``base``), so expansion copies are per unit.
+    """Warnings when existing thermal rows are not merged per cluster bus, so expansion copies are not either.
+
+    One message for rows kept per unit (``base``) and one for rows merged per
+    ``{simpl}`` region (``resource_region``).
 
     Covers ``existing.thermal`` and every override of a thermal carrier (including
     those translated from ``exclude_carriers``) whose ``existing`` level is ``base``.
     """
     renewable_carriers = list(renewable_carriers)
-    cells = []
-    if resolution.existing.get("thermal") == "base":
-        cells.append("clustering.resolution.existing.thermal")
+    cells: dict[str, list[str]] = {"base": [], "resource_region": []}
+    level = resolution.existing.get("thermal")
+    if level in cells:
+        cells[level].append("clustering.resolution.existing.thermal")
     for carrier, axes in sorted(resolution.overrides.items()):
-        if (axes or {}).get("existing") != "base":
+        level = (axes or {}).get("existing")
+        if level not in cells:
             continue
         if _override_class(carrier, renewable_carriers, storage_carriers) == "thermal":
-            cells.append(f"clustering.resolution.overrides.{carrier}.existing")
-    if not cells:
-        return []
-    return [_THERMAL_BASE_WARNING.format(wc=str(cluster_wc), cells=", ".join(cells))]
+            cells[level].append(f"clustering.resolution.overrides.{carrier}.existing")
+    messages = []
+    for level, template in (("base", _THERMAL_BASE_WARNING), ("resource_region", _THERMAL_REGION_WARNING)):
+        if cells[level]:
+            messages.append(template.format(wc=str(cluster_wc), cells=", ".join(cells[level])))
+    return messages
 
 
 def validate_clustering_resolution(config: Mapping) -> None:
