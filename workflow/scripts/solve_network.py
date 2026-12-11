@@ -323,8 +323,10 @@ def freeze_prior_periods(n: pypsa.Network, prior_period: int):
         # lock in the optimized capacity from the prior period as the starting point
         # for the next period — without this, p_nom still holds the pre-solve value
         # (e.g. 0 for a new-build), so the next period's dispatch constraints would
-        # see the wrong installed capacity
-        c.static.loc[prior, attr] = c.static.loc[prior, attr + "_opt"]
+        # see the wrong installed capacity. Clipped at zero: a barrier solve without
+        # crossover can return a slightly negative value, which would give a
+        # retirable row p_nom_max < 0 = p_nom_min, an infeasible next period
+        c.static.loc[prior, attr] = c.static.loc[prior, attr + "_opt"].clip(lower=0.0)
 
         # freeze all prior-period assets by default; the optimizer cannot add more
         # capacity through assets that have already been built
