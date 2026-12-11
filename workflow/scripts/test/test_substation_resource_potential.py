@@ -22,6 +22,7 @@ from build_substation_resource_potential import (
     caps_per_bus,
     carrier_cf,
     cf_long_frame,
+    coastal_substation_ids,
     substation_adjacency,
     substation_cf_series,
     substation_table,
@@ -241,3 +242,25 @@ def test_cf_parquet_schema_and_round_trip(tmp_path):
     on = back[back["carrier"] == "onwind"].pivot(index="sub_id", columns="step", values="cf")
     on.index = on.index.astype(str)
     np.testing.assert_array_equal(on.loc[["1", "2", "3"]].to_numpy(), steps["onwind"][1].astype(np.float32))
+
+
+# ---------------------------------------------------------------- inland footprint
+
+
+def test_coastal_ids_from_offshore_regions():
+    regions = gpd.GeoDataFrame({"name": ["10.0", "12.0", "99.0"]}, geometry=[box(0, 0, 1, 1)] * 3, crs=4326)
+    ids = coastal_substation_ids(regions, pd.Index(["10", "11", "12"]))
+    assert sorted(ids) == ["10", "12"]
+
+
+def test_inland_footprint_has_no_coastal_substations(tmp_path):
+    """An empty offshore layer (inland footprint) has only a geometry column, also after a round trip."""
+    bus_ids = pd.Index(["1", "2"])
+    empty = gpd.GeoDataFrame(geometry=[], crs=4326)
+    assert "name" not in empty.columns
+    assert len(coastal_substation_ids(empty, bus_ids)) == 0
+    path = tmp_path / "regions_offshore.geojson"
+    empty.to_file(path)
+    back = gpd.read_file(path)
+    assert back.empty
+    assert len(coastal_substation_ids(back, bus_ids)) == 0

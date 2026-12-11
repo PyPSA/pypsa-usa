@@ -76,6 +76,21 @@ def resolve_simpl_mode(value: str) -> str:
     )
 
 
+def select_simpl_path(simpl: str, simplify_network: dict) -> str:
+    """Which branch of ``cluster_simpl`` runs for a ``{simpl}`` value and ``simplify_network`` config.
+
+    Returns ``"resource"`` (resource-quality partition: numeric ``{simpl}`` and
+    ``weighting_strategy: resource``), ``"kmeans"`` (population k-means, every
+    other strategy), ``"county"`` or ``"identity"``. ``resource`` with ``county``
+    or ``""`` is a no-op for the strategy: those modes need no partition.
+    """
+    mode = resolve_simpl_mode(simpl)
+    strategy = (simplify_network or {}).get("weighting_strategy", "population")
+    if mode == "kmeans" and strategy == "resource":
+        return "resource"
+    return mode
+
+
 def build_county_busmap(n: "pypsa.Network") -> "pd.Series":
     """Construct a sub_id -> '<reeds_zone>_<county_fips>' busmap.
 
@@ -225,16 +240,17 @@ if __name__ == "__main__":
     schema_entry = log_network_schema(n, stage="entry")
 
     simpl_mode = resolve_simpl_mode(snakemake.wildcards.simpl)
+    simpl_path = select_simpl_path(snakemake.wildcards.simpl, params.simplify_network)
     configured_strategy = params.simplify_network.get(
         "weighting_strategy",
         "population",
     )
-    if configured_strategy == "resource" and simpl_mode != "kmeans":
+    if configured_strategy == "resource" and simpl_path != "resource":
         logger.info(
             "weighting_strategy 'resource' is a no-op for simpl=%r (no partition runs).",
             snakemake.wildcards.simpl,
         )
-    if simpl_mode == "kmeans" and configured_strategy == "resource":
+    if simpl_path == "resource":
         n_clusters = int(snakemake.wildcards.simpl)
         busmap = build_resource_busmap(
             n,
@@ -263,7 +279,7 @@ if __name__ == "__main__":
             raise AssertionError(f"resource simpl network has {len(n.buses)} buses, expected {n_clusters}")
 
         cluster_regions((busmap,), snakemake.input, snakemake.output)
-    elif simpl_mode in ("kmeans", "county"):
+    elif simpl_path in ("kmeans", "county"):
         if configured_strategy != "population":
             logger.info(
                 "cluster_simpl runs before loads/generators are attached; using "

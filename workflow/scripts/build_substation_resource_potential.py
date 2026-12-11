@@ -60,6 +60,18 @@ def normalise_names(names: Sequence, bus_ids: pd.Index) -> pd.Series:
     return pd.Series(pd.Series(names).astype(str).map(mapped).to_numpy(), index=pd.Index(names).astype(str))
 
 
+def coastal_substation_ids(regions_offshore: gpd.GeoDataFrame, bus_ids: pd.Index) -> pd.Index:
+    """Bus ids of the substations that own an offshore region (the "coastal" substations).
+
+    A footprint far from the coast (e.g. ``model_topology.include: {reeds_state: [UT]}``)
+    has no offshore regions; the empty geojson then reads back without a ``name``
+    column, and no substation is coastal.
+    """
+    if regions_offshore.empty or "name" not in regions_offshore.columns:
+        return pd.Index([], dtype=object)
+    return pd.Index(normalise_names(regions_offshore["name"], bus_ids).dropna().unique())
+
+
 def caps_per_bus(caps: xr.Dataset, bus_ids: pd.Index) -> tuple[pd.Series, float]:
     """``p_nom_max`` summed per bus, and the MW of entries matching no bus."""
     s = caps["p_nom_max"].to_series().astype(float)
@@ -409,7 +421,7 @@ def main(snakemake) -> None:
     bus_ids = pd.Index(n.buses.index.astype(str))
     regions_on = gpd.read_file(snakemake.input.regions_onshore)
     regions_off = gpd.read_file(snakemake.input.regions_offshore)
-    coastal_ids = pd.Index(normalise_names(regions_off["name"], bus_ids).dropna().unique())
+    coastal_ids = coastal_substation_ids(regions_off, bus_ids)
 
     pts = gpd.GeoSeries(gpd.points_from_xy(n.buses["x"], n.buses["y"]), index=bus_ids, crs=4326).to_crs(
         EQUAL_AREA_CRS,

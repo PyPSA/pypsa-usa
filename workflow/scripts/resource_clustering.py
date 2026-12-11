@@ -169,6 +169,12 @@ def hac_features(cf_steps: Mapping[str, pd.DataFrame], ids: pd.Index) -> np.ndar
         values = frame.to_numpy(dtype=np.float64)
         if values.size == 0:
             raise ValueError(f"no CF rows for carrier {c!r}")
+        bad_rows = ~np.isfinite(values).all(axis=1)
+        if bad_rows.any():
+            raise ValueError(
+                f"CF of carrier {c!r} has NaN or infinite values for {int(bad_rows.sum())} of {len(values)} "
+                f"substations, e.g. {list(frame.index[bad_rows][:5])}; rebuild rule build_substation_resource_potential.",
+            )
         mu, sd = values.mean(), values.std()
         if not sd > 0:
             raise ValueError(f"CF of carrier {c!r} has zero variance; cannot standardise")

@@ -25,7 +25,7 @@ sys.path.append(os.path.dirname(__file__))
 import yaml
 from build_substation_resource_potential import substation_adjacency, substation_table
 from cluster_network import apply_focus_weights, normed
-from cluster_simpl import build_resource_busmap
+from cluster_simpl import build_resource_busmap, select_simpl_path
 from resource_clustering import (
     adjacency_matrix,
     allocate_regions,
@@ -305,6 +305,16 @@ def test_hac_features_imputes_the_coastal_mean_profile():
     np.testing.assert_allclose(feats[:, :6], (on - on.mean()) / on.std())
 
 
+def test_hac_features_names_nan_profiles():
+    ids = pd.Index(["1", "2", "3"])
+    onwind = pd.DataFrame(np.random.default_rng(0).uniform(0, 0.5, (3, 4)), index=ids)
+    onwind.iloc[1, 2] = np.nan
+    with pytest.raises(ValueError, match=r"'onwind' has NaN or infinite values for 1 of 3 substations.*'2'"):
+        hac_features({"onwind": onwind}, ids)
+    with pytest.raises(ValueError, match="zero variance"):
+        hac_features({"solar": pd.DataFrame(0.25, index=ids, columns=range(4))}, ids)
+
+
 # ---------------------------------------------------------------- lattices for tests 4-6, 8
 
 
@@ -468,7 +478,8 @@ def test_kmeans_feature_scale_switches_between_space_and_resource():
 # ---------------------------------------------------------------- end-to-end resource busmap
 
 
-def test_build_resource_busmap_end_to_end():
+def _resource_case():
+    """Two 8-substation groups on a lattice, the onwind-rich group second; rule outputs as frames."""
     regions, n = _lattice(4, 4, brick=True)
     n.buses["country"] = ["p1"] * 8 + ["p2"] * 8
     n.buses["load_weight"] = 1.0
@@ -503,6 +514,11 @@ def test_build_resource_busmap_end_to_end():
         ],
     )
     edges = substation_adjacency(regions, n, "polygon", 1000.0)
+    return regions, n, table, cf_long, edges
+
+
+def test_build_resource_busmap_end_to_end():
+    _regions, n, table, cf_long, edges = _resource_case()
     busmap = build_resource_busmap(n, table, cf_long, edges, {"resource_share": 1.0}, ["solar", "onwind"], 6)
     assert busmap.nunique() == 6
     assert busmap.index.equals(n.buses.index)
@@ -517,3 +533,98 @@ def test_build_resource_busmap_end_to_end():
         build_resource_busmap(n, stale, cf_long, edges, {}, ["solar", "onwind"], 6)
     with pytest.raises(ValueError, match="lack carriers"):
         build_resource_busmap(n, table, cf_long, edges, {}, ["solar", "onwind", "offwind_floating"], 6)
+
+
+# ---------------------------------------------------------------- cluster_simpl dispatch
+
+
+@pytest.mark.parametrize(
+    "simpl,strategy,path",
+    [
+        ("6", "resource", "resource"),
+        ("6", "population", "kmeans"),
+        ("6", "demand-capacity", "kmeans"),
+        ("6", None, "kmeans"),
+        ("county", "resource", "county"),
+        ("", "resource", "identity"),
+        ("county", "population", "county"),
+    ],
+)
+def test_select_simpl_path(simpl, strategy, path):
+    block = {"algorithm": "kmeans"} if strategy is None else {"algorithm": "kmeans", "weighting_strategy": strategy}
+    assert select_simpl_path(simpl, block) == path
+
+
+def _run_cluster_simpl(tmp_path, strategy, solver_name="highs"):
+    """Run cluster_simpl.py's __main__ on the lattice case; return the busmap it writes."""
+    import runpy
+    from types import SimpleNamespace
+
+    regions, n, table, cf_long, edges = _resource_case()
+    n.buses["v_nom"] = 230.0
+    n.buses["Pd"] = n.buses["load_weight"]
+    n.buses["LAF_state"] = 1.0 / len(n.buses)
+    n.buses["rec_trading_zone"] = "CA"
+    n.buses["original_reeds_zone"] = n.buses["country"]
+    n.lines["length"] = 10.0
+    n.add("Carrier", "AC")
+    d = tmp_path / strategy
+    d.mkdir()
+    paths = {
+        "network": d / "elec_b.nc",
+        "regions_onshore": d / "regions_onshore.geojson",
+        "regions_offshore": d / "regions_offshore.geojson",
+        "resource_table": d / "table.csv",
+        "resource_cf": d / "cf.parquet",
+        "resource_adjacency": d / "adjacency.csv",
+    }
+    n.export_to_netcdf(paths["network"])
+    regions.to_file(paths["regions_onshore"])
+    gpd.GeoDataFrame(geometry=[], crs=4326).to_file(paths["regions_offshore"])
+    table.rename_axis("sub_id").to_csv(paths["resource_table"])
+    cf_long.to_parquet(paths["resource_cf"], index=False)
+    edges.to_csv(paths["resource_adjacency"], index=False)
+    snakemake = SimpleNamespace(
+        rule="cluster_resources",
+        config={"solving": {"solver": {"name": solver_name}}},
+        log={0: d / "cluster.log"},
+        input=SimpleNamespace(**paths),
+        output=SimpleNamespace(
+            network=d / "elec_s6.nc",
+            busmap=d / "busmap_s6.csv",
+            regions_onshore=d / "regions_onshore_s6.geojson",
+            regions_offshore=d / "regions_offshore_s6.geojson",
+        ),
+        wildcards=SimpleNamespace(simpl="6"),
+        params=SimpleNamespace(
+            aggregation_strategies={},
+            length_factor=1.25,
+            focus_weights=None,  # config.default.yaml: focus_weights: null
+            simplify_network={
+                "algorithm": "kmeans",
+                "weighting_strategy": strategy,
+                "resource_weighting": {"resource_share": 1.0},
+            },
+            resource_carriers=["solar", "onwind"] if strategy == "resource" else [],
+        ),
+    )
+    scripts = Path(__file__).resolve().parents[1]
+    runpy.run_path(str(scripts / "cluster_simpl.py"), init_globals={"snakemake": snakemake}, run_name="__main__")
+    busmap = pd.read_csv(snakemake.output.busmap, dtype=str).set_index("sub_id")["cluster_bus"]
+    return busmap, (n, table, cf_long, edges)
+
+
+def test_cluster_simpl_script_takes_the_resource_path(tmp_path):
+    busmap, (n, table, cf_long, edges) = _run_cluster_simpl(tmp_path, "resource")
+    expected = build_resource_busmap(n, table, cf_long, edges, {"resource_share": 1.0}, ["solar", "onwind"], 6)
+    expected.index = expected.index.astype(str)
+    assert busmap.sort_index().to_dict() == expected.astype(str).sort_index().to_dict()
+
+
+def test_cluster_simpl_script_keeps_the_population_path(tmp_path, solver):
+    busmap, (n, *_rest) = _run_cluster_simpl(tmp_path, "population", solver)
+    assert busmap.nunique() == 6
+    # population k-means ignores the resource tables: with uniform load_weight both groups of
+    # 8 substations get 3 regions each, where the resource path gives the onwind-rich group more
+    group = (n.buses["country"] + n.buses["sub_network"]).reindex(busmap.index)
+    assert busmap.groupby(group).nunique().tolist() == [3, 3]
