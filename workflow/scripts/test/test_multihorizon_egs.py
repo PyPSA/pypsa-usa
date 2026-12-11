@@ -128,3 +128,94 @@ def test_egs_vintages_build_at_most_the_remaining_potential():
     assert status == "ok"
     built = n.generators.loc[["z1 EGS Q1 2040", "z1 EGS Q1 2050"], "p_nom_opt"].sum()
     assert built <= 3.0 + 1e-6
+
+
+def _egs_source_network(qualities: dict[int, float], periods: list[int]) -> pypsa.Network:
+    """1 bus, EGS rows ``"z1 EGS Q<q>"`` sharing ``land_region="z1"`` as add_electricity writes them."""
+    n = pypsa.Network()
+    n.snapshots = get_multiindex_snapshots(
+        sns_config={"start": "2030-01-01 00:00", "end": "2030-01-01 01:00", "inclusive": "both"},
+        invest_periods=periods,
+    )
+    n.set_investment_periods(periods=periods)
+    n.add("Bus", "z1", carrier="AC")
+    n.add("Carrier", ["AC", "EGS", "backup"], co2_emissions=0)
+    for q, p_nom_max in qualities.items():
+        n.add(
+            "Generator",
+            f"z1 EGS Q{q}",
+            bus="z1",
+            carrier="EGS",
+            p_nom_extendable=True,
+            p_nom_max=p_nom_max,
+            capital_cost=1.0,
+            p_max_pu=pd.Series(0.9, index=n.snapshots),
+            build_year=2030,
+            lifetime=25,
+            land_region="z1",
+        )
+    return n
+
+
+def test_egs_tiers_are_separate_land_groups_with_one_period():
+    """With one period the source rows are kept: each tier is still its own land group."""
+    n = _egs_source_network({1: 10.0, 2: 20.0}, [2030])
+
+    sources = aec.egs_source_generators(n)
+
+    assert sources.land_region.to_dict() == {"z1 EGS Q1": "z1 EGS Q1", "z1 EGS Q2": "z1 EGS Q2"}
+    assert n.generators.loc[sources.index, "land_region"].to_dict() == sources.land_region.to_dict()
+
+    n.optimize.create_model(multi_investment_periods=True)
+    add_land_use_constraints(n)
+    rhs = n.model.constraints["land_use_constraint"].rhs.to_pandas()
+    assert rhs.to_dict() == {("EGS", "z1 EGS Q1"): 10.0, ("EGS", "z1 EGS Q2"): 20.0}
+
+
+def test_egs_tiers_build_their_own_potential_with_one_period():
+    """Both tiers can be built to their own potential, 30 MW in all, not 20 MW together."""
+    n = _egs_source_network({1: 10.0, 2: 20.0}, [2030])
+    aec.egs_source_generators(n)
+    n.add("Load", "load", bus="z1", p_set=50.0)
+    n.add("Generator", "backup", bus="z1", carrier="backup", p_nom=100.0, marginal_cost=1000.0, land_region="")
+
+    status, _ = n.optimize(
+        multi_investment_periods=True,
+        solver_name="highs",
+        extra_functionality=lambda network, snapshots: add_land_use_constraints(network),
+    )
+
+    assert status == "ok"
+    built = n.generators.p_nom_opt
+    assert built["z1 EGS Q1"] == pytest.approx(10.0, abs=1e-4)
+    assert built["z1 EGS Q2"] == pytest.approx(20.0, abs=1e-4)
+
+
+def test_egs_grouping_is_the_same_with_one_period_and_several():
+    """The vintages of several periods carry the land region the source rows get with one period."""
+    single = _egs_source_network({1: 10.0, 2: 20.0}, [2030])
+    single_regions = aec.egs_source_generators(single).land_region
+
+    n = _egs_source_network({1: 10.0, 2: 20.0}, PERIODS)
+    sources = aec.egs_source_generators(n)
+    costs = pd.DataFrame({"capex_per_kw": {"EGS": 5000.0}})
+    costs_dict = dict.fromkeys(PERIODS, costs)
+    for year in PERIODS:
+        aec.attach_multihorizon_egs(n, costs_dict[year], costs_dict, sources, year)
+    n.remove("Generator", sources.index)
+
+    vintages = n.generators.query("carrier == 'EGS'")
+    assert len(vintages) == 2 * len(PERIODS)
+    tier = vintages.index.str.extract(r"(EGS Q\d)", expand=False)
+    for source, region in single_regions.items():
+        same_tier = vintages.land_region[tier == source.removeprefix("z1 ")]
+        assert set(same_tier) == {region}
+
+
+def test_egs_land_region_keeps_a_tier_already_set():
+    """Applied to rows that already carry their tier (the source rows, then their copies), nothing changes."""
+    gens = pd.DataFrame(
+        {"bus": ["z1", "z1"], "land_region": ["z1 EGS Q1", "z1 EGS Q2"]},
+        index=["z1 EGS Q1", "z1 EGS Q2 2040"],
+    )
+    assert aec.egs_land_region(gens).to_dict() == {"z1 EGS Q1": "z1 EGS Q1", "z1 EGS Q2 2040": "z1 EGS Q2"}
