@@ -38,12 +38,16 @@ EMISSIONS_DATA = [
 
 LIFETIME_DATA = [
     {"pypsa-name": "coal", "parameter": "lifetime", "value": 70},
-    {"pypsa-name": "oil", "parameter": "lifetime", "value": 55},  # using gas CT
+    # former gas-CT value, not re-estimated (docs/source/data-lifetimes.md)
+    {"pypsa-name": "oil", "parameter": "lifetime", "value": 55},
     # Confirm with Jabs / NREL. 30 is way too small
     {"pypsa-name": "geothermal", "parameter": "lifetime", "value": 70},
     {"pypsa-name": "waste", "parameter": "lifetime", "value": 55},  # using gas CT
+    # CCGT 55: US median survival not reached (88 % of capacity operating at 55 y), prior kept;
+    # OCGT 53: US capacity-weighted median survival age of gas combustion turbines (EIA-860).
+    # Source: repo_data/unit_lifetimes/eia_unit_lifetimes.csv, docs/source/data-lifetimes.md.
     {"pypsa-name": "CCGT", "parameter": "lifetime", "value": 55},
-    {"pypsa-name": "OCGT", "parameter": "lifetime", "value": 55},
+    {"pypsa-name": "OCGT", "parameter": "lifetime", "value": 53},
     {"pypsa-name": "CCGT-95CCS", "parameter": "lifetime", "value": 55},
     {"pypsa-name": "CCGT-97CCS", "parameter": "lifetime", "value": 55},
     {"pypsa-name": "coal-95CCS", "parameter": "lifetime", "value": 70},

@@ -1103,6 +1103,7 @@ rule add_electricity:
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore_s{simpl}.geojson",
         reeds_shapes=GEOSPATIAL + "{interconnect}/reeds_shapes.geojson",
         powerplants="resources/powerplants/powerplants.csv",
+        unit_lifetimes="repo_data/unit_lifetimes/eia_unit_lifetimes.csv",
         # keyed by base-grid bus id, so it follows the selected grid (the HIFLD
         # build re-keys BE's plants onto HIFLD buses by coordinate)
         plants_breakthrough=base_grid_file("plant"),

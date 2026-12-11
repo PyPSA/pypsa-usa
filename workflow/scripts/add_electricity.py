@@ -41,6 +41,7 @@ from regional_cost import (
     renewable_interconnection_enabled,
 )
 from sklearn.neighbors import BallTree
+from unit_lifetimes import cost_lifetime, existing_unit_lifetimes, load_unit_lifetimes
 
 idx = pd.IndexSlice
 
@@ -762,7 +763,16 @@ def attach_conventional_generators(
     extendable_carriers: list,
     renewable_carriers: list,
     unit_commitment=None,
+    unit_lifetimes: pd.Series | None = None,
 ):
+    """Attach the existing conventional fleet.
+
+    ``unit_lifetimes`` (``unit_lifetimes.load_unit_lifetimes``) maps an EIA
+    ``technology_description`` to an evidence-based lifetime; units whose
+    technology it does not cover keep the cost-table lifetime of their carrier.
+    """
+    if unit_lifetimes is None:
+        unit_lifetimes = pd.Series(dtype=float)
     carriers = [
         carrier
         for carrier in set(conventional_carriers) | set(extendable_carriers["Generator"])
@@ -848,7 +858,7 @@ def attach_conventional_generators(
         marginal_cost=plants.marginal_cost,
         capital_cost=plants.annualized_capex_fom,
         build_year=plants.build_year.astype(int).fillna(0),
-        lifetime=plants.carrier.map(costs.lifetime),
+        lifetime=existing_unit_lifetimes(plants, costs, unit_lifetimes),
         committable=unit_commitment,
         **committable_attrs,
     )
@@ -1073,7 +1083,10 @@ def attach_egs(
     if (car not in carriers) and (car not in extendable_carriers["Generator"]):
         return
     add_missing_carriers(n, carriers)
-    capital_recovery_period = 25  # Following EGS supply curves by Aljubran et al. (2024)
+    # Both follow the EGS supply curves of Aljubran et al. (2024). The recovery period
+    # only annualizes capital cost; the lifetime decides which periods a vintage is active in.
+    egs_lifetime = 25
+    egs_capital_recovery_period = 25
     discount_rate = 0.07  # load_costs(snakemake.input.tech_costs).loc["geothermal", "wacc_real"]
     drilling_cost = egs_config["drilling_cost"]
 
@@ -1105,7 +1118,8 @@ def attach_egs(
         # TODO: come up with proper values for these params
 
         df_specs["capital_cost"] = 1000 * (
-            df_specs["capital_cost"] * calculate_annuity(capital_recovery_period, discount_rate) + df_specs["fixed_om"]
+            df_specs["capital_cost"] * calculate_annuity(egs_capital_recovery_period, discount_rate)
+            + df_specs["fixed_om"]
         )  # convert and annualize USD/kW to USD/MW-year
         df_specs["efficiency"] = 1.0
 
@@ -1188,7 +1202,7 @@ def attach_egs(
                 efficiency=efficiency,
                 p_max_pu=bus_profiles,
                 build_year=n.investment_periods[0],
-                lifetime=capital_recovery_period,
+                lifetime=egs_lifetime,
                 land_region=bus_list,
             )
 
@@ -1816,7 +1830,10 @@ def _attach_remote_firm(
         marginal_cost=firm["marginal_cost"],
         capital_cost=firm["carrier"].map(lambda c: _cost(costs, c, "annualized_capex_fom", 0.0)),
         build_year=firm["build_year"].astype(int),
-        lifetime=firm["carrier"].map(lambda c: _cost(costs, c, "lifetime", np.inf)),
+        # cost_lifetime, not _cost: a blank cost-table lifetime (hydro) arrives as
+        # 0.0 and would leave the unit (e.g. the Hoover entitlements) active in
+        # no investment period.
+        lifetime=firm["carrier"].map(lambda c: cost_lifetime(costs, c)),
         **kwargs,
     )
     n.generators.loc[firm.index, "vom_cost"] = firm["vom"]
@@ -1889,7 +1906,7 @@ def _attach_remote_vre(
         marginal_cost=vre["carrier"].map(lambda c: _cost(costs, c, "marginal_cost", 0.0)),
         capital_cost=vre["carrier"].map(lambda c: _cost(costs, c, "annualized_capex_fom", 0.0)),
         build_year=vre["build_year"].astype(int),
-        lifetime=vre["carrier"].map(lambda c: _cost(costs, c, "lifetime", np.inf)),
+        lifetime=vre["carrier"].map(lambda c: cost_lifetime(costs, c)),
         p_max_pu=p_max_pu,
     )
     return dropped
@@ -1915,7 +1932,7 @@ def _attach_remote_batteries(n: pypsa.Network, batteries: pd.DataFrame, costs: p
         # so remote and in-state batteries are sized on the same convention.
         max_hours=batteries["duration"] / efficiency,
         build_year=batteries["build_year"].astype(int),
-        lifetime=_cost(costs, "4hr_battery_storage", "lifetime", np.inf),
+        lifetime=cost_lifetime(costs, "4hr_battery_storage"),
         efficiency_store=efficiency,
         efficiency_dispatch=efficiency,
         cyclic_state_of_charge=True,
@@ -2298,6 +2315,7 @@ def main(snakemake):
         extendable_carriers,
         renewable_carriers,
         unit_commitment=params.conventional["unit_commitment"],
+        unit_lifetimes=load_unit_lifetimes(snakemake.input.unit_lifetimes),
     )
     check_ambient_derate_not_enabled(params.conventional)
     apply_seasonal_capacity_derates(
