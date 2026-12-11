@@ -30,11 +30,12 @@ These change results for the runs they affect.
   (`electricity: demand: profile: eia`). Each balancing area's demand was spread over its
   buses inside the footprint, so a footprint holding a small part of an area (PACW and WALC
   in a California run) received all of that area's demand. `build_base_network` now sets a
-  per-bus `LAF_ba`, the bus's share of its balancing area's load weight on the national bus
-  set, the same way `LAF_state` is set for states, and `build_demand` weights by it. Runs
-  whose footprint holds whole balancing areas are unchanged. A base network built before
-  this release has no `LAF_ba` and keeps the old weights; rebuild `elec_base_network.nc` to
-  pick up the fix.
+  per-bus `LAF_ba`, the bus's share of its balancing area's load weight over the buses of
+  the interconnect before the footprint is cut out, and `build_demand` weights by it. Runs
+  whose footprint holds whole balancing areas of their interconnect, such as a run of a
+  whole interconnect, are unchanged. A base network built before this release has no
+  `LAF_ba` and keeps the old weights, with only a warning in the `build_electrical_demand`
+  log; rebuild `elec_base_network.nc` to pick up the fix.
 
 ## v1.1.0 (2026-12-05)
 
