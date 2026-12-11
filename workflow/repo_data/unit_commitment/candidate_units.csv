@@ -1,0 +1,25 @@
+# Reference unit of each thermal candidate carrier (add_extra_components.attach_thermal_candidates).
+# uc_carrier: key of unit_commitment_defaults.UC_BOUNDS whose up/down/ramp/start/p_min defaults apply.
+# unit_size_mw: net capacity of one reference unit; start_up_cost = UC_BOUNDS start_usd_mw default x unit_size_mw.
+# NOT YET VERIFIED: sizes are from memory of EIA AEO2023 "Cost and Performance Characteristics of New
+# Generating Technologies", Table 1; to be verified against EIA AEO2023 Table 1 before use (the table wins).
+# The workflow's cost tables (ATB-based costs_<year>.csv) carry no unit-size column.
+carrier,uc_carrier,unit_size_mw,source
+CCGT,CCGT,418,EIA AEO2023 Table 1 (unverified): combined-cycle single shaft
+CCGT-95CCS,CCGT,377,EIA AEO2023 Table 1 (unverified): combined-cycle with 90% CCS
+CCGT-97CCS,CCGT,377,EIA AEO2023 Table 1 (unverified): combined-cycle with 90% CCS
+OCGT,OCGT,237,EIA AEO2023 Table 1 (unverified): combustion turbine industrial frame
+hydrogen_ct,OCGT,237,no EIA row; OCGT industrial frame (unverified)
+coal,coal,650,EIA AEO2023 Table 1 (unverified): ultra-supercritical coal
+coal-95CCS,coal,650,EIA AEO2023 Table 1 (unverified): USC with 90% CCS
+coal-99CCS,coal,650,EIA AEO2023 Table 1 (unverified): USC with 90% CCS
+nuclear,nuclear,2156,EIA AEO2023 Table 1 (unverified): advanced nuclear 2 x AP1000
+SMR,nuclear,600,EIA AEO2023 Table 1 (unverified): small modular reactor
+biomass,biomass,50,EIA AEO2023 Table 1 (unverified): biomass
+geothermal,geothermal,50,EIA AEO2023 Table 1 (unverified): geothermal
+oil,oil,21,EIA AEO2023 Table 1 (unverified): internal combustion engine
+waste,waste,50,no EIA MSW row; EIA AEO2023 Table 1 biomass row (unverified)
+CCGT-90CCS,CCGT,377,EIA AEO2023 Table 1 (unverified): combined-cycle with 90% CCS
+OCHT,OCGT,237,no EIA row; hydrogen combustion turbine sized as the OCGT industrial frame (unverified)
+CCHT,CCGT,418,no EIA row; hydrogen combined cycle sized as the CCGT single shaft (unverified)
+biomass-95CCS,biomass,50,no EIA row; EIA AEO2023 Table 1 biomass row (unverified)

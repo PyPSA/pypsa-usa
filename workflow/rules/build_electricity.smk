@@ -1362,6 +1362,7 @@ rule add_extra_components:
             else []
         ),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
+        candidate_units="repo_data/unit_commitment/candidate_units.csv",
         reg_cap_cost_diff=(
             "repo_data/costs/reg_cap_cost_diff_default.csv"
             if config["costs"].get("regional_multipliers", {}).get("enable", False)
@@ -1383,6 +1384,11 @@ rule add_extra_components:
         exclude_carriers=config_provider(
             "clustering", "cluster_network", "exclude_carriers", default=[]
         ),
+        unit_commitment=config_provider("conventional", "unit_commitment"),
+        dynamic_fuel_price=config_provider(
+            "conventional", "dynamic_fuel_price", "enable", default=False
+        ),
+        min_year=config_provider("costs", "min_year", default=None),
     output:
         NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}_ec.nc",
     log:

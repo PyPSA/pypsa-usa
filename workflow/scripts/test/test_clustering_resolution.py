@@ -33,7 +33,6 @@ from clustering_resolution import (
     resolution_text,
     resolve_resolution,
     stamp_file,
-    thermal_base_messages,
     validate_clustering_resolution,
 )
 
@@ -367,45 +366,22 @@ def test_validate_logs_letter_deprecation_and_nothing_for_a_plain_integer(caplog
     assert caplog.records == []
 
 
-# --------------------------------------------------------------------------- per-unit thermal warning
+# --------------------------------------------------------------------------- thermal kept per unit
 
 
 @pytest.mark.parametrize("wc", ["4c", "4a", "all"])
-def test_thermal_base_warns_on_letters_and_all(wc, caplog):
+def test_thermal_base_logs_no_expansion_warning(wc, caplog):
+    """New thermal capacity is one generic candidate per cluster bus whatever the existing level."""
     with caplog.at_level(logging.WARNING, logger="clustering_resolution"):
         validate_clustering_resolution(_config([wc]))
-    assert any(
-        "per-unit thermal expansion copies" in r.message and "existing.thermal" in r.message for r in caplog.records
-    )
+    assert not any("expansion cop" in r.message for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="clustering_resolution"):
+        validate_clustering_resolution(_config(["4"], {"existing": {"thermal": "resource_region"}}))
+    assert caplog.records == []
 
 
-def test_thermal_base_warns_on_block_and_thermal_override_only():
-    res = resolve_resolution("4", {"existing": {"thermal": "base"}})
-    (msg,) = thermal_base_messages(res, "4", RENEWABLES)
-    assert "clustering.resolution.existing.thermal" in msg
-    res = resolve_resolution("4", {"overrides": {"CCGT": {"existing": "base"}, "battery": {"existing": "base"}}})
-    (msg,) = thermal_base_messages(res, "4", RENEWABLES)
-    assert "overrides.CCGT.existing" in msg
-    assert "battery" not in msg
-    assert thermal_base_messages(resolve_resolution("4", None), "4", RENEWABLES) == []
-    assert thermal_base_messages(resolve_resolution("4s", None), "4s", RENEWABLES) == []
-    assert thermal_base_messages(resolve_resolution("4", {"existing": {"hydro": "base"}}), "4", RENEWABLES) == []
-
-
-def test_thermal_resource_region_warns_of_one_expansion_copy_per_region():
-    res = resolve_resolution("4", {"existing": {"thermal": "resource_region"}})
-    (msg,) = thermal_base_messages(res, "4", RENEWABLES)
-    assert "clustering.resolution.existing.thermal" in msg and "one thermal expansion copy per {simpl} region" in msg
-    res = resolve_resolution(
-        "4", {"existing": {"thermal": "base"}, "overrides": {"CCGT": {"existing": "resource_region"}}}
-    )
-    base, region = thermal_base_messages(res, "4", RENEWABLES)
-    assert "per-unit thermal expansion copies" in base and "overrides.CCGT.existing" in region
-    res = resolve_resolution("4", {"existing": {"hydro": "resource_region", "storage": "resource_region"}})
-    assert thermal_base_messages(res, "4", RENEWABLES) == []
-
-
-def test_thermal_base_is_a_warning_not_an_error():
+def test_thermal_base_is_accepted():
     validate_clustering_resolution(_config(["4"], {"existing": {"thermal": "base"}}))
 
 

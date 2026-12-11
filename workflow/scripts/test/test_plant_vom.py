@@ -10,7 +10,7 @@
 
 import os
 import sys
-from types import SimpleNamespace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -23,6 +23,7 @@ from _helpers import get_multiindex_snapshots
 from add_electricity import apply_dynamic_pricing
 from add_sectors import convert_generators_2_links
 from build_powerplants import filter_outliers_zscore
+from resource_region import fill_region_columns
 from solve_network import freeze_prior_periods
 
 pytestmark = pytest.mark.fast
@@ -196,18 +197,6 @@ def test_renewable_copies_keep_fleet_values(fleet_network):
     assert n.generators.at["solar1", "marginal_cost"] == solar_mc
 
 
-def test_new_carrier_generators_get_vom(fleet_network, monkeypatch):
-    n = fleet_network
-    monkeypatch.setattr(aec, "snakemake", SimpleNamespace(config={"costs": {}}), raising=False)
-    n.add("Carrier", "CCGT")  # CO2 intensity is looked up on the base technology
-
-    aec.attach_multihorizon_new_generators(n, COSTS, ["CCGT-95CCS"], 2030)
-
-    new = n.generators[n.generators.carrier == "CCGT-95CCS"]
-    assert len(new) == len(n.buses)
-    assert (new.vom_cost == 6.0).all()
-
-
 @pytest.fixture
 def nuclear_network(fleet_network):
     """fleet_network with an extendable nuclear plant at z1 that has an availability series."""
@@ -249,34 +238,61 @@ NUCLEAR_COSTS = pd.concat(
     ],
 )
 
+UNITS_CSV = Path(__file__).resolve().parents[2] / "repo_data" / "unit_commitment" / "candidate_units.csv"
+
 
 def test_nuclear_plant_gets_no_expanding_duplicate(nuclear_network):
-    """New nuclear is offered once per bus, not also as a copy of each existing plant (#632)."""
+    """New nuclear is offered once per bus, not also as a copy of each existing plant (#632).
+
+    ``attach_generator_and_storage_options`` splits every thermal carrier, nuclear
+    included, with ``add_candidates=False``; a carrier split with
+    ``add_candidates=True`` keeps its expanding twin.
+    """
     n = nuclear_network
 
-    aec.split_retirement_gens(n, NUCLEAR_COSTS, ["gas", "nuclear"], economic=True, new_build_carriers={"nuclear"})
+    aec.split_retirement_gens(n, NUCLEAR_COSTS, ["nuclear"], economic=True, add_candidates=False)
+    aec.split_retirement_gens(n, NUCLEAR_COSTS, ["gas"], economic=True)
 
     assert "nuke1 existing" in n.generators.index
     assert "nuke1" not in n.generators.index
-    assert "gas2" in n.generators.index  # other carriers still expand at their plants
+    assert "gas2" in n.generators.index  # a carrier split with add_candidates still expands at its plant
     # the availability series follows the plant to its new name and leaves no orphan
     assert (n.generators_t.p_max_pu["nuke1 existing"] == 0.9).all()
     assert "nuke1" not in n.generators_t.p_max_pu.columns
     n.consistency_check()
 
 
-def test_one_new_nuclear_generator_per_bus(nuclear_network, monkeypatch):
+@pytest.mark.parametrize("retirement", ["economic", "technical"])
+def test_one_new_nuclear_generator_per_bus(nuclear_network, retirement):
+    """Through the generator section of main: one generic nuclear candidate per bus, none per plant (#632)."""
     n = nuclear_network
-    monkeypatch.setattr(aec, "snakemake", SimpleNamespace(config={"costs": {}}), raising=False)
-    aec.split_retirement_gens(n, NUCLEAR_COSTS, ["gas", "nuclear"], economic=True, new_build_carriers={"nuclear"})
+    elec_config = {
+        "renewable_carriers": ["onwind", "solar"],
+        "extendable_carriers": {"Generator": ["nuclear"], "StorageUnit": []},
+    }
 
-    aec.attach_multihorizon_new_generators(n, NUCLEAR_COSTS, ["nuclear"], 2030)
+    thermal = aec.attach_generator_and_storage_options(
+        n,
+        {2030: NUCLEAR_COSTS},
+        elec_config,
+        retirement=retirement,
+        units=aec.load_candidate_units(UNITS_CSV),
+        unit_commitment=False,
+    )
 
-    buildable = n.generators[(n.generators.carrier == "nuclear") & ~n.generators.index.str.contains("existing")]
+    nuclear = n.generators[n.generators.carrier == "nuclear"]
+    plant = "nuke1 existing" if retirement == "economic" else "nuke1"
+    buildable = nuclear.drop(index=plant)
     assert buildable.index.tolist() == ["z1 nuclear_2030", "z2 nuclear_2030", "z3 nuclear_2030"]
     assert buildable.bus.is_unique
+    # the plant itself has no expanding duplicate: it keeps its capacity and is the only other nuclear row
+    assert nuclear.at[plant, "p_nom"] == 1000
+    assert (buildable.p_nom == 0).all() and buildable.p_nom_extendable.all()
     # the new units take the availability of the existing fleet
     assert buildable.p_max_pu.tolist() == pytest.approx([0.9] * 3)
+    fill_region_columns(n)
+    aec.check_generator_invariants(n, thermal)
+    n.consistency_check()
 
 
 # ---------------------------------------------------------------------------

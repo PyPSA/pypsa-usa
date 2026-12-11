@@ -8,120 +8,12 @@ import duckdb
 import numpy as np
 import pandas as pd
 from _helpers import configure_logging, weighted_avg
+from unit_commitment_defaults import UC_BOUNDS, UC_CARRIERS
 
 logger = logging.getLogger(__name__)
 
-
-# ======================================================================
-# Unit-commitment parameter bounds
-# ======================================================================
-# The UC columns written to powerplants.csv come from the WECC ADS merge and,
-# where ADS has no match, from `impute_missing_plant_data` group means. Both
-# paths produce values that are physically impossible for the unit they land
-# on:
-#   * absolute ($, not $/MW) start-up costs imputed onto sub-MW units, giving
-#     start costs up to 1e6 $/MW,
-#   * baseload min-up/min-down times imputed onto aircraft-derivative peakers,
-#   * EIA-860 `minimum_load_mw` reported at plant level but joined to a single
-#     sub-unit, giving minimum_load_mw > p_nom (p_min_pu > 1),
-#   * NaNs, which `add_electricity` otherwise fills with the PyPSA defaults
-#     (min_up_time=0, min_down_time=0, start_up_cost=0) — i.e. a unit that is
-#     infinitely flexible and free to cycle.
-# With `conventional.unit_commitment: true` every one of those either distorts
-# the dispatch or makes the MILP infeasible, so they are clamped here, at the
-# source, rather than in each consumer.
-#
-# Bounds are per carrier and deliberately wide: the intent is to remove the
-# impossible, not to overwrite plausible unit-specific data.
-#
-# Keys, all applied only to the committable (conventional thermal) carriers:
-#   up_h / down_h : (min, max, default) minimum up / down time, in HOURS.
-#                   `add_electricity` hands these to PyPSA's `min_up_time` /
-#                   `min_down_time`, whose unit is SNAPSHOTS — the hours->
-#                   snapshots rescale happens in prepare_network when the
-#                   `{opts}` string reduces the temporal resolution.
-#   ramp          : (min, max, default) ramp limit, per-unit of p_nom per HOUR.
-#   start_usd_mw  : (min, max, default) start-up cost in $ per MW of p_nom.
-#   p_min_pu      : (max, default) minimum stable level as a fraction of p_nom.
-UC_CARRIERS = ("nuclear", "coal", "CCGT", "OCGT", "oil", "biomass", "geothermal", "waste")
-
-UC_BOUNDS = {
-    # Nuclear cycles on refueling timescales; NRC/EPRI load-follow studies put
-    # min up/down at ~1 day, ramp at ~5-25 %/h, start cost ~100 $/MW, and a
-    # minimum stable level of 40-60 % (French load-follow practice).
-    "nuclear": {
-        "up_h": (8.0, 168.0, 24.0),
-        "down_h": (8.0, 168.0, 24.0),
-        "ramp": (0.05, 1.0, 0.25),
-        "start_usd_mw": (20.0, 500.0, 100.0),
-        "p_min_pu": (0.90, 0.50),
-    },
-    # Coal steam: NREL/Intertek cycling study — warm start 4-12 h, min load
-    # 25-50 % of rating, ramp 20-60 %/h, warm-start cost 100-300 $/MW.
-    "coal": {
-        "up_h": (2.0, 48.0, 8.0),
-        "down_h": (2.0, 48.0, 8.0),
-        "ramp": (0.10, 1.0, 0.40),
-        "start_usd_mw": (30.0, 600.0, 200.0),
-        "p_min_pu": (0.80, 0.40),
-    },
-    # Combined cycle: CAISO/WECC ADS typical min up 2-6 h, min down 4-8 h,
-    # min load 30-50 % (1x1 mode), ramp 40-100 %/h, warm start 50-100 $/MW.
-    "CCGT": {
-        "up_h": (1.0, 24.0, 4.0),
-        "down_h": (1.0, 24.0, 6.0),
-        "ramp": (0.20, 1.0, 0.60),
-        "start_usd_mw": (20.0, 300.0, 75.0),
-        "p_min_pu": (0.80, 0.40),
-    },
-    # Simple-cycle CT: designed to start in <1 h; min up/down 1 h, full-range
-    # ramp, min load 20-50 %, start cost 80-120 $/MW (NREL cycling study).
-    "OCGT": {
-        "up_h": (1.0, 8.0, 1.0),
-        "down_h": (1.0, 8.0, 1.0),
-        "ramp": (0.20, 1.0, 1.0),
-        "start_usd_mw": (20.0, 300.0, 100.0),
-        "p_min_pu": (0.70, 0.30),
-    },
-    # Oil-fired units in the fleet are overwhelmingly small recip/CT peakers;
-    # treat them like OCGT but allow a slightly wider start-cost band because
-    # distillate start fuel is expensive.
-    "oil": {
-        "up_h": (1.0, 8.0, 1.0),
-        "down_h": (1.0, 8.0, 1.0),
-        "ramp": (0.20, 1.0, 1.0),
-        "start_usd_mw": (20.0, 400.0, 100.0),
-        "p_min_pu": (0.70, 0.30),
-    },
-    # Biomass steam: small stoker/BFB boilers, cycled rarely; min up/down of a
-    # few hours, slow ramp, min load ~40 %.
-    "biomass": {
-        "up_h": (1.0, 24.0, 4.0),
-        "down_h": (1.0, 24.0, 4.0),
-        "ramp": (0.05, 1.0, 0.30),
-        "start_usd_mw": (10.0, 300.0, 60.0),
-        "p_min_pu": (0.80, 0.40),
-    },
-    # Geothermal binary/flash plants run baseload; ADS reports zero start cost
-    # for every unit, which under UC makes cycling free. Floor it so the model
-    # does not use geothermal as a zero-cost switching resource.
-    "geothermal": {
-        "up_h": (1.0, 24.0, 8.0),
-        "down_h": (1.0, 24.0, 6.0),
-        "ramp": (0.05, 1.0, 0.20),
-        "start_usd_mw": (5.0, 200.0, 30.0),
-        "p_min_pu": (0.90, 0.50),
-    },
-    # MSW/landfill-gas steam: baseload-ish, must keep burning feedstock; same
-    # envelope as biomass.
-    "waste": {
-        "up_h": (1.0, 24.0, 6.0),
-        "down_h": (1.0, 24.0, 4.0),
-        "ramp": (0.05, 1.0, 0.30),
-        "start_usd_mw": (5.0, 200.0, 30.0),
-        "p_min_pu": (0.80, 0.40),
-    },
-}
+# UC_CARRIERS / UC_BOUNDS live in unit_commitment_defaults (shared with
+# add_extra_components); importers of build_powerplants keep working.
 
 
 def _clamp_series(
@@ -737,6 +629,108 @@ def impute_missing_plant_data(
     return plants_merged.set_index("generator_name")
 
 
+# Provenance labels of `vom` (column `vom_source` of powerplants.csv), in the
+# order the imputation steps run.
+VOM_SOURCE_LABELS = (
+    "reported",  # WECC ADS value
+    "tech_decade",  # capacity-weighted mean over technology_description x build_decade
+    "prime_mover_decade",  # ... over prime_mover_code x build_decade
+    "carrier_decade",  # ... over carrier x build_decade
+    "technology",  # ... over technology_description (UC_CARRIERS rows only)
+    "carrier",  # ... over carrier
+    "missing",  # still NaN
+)
+
+# Operational statuses whose thermal rows must carry a finite marginal cost.
+ACTIVE_STATUSES = ("existing", "proposed")
+
+
+def fill_missing_by_group(
+    plants: pd.DataFrame,
+    by: str | list[str],
+    field: str,
+    weight: str = "p_nom",
+) -> pd.Series:
+    """Fill NaN ``field`` values with the ``weight``-weighted mean of their ``by`` group.
+
+    Unlike :func:`impute_missing_plant_data` this never drops a row: a row whose
+    group key is NaN, or whose group has no usable value, keeps its NaN. Only
+    rows with a finite value and a positive weight enter a group mean. The
+    result is aligned positionally with ``plants`` (same index, same order).
+    """
+    by = [by] if isinstance(by, str) else list(by)
+    values = pd.to_numeric(plants[field], errors="coerce").astype(float)
+    weights = pd.to_numeric(plants[weight], errors="coerce").astype(float)
+    usable = values.notna() & weights.notna() & (weights > 0)
+
+    keys = plants[by].reset_index(drop=True)
+    frame = keys.assign(
+        _weighted=(values * weights).where(usable).to_numpy(),
+        _weight=weights.where(usable).to_numpy(),
+    )
+    sums = frame.groupby(by, dropna=True)[["_weighted", "_weight"]].sum(min_count=1)
+    means = (sums["_weighted"] / sums["_weight"]).rename("_mean").reset_index()
+    looked_up = keys.merge(means, on=by, how="left", sort=False)["_mean"].to_numpy()
+
+    filled = np.where(values.isna().to_numpy(), looked_up, values.to_numpy())
+    return pd.Series(filled, index=plants.index, name=field)
+
+
+def _mark_filled(plants: pd.DataFrame, label: str) -> None:
+    """Label rows whose ``vom`` was filled since the last step with ``label``."""
+    newly = (plants["vom_source"].eq("missing") & plants["vom"].notna()).to_numpy()
+    plants.loc[newly, "vom_source"] = label
+
+
+def apply_vom_fallbacks(plants: pd.DataFrame) -> pd.DataFrame:
+    """Fill the VOM still missing on UC_CARRIERS rows: technology, then carrier.
+
+    Runs after the three ``impute_missing_plant_data`` passes over
+    ``build_decade`` groups. Rows of other carriers are left untouched; rows
+    without a group value stay NaN (and ``vom_source == "missing"``).
+    """
+    plants = plants.copy()
+    if "vom_source" not in plants:
+        plants["vom_source"] = np.where(plants["vom"].notna(), "reported", "missing")
+    uc = plants["carrier"].isin(UC_CARRIERS).to_numpy()
+    for by, label in (("technology_description", "technology"), ("carrier", "carrier")):
+        if not uc.any():
+            break
+        sub = plants.loc[uc]
+        filled = fill_missing_by_group(sub, by, "vom")
+        newly = (sub["vom"].isna() & filled.notna()).to_numpy()
+        plants.loc[uc, "vom"] = filled.to_numpy()
+        plants.loc[uc, "vom_source"] = np.where(newly, label, sub["vom_source"].to_numpy())
+    return plants
+
+
+def assert_thermal_marginal_costs(plants: pd.DataFrame) -> None:
+    """Raise when an existing or proposed UC_CARRIERS row has no finite marginal cost.
+
+    PyPSA reads a NaN ``marginal_cost`` as 0, i.e. a free thermal unit. Retired
+    rows are not checked. A thermal row with ``marginal_cost == 0`` is logged as
+    a warning (geothermal with zero reported VOM is possible, but suspicious).
+    """
+    names = plants["generator_name"] if "generator_name" in plants.columns else plants.index.to_series()
+    active = plants["carrier"].isin(UC_CARRIERS) & plants["operational_status"].isin(ACTIVE_STATUSES)
+    marginal_cost = pd.to_numeric(plants["marginal_cost"], errors="coerce").astype(float)
+    bad = active & ~np.isfinite(marginal_cost)
+    if bad.any():
+        listed = names[bad.to_numpy()].astype(str).tolist()
+        raise ValueError(
+            f"{int(bad.sum())} existing/proposed thermal unit(s) have a non-finite marginal_cost "
+            f"(vom, fuel_cost or heat_rate missing after imputation); first {min(20, len(listed))}: "
+            f"{listed[:20]}",
+        )
+    zero = active & marginal_cost.eq(0)
+    if zero.any():
+        listed = names[zero.to_numpy()].astype(str).tolist()
+        logger.warning(
+            f"{int(zero.sum())} existing/proposed thermal unit(s) have marginal_cost == 0; first "
+            f"{min(20, len(listed))}: {listed[:20]}",
+        )
+
+
 def set_parameters(plants: pd.DataFrame):
     """
     Sets generator naming schemes, updates parameter names, and imputes missing
@@ -837,13 +831,21 @@ def set_parameters(plants: pd.DataFrame):
         "vom",
     ]
 
+    plants["vom_source"] = np.where(plants["vom"].notna(), "reported", "missing")
     plants = impute_missing_plant_data(plants, ["technology_description", "build_decade"], data_fields)
+    _mark_filled(plants, "tech_decade")
     plants = impute_missing_plant_data(plants, ["prime_mover_code", "build_decade"], data_fields)
+    _mark_filled(plants, "prime_mover_decade")
     plants = impute_missing_plant_data(plants, ["carrier", "build_decade"], data_fields)
-    # no VOM for any plant of the carrier and decade (very old units, or proposed
-    # ones without an operating date) would leave marginal_cost NaN, which pypsa
-    # reads as zero; add_electricity falls back to ATB if a whole carrier lacks it
+    _mark_filled(plants, "carrier_decade")
+    # No VOM for any plant of the decade group (very old units, or proposed ones
+    # without an operating date) would leave marginal_cost NaN, which PyPSA reads
+    # as zero. Thermal units borrow the VOM of their technology, then of their
+    # carrier; other carriers that of their carrier. add_electricity falls back to
+    # the cost table if a whole carrier lacks it.
+    plants = apply_vom_fallbacks(plants)
     plants = impute_missing_plant_data(plants, ["carrier"], ["vom"])
+    _mark_filled(plants, "carrier")
 
     plants["start_fuel_cost"] = plants.start_fuel_mmbtu * plants.fuel_cost
     plants["start_up_cost"] = plants.startup_cost_fixed + plants.start_fuel_cost
@@ -879,6 +881,7 @@ def set_parameters(plants: pd.DataFrame):
     plants = impute_missing_plant_data(plants, ["carrier"], ["heat_rate"])
 
     plants["marginal_cost"] = plants.vom + (plants.fuel_cost * plants.heat_rate)  # (MMBTu/MW) * (USD/MMBTu) = USD/MW
+    assert_thermal_marginal_costs(plants)
     plants["efficiency"] = 1 / (plants["heat_rate"] / 3.412)  # MMBTu/MWh to MWh_electric/MWh_thermal
 
     set_derates(plants)

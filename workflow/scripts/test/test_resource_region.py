@@ -13,7 +13,6 @@ which ``test_clustering_is_bit_identical_without_the_columns`` pins.
 
 import os
 import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -410,26 +409,36 @@ def test_remote_vre_without_recorded_source_gets_an_empty_cf_source(toy_network)
 # --------------------------------------------------------------------------- add_extra_components
 
 
+CANDIDATE_UNITS = pd.DataFrame(
+    {"uc_carrier": {"CCGT": "CCGT", "nuclear": "nuclear"}, "unit_size_mw": {"CCGT": 418.0, "nuclear": 2156.0}},
+).rename_axis("carrier")
+
+
 @pytest.fixture
-def extra_components(monkeypatch, toy_network):
+def extra_components(toy_network):
     """The clustered toy network (thermal and storage merged, renewables kept) after the
     add_extra_components generator and storage section, as main runs it.
     """
     n = cluster(toy_network(), aggregate={"CCGT"})
     n.generators["land_region"] = n.generators.resource_region.where(n.generators.resource_region != "", "c1")
-    monkeypatch.setattr(aec, "snakemake", SimpleNamespace(config={"costs": {}}), raising=False)
 
-    costs = COSTS.copy()
-    aec.split_retirement_gens(n, costs, ["CCGT"], economic=True)
-    aec.split_retirement_gens(n, costs, ["solar", "onwind"], economic=False)
-    vre = n.generators[n.generators.carrier.isin(["solar", "onwind"]) & ~n.generators.index.str.contains("existing")]
-    elec_config = {"extendable_carriers": {"StorageUnit": ["4hr_battery_storage"]}}
-    for year in PERIODS:
-        aec.attach_storageunits(n, costs, elec_config, year)
-        aec.attach_multihorizon_existing_generators(n, costs, vre, year)
-        aec.attach_multihorizon_new_generators(n, costs, ["nuclear"], year)
-    n.remove("Generator", vre.index)
+    elec_config = {
+        "renewable_carriers": ["solar", "onwind", "hydro"],
+        "extendable_carriers": {
+            "Generator": ["solar", "onwind", "CCGT", "nuclear"],
+            "StorageUnit": ["4hr_battery_storage"],
+        },
+    }
+    thermal = aec.attach_generator_and_storage_options(
+        n,
+        dict.fromkeys(PERIODS, COSTS.copy()),
+        elec_config,
+        retirement="economic",
+        units=CANDIDATE_UNITS,
+        unit_commitment=False,
+    )
     fill_region_columns(n)
+    aec.check_generator_invariants(n, thermal)
     return n
 
 
@@ -441,11 +450,17 @@ def test_existing_rows_and_vintage_copies_inherit_the_region(extra_components):
         assert (gens.loc[names, "resource_region"] == region).all()
         assert (gens.loc[names, "region_level"] == LEVEL_SIMPL).all()
         assert (gens.loc[names, "cf_source"] == region).all()
-    # the merged thermal row and its new-build copy stay cluster level
-    for name in ("c1 CCGT existing", "c1 CCGT"):
-        assert gens.at[name, "resource_region"] == ""
-        assert gens.at[name, "region_level"] == LEVEL_CLUSTER
-        assert gens.at[name, "cf_source"] == ""
+    # the merged thermal row stays cluster level and gets no new-build copy;
+    # new build is one generic cluster-level candidate per period
+    assert gens.at["c1 CCGT existing", "resource_region"] == ""
+    assert gens.at["c1 CCGT existing", "region_level"] == LEVEL_CLUSTER
+    assert gens.at["c1 CCGT existing", "cf_source"] == ""
+    assert "c1 CCGT" not in gens.index
+    candidates = gens[gens.carrier.eq("CCGT") & gens.p_nom_extendable & gens.p_nom.eq(0)]
+    assert list(candidates.index) == ["c1 CCGT_2030", "c1 CCGT_2040"]
+    assert (candidates.region_level == LEVEL_CLUSTER).all()
+    assert (candidates.resource_region == "").all()
+    assert (candidates.cf_source == "").all()
 
 
 def test_new_carrier_candidate_is_cluster_level(extra_components):

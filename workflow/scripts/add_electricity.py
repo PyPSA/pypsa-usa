@@ -26,6 +26,7 @@ from _helpers import (
     update_p_nom_max,
     weighted_avg,
 )
+from clustering_resolution import carrier_class
 from constants import (
     REGIONAL_MULTIPLIER_COL,
     RENEWABLE_INTERCONNECTION_COL,
@@ -764,11 +765,21 @@ def attach_conventional_generators(
     renewable_carriers: list,
     unit_commitment=None,
 ):
-    carriers = [
-        carrier
-        for carrier in set(conventional_carriers) | set(extendable_carriers["Generator"])
-        if carrier not in renewable_carriers
-    ]
+    """Attach the existing conventional fleet.
+
+    Only plants of ``conventional_carriers`` are attached: a carrier that is
+    only extendable gets no per-plant rows; its new build is offered by
+    ``add_extra_components.attach_thermal_candidates``.
+
+    ``marginal_cost`` is the plant's (``build_powerplants``); where it is
+    missing it is rebuilt as ``vom + fuel_cost x heat_rate`` with the cost
+    table's ``opex_variable_per_mwh`` standing in for a missing ``vom``. A
+    marginal cost that is still not finite raises: PyPSA would read it as 0.
+    The reporting columns ``vom_cost`` ($/MWh), ``fuel_cost`` ($/MMBtu) and
+    ``heat_rate`` (MMBtu/MWh) are the plant's own values, consistent with its
+    ``marginal_cost``.
+    """
+    carriers = [carrier for carrier in set(conventional_carriers) if carrier not in renewable_carriers]
     add_missing_carriers(n, carriers)
 
     plants = (
@@ -779,13 +790,23 @@ def attach_conventional_generators(
 
     plants["efficiency"] = plants.efficiency.astype(float).fillna(plants.efficiency_r)
 
-    # plant VOM (WECC ADS, imputed in build_powerplants); ATB where none was found
-    no_vom = plants.vom.isna()
-    plants["vom"] = plants.vom.fillna(plants.opex_variable_per_mwh)
-    plants.loc[no_vom, "marginal_cost"] = plants.vom + plants.fuel_cost * plants.heat_rate
-    if plants.marginal_cost.isna().any():
-        missing = plants[plants.marginal_cost.isna()].carrier.value_counts().to_dict()
-        logger.warning(f"No marginal cost for {missing} generators; pypsa will read it as 0 $/MWh")
+    # Marginal cost: the plant's value, else rebuilt from its parts. The plant
+    # VOM (WECC ADS, imputed in build_powerplants), the cost table's where none was found.
+    cost_vom = plants["opex_variable_per_mwh_r" if "opex_variable_per_mwh_r" in plants else "opex_variable_per_mwh"]
+    plant_vom = plants["vom"].astype(float) if "vom" in plants else pd.Series(np.nan, index=plants.index)
+    plants["vom_cost"] = plant_vom.fillna(cost_vom.astype(float))
+    plant_heat_rate = plants["heat_rate"].astype(float)
+    plant_fuel_cost = plants["fuel_cost"].astype(float)
+    plants["marginal_cost"] = (
+        plants["marginal_cost"].astype(float).fillna(plants["vom_cost"] + plant_fuel_cost * plant_heat_rate)
+    )
+    non_finite = ~np.isfinite(plants["marginal_cost"])
+    if non_finite.any():
+        names = plants.index[non_finite].tolist()
+        raise ValueError(
+            f"{len(names)} conventional plant(s) have no finite marginal_cost (vom, fuel_cost or heat_rate "
+            f"missing and no cost-table VOM); first {min(20, len(names))}: {names[:20]}",
+        )
 
     committable_fields = ["start_up_cost", "min_down_time", "min_up_time"]
     defaults = n.components["Generator"].defaults["default"]
@@ -837,11 +858,8 @@ def attach_conventional_generators(
         plants.index,
         carrier=plants.carrier,
         bus=plants.bus_assignment,
-        p_nom_min=plants.p_nom.where(
-            plants.carrier.isin(conventional_carriers),
-            0,
-        ),  # enforces that plants cannot be retired/sold-off at their capital cost
-        p_nom=plants.p_nom.where(plants.carrier.isin(conventional_carriers), 0),
+        p_nom_min=plants.p_nom,  # enforces that plants cannot be retired/sold-off at their capital cost
+        p_nom=plants.p_nom,
         p_nom_extendable=plants.carrier.isin(extendable_carriers["Generator"]),
         ramp_limit_up=plants.ramp_limit_up,
         ramp_limit_down=plants.ramp_limit_down,
@@ -854,10 +872,12 @@ def attach_conventional_generators(
         **committable_attrs,
     )
 
-    # Add fuel and VOM costs to the network
-    n.generators.loc[plants.index, "vom_cost"] = plants.vom
-    n.generators.loc[plants.index, "fuel_cost"] = plants.fuel_cost
-    n.generators.loc[plants.index, "heat_rate"] = plants.heat_rate_mmbtu_per_mwh
+    # Reporting columns: the plant's own VOM ($/MWh, cost table only where the
+    # plant has none), fuel cost ($/MMBtu) and heat rate (MMBtu/MWh), i.e. the
+    # parts of its marginal_cost.
+    n.generators.loc[plants.index, "vom_cost"] = plants.vom_cost
+    n.generators.loc[plants.index, "fuel_cost"] = plant_fuel_cost
+    n.generators.loc[plants.index, "heat_rate"] = plant_heat_rate
     n.generators.loc[plants.index, "ba_eia"] = plants.balancing_authority_code
 
 
@@ -1391,7 +1411,12 @@ def _remote_unit_attributes(
     carrier: str,
     costs: pd.DataFrame,
 ) -> dict:
-    """Capacity-weighted techno-economics for one remote contracted unit."""
+    """Capacity-weighted techno-economics for one remote contracted unit.
+
+    A ``marginal_cost`` the constituents do not supply falls back to the cost
+    table and otherwise stays NaN (``_attach_remote_firm`` raises on that for a
+    thermal carrier); ``vom`` falls back to the cost table's VOM, else 0.
+    """
     fields = [
         "efficiency",
         "marginal_cost",
@@ -1406,7 +1431,10 @@ def _remote_unit_attributes(
         "fuel_cost",
         "vom",
     ]
-    attrs = {field: weighted_avg(constituents, field, "p_nom") for field in fields}
+    attrs = {
+        field: weighted_avg(constituents, field, "p_nom") if field in constituents.columns else np.nan
+        for field in fields
+    }
 
     plant_p_nom = float(constituents["p_nom"].sum())
     scale = (p_nom / plant_p_nom) if plant_p_nom > 0 else 0.0
@@ -1418,7 +1446,7 @@ def _remote_unit_attributes(
 
     for field, fallback in (
         ("efficiency", _cost(costs, carrier, "efficiency", 1.0)),
-        ("marginal_cost", _cost(costs, carrier, "marginal_cost", 0.0)),
+        ("marginal_cost", _cost(costs, carrier, "marginal_cost", np.nan)),
         ("heat_rate", _cost(costs, carrier, "heat_rate_mmbtu_per_mwh", 0.0)),
         ("summer_derate", 1.0),
         ("winter_derate", 1.0),
@@ -1793,9 +1821,32 @@ def _attach_remote_firm(
     conventional_carriers: list,
     unit_commitment: bool,
 ):
-    """Attach firm (thermal, nuclear, geothermal, hydro) remote contracts as generators."""
+    """Attach firm (thermal, nuclear, geothermal, hydro) remote contracts as generators.
+
+    A thermal unit (``clustering_resolution.carrier_class``) without a finite
+    ``marginal_cost`` raises, since PyPSA would dispatch it for free; a
+    non-thermal one (hydro) keeps the legacy 0. ``vom_cost`` is the
+    constituents' capacity-weighted VOM, the cost table's where absent.
+    """
     if firm.empty:
         return
+
+    firm = firm.copy()
+    marginal_cost = pd.to_numeric(firm["marginal_cost"], errors="coerce").astype(float)
+    thermal = firm["carrier"].map(lambda c: carrier_class(c, "Generator", ()) == "thermal").astype(bool)
+    bad = thermal & ~np.isfinite(marginal_cost)
+    if bad.any():
+        raise ValueError(
+            f"Remote contracted thermal unit(s) without a finite marginal_cost: {firm.index[bad].tolist()} "
+            f"(carriers {sorted(set(firm.loc[bad, 'carrier']))}); neither the constituent plants nor the cost "
+            "table supply one.",
+        )
+    firm["marginal_cost"] = marginal_cost.where(np.isfinite(marginal_cost), 0.0)
+    cost_vom = firm["carrier"].map(lambda c: _cost(costs, c, "opex_variable_per_mwh", 0.0)).astype(float)
+    if "vom" in firm.columns:
+        firm["vom"] = pd.to_numeric(firm["vom"], errors="coerce").astype(float).fillna(cost_vom)
+    else:  # bundles serialised before the vom field existed
+        firm["vom"] = cost_vom
 
     committable = bool(unit_commitment) and bool(firm["carrier"].isin(conventional_carriers).any())
     kwargs = {}

@@ -37,7 +37,7 @@ from clustering_resolution import (
 # scenario.clusters entry must resolve to a block whose cells are all allowed,
 # and a lettered entry must not come with a non-default block.
 # Raises ValueError at parse time; logs the suffix-letter and exclude_carriers
-# deprecations and the per-unit thermal expansion warning.
+# deprecations.
 validate_clustering_resolution(config)
 
 # Carriers listed under the wrong component are skipped without a word by the

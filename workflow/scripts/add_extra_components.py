@@ -15,8 +15,8 @@ from _helpers import (
     load_costs,
     log_network_schema,
 )
-from add_electricity import VRE_PROFILE_CARRIERS, add_missing_carriers
-from clustering_resolution import check_network_resolution, resolve_resolution
+from add_electricity import add_missing_carriers
+from clustering_resolution import carrier_class, check_network_resolution, resolve_resolution
 from constants import (
     BECCS_CO2_REMOVAL,
     GENERATOR_CAPEX_STRATEGIES,
@@ -38,13 +38,32 @@ from regional_cost import (
     regional_capital_cost,
     renewable_interconnection_capital_cost,
 )
-from resource_region import cluster_level_columns, fill_region_columns, region_columns_of
+from resource_region import (
+    LEVEL_CLUSTER,
+    LEVEL_EXTERNAL,
+    cluster_level_columns,
+    fill_region_columns,
+    region_columns_of,
+)
 from shapely.geometry import Point
 from tax_credits import check_tax_credit_years
+from unit_commitment_defaults import UC_BOUNDS
 
 idx = pd.IndexSlice
 
 logger = logging.getLogger(__name__)
+
+# MMBtu per MWh (thermal): a cost-table fuel cost in $/MWh_th divided by this is $/MMBtu.
+MMBTU_PER_MWH = 3.412
+
+
+def _cost(costs: pd.DataFrame, carrier: str, field: str, default: float = np.nan) -> float:
+    """Look up a cost-table field as a float, tolerating carriers or fields the table does not cover."""
+    try:
+        return float(costs.at[carrier, field])
+    except (KeyError, TypeError, ValueError):
+        return default
+
 
 # carriers of the plants paying the fuel costs of the cost data: the AEO fuel costs
 # of gas, coal and oil plants, the ATB fuel costs of nuclear and biomass plants
@@ -179,6 +198,20 @@ def apply_renewable_interconnection_costs(capex: pd.Series, costs: pd.DataFrame,
     return capex
 
 
+def finite_regional_capital_cost(costs: pd.DataFrame, carrier: str, buses_i, bus_multipliers, investment_year):
+    """:func:`regional_cost.regional_capital_cost` of a candidate at ``buses_i``; raises on a non-finite value.
+
+    A scalar (no multiplier for the carrier) or one value per bus.
+    """
+    capex = regional_capital_cost(costs, carrier, buses_i, bus_multipliers)
+    if not np.isfinite(np.asarray(capex, dtype=float)).all():
+        raise ValueError(
+            f"Candidate carrier {carrier!r} has a non-finite capital cost in the {investment_year} cost table "
+            "(annualized_capex_fom, or capex_overnight_per_kw with costs.regional_multipliers)",
+        )
+    return capex
+
+
 def attach_storageunits(n, costs, elec_opts, investment_year, bus_multipliers=None):
     carriers = elec_opts["extendable_carriers"]["StorageUnit"]
     carriers = [k for k in carriers if "battery_storage" in k]
@@ -198,7 +231,8 @@ def attach_storageunits(n, costs, elec_opts, investment_year, bus_multipliers=No
             bus=buses_i,
             carrier=carrier,
             p_nom_extendable=True,
-            capital_cost=regional_capital_cost(costs, carrier, buses_i, bus_multipliers),
+            # ReEDS regional overnight multiplier of each bus (#918), the uniform value when disabled
+            capital_cost=finite_regional_capital_cost(costs, carrier, buses_i, bus_multipliers, investment_year),
             marginal_cost=0,  # costs.at[carrier, "marginal_cost"], # TODO: FIX THIS ISSUE IN BUILD_COST_DATA
             efficiency_store=costs.at[carrier, "efficiency"] ** roundtrip_correction,
             efficiency_dispatch=costs.at[carrier, "efficiency"] ** roundtrip_correction,
@@ -351,8 +385,9 @@ def apply_new_build_parameters(
             "fleet_eff": fleet.efficiency.to_numpy(),
             "fleet_vom": fleet.get("vom_cost", pd.Series(np.nan, index=fleet.index)).fillna(0).to_numpy(),
             "atb_eff": fleet.carrier.map(costs.efficiency).to_numpy(),
-            "atb_vom": fleet.carrier.map(costs.opex_variable_per_mwh).to_numpy(),
-            "atb_heat_rate": fleet.carrier.map(costs.heat_rate_mmbtu_per_mwh).to_numpy(),
+            # a cost table without the ATB columns leaves every unit on the fleet's values
+            "atb_vom": fleet.carrier.map(costs.get("opex_variable_per_mwh", pd.Series(dtype=float))).to_numpy(),
+            "atb_heat_rate": fleet.carrier.map(costs.get("heat_rate_mmbtu_per_mwh", pd.Series(dtype=float))).to_numpy(),
         },
         index=new_index,
     )
@@ -378,40 +413,43 @@ def split_retirement_gens(
     costs: pd.DataFrame,
     carriers: list[str] | None = None,
     economic: bool = True,
-    new_build_carriers: set[str] | None = None,
+    add_candidates: bool = True,
 ):
     """
-    Seperates extendable conventional generators into existing and new
-    generators to support economic or technical retirement.
+    Seperates extendable generators with existing capacity into an existing
+    row and (optionally) a new-build twin, to support economic or technical
+    retirement.
 
 
-    Specifically this function does the following:
-    1. Creates duplicate generators for any that are tagged as extendable. For
-    example, an extendable "CCGT" generator will be split into "CCGT existing" and "CCGT"
-    2. Capital costs of existing extendable generators are replaced with fixed costs
-    3. p_nom_max of existing extendable generators are set to p_nom
-    4. p_nom_min of existing and new generators is set to zero
+    Specifically this function does the following, for every extendable
+    generator of ``carriers`` with ``p_nom > 0``:
+    1. Renames it ``"<name> existing"``.
+    2. Replaces its capital cost with the fixed O&M cost.
+    3. Sets its ``p_nom_max`` to ``p_nom`` and its ``p_nom_min`` to zero.
+    4. Keeps it extendable only if ``economic``.
+    5. If ``add_candidates``, adds a 0 MW extendable twin under the original
+       name for the first investment period (renewables: the twin carries the
+       region's remaining potential and is vintaged later). Thermal carriers
+       pass ``add_candidates=False``: their new build is the generic
+       ``attach_thermal_candidates`` row per cluster bus, so an existing plant
+       (e.g. nuclear, #632) never gets a second, plant-level way to expand.
 
     Arguments:
     n: pypsa.Network,
     costs: pd.DataFrame,
     carriers: List[str]
-        List of generator carriers to apply economic retirment to.
+        Generator carriers to split; ``None`` means every carrier, an empty
+        collection means none.
     economic: bool
         If True, enable economic retirement, else only allow lifetime
         retirement for the new generators
-    new_build_carriers: set[str]
-        Carriers whose new capacity is offered at every bus by
-        attach_multihorizon_new_generators. Their plants are only renamed to
-        "existing" and get no expanding duplicate, which would be a second
-        way to build the same technology at the plant's bus.
+    add_candidates: bool
+        Whether to add the new-build twin of each split row.
     """
-    retirement_mask = (
-        n.generators["p_nom_extendable"]
-        & (n.generators["carrier"].isin(carriers) if carriers else True)
-        & n.generators.p_nom
-        > 0
-    )
+    if carriers is not None and len(carriers) == 0:
+        return
+    carrier_mask = n.generators["carrier"].isin(list(carriers)) if carriers is not None else True
+    retirement_mask = n.generators["p_nom_extendable"] & carrier_mask & (n.generators.p_nom > 0)
     retirement_gens = n.generators[retirement_mask]
     if retirement_gens.empty:
         return
@@ -449,17 +487,17 @@ def split_retirement_gens(
         "p_nom_extendable",
     ] = economic  # if economic retirement is true enable extendable
 
-    # time dependent factors added after as not all generators are time dependent
-    copy_timeseries_for_suffix(n, retirement_gens.index, "existing")
-
-    expanding = retirement_gens[~retirement_gens.carrier.isin(new_build_carriers or [])]
-    # plants without an expanding duplicate leave no generator under their old name
-    renamed_only = retirement_gens.index.difference(expanding.index)
-    for attr, series in n.generators_t.items():
-        orphaned = series.columns.intersection(renamed_only)
-        if not orphaned.empty:
-            n.generators_t[attr] = series.drop(columns=orphaned)
-    if expanding.empty:
+    if add_candidates:
+        # time dependent factors added after as not all generators are time dependent
+        copy_timeseries_for_suffix(n, retirement_gens.index, "existing")
+    else:
+        # No twin takes over the original name, so every time series of the
+        # split rows moves to the renamed row instead of being copied.
+        rename = {name: f"{name} existing" for name in retirement_gens.index}
+        for attr in list(n.generators_t.keys()):
+            frame = n.generators_t[attr]
+            if frame.columns.isin(retirement_gens.index).any():
+                n.generators_t[attr] = frame.rename(columns=rename)
         return
 
     # Adding Expanding generators for the first investment period
@@ -467,30 +505,30 @@ def split_retirement_gens(
     # in the first time horizon
     n.add(
         "Generator",
-        expanding.index,
-        carrier=expanding.carrier,
-        bus=expanding.bus,
+        retirement_gens.index,
+        carrier=retirement_gens.carrier,
+        bus=retirement_gens.bus,
         p_nom_min=0,
         p_nom=0,
-        p_nom_max=expanding.p_nom_max,
+        p_nom_max=retirement_gens.p_nom_max,
         p_nom_extendable=True,
-        ramp_limit_up=expanding.ramp_limit_up,
-        ramp_limit_down=expanding.ramp_limit_down,
-        efficiency=expanding.efficiency,
-        marginal_cost=expanding.marginal_cost,
-        capital_cost=expanding.capital_cost,
+        ramp_limit_up=retirement_gens.ramp_limit_up,
+        ramp_limit_down=retirement_gens.ramp_limit_down,
+        efficiency=retirement_gens.efficiency,
+        marginal_cost=retirement_gens.marginal_cost,
+        capital_cost=retirement_gens.capital_cost,
         build_year=n.investment_periods[0],
-        lifetime=expanding.carrier.map(costs.lifetime).fillna(np.inf),
-        p_min_pu=expanding.p_min_pu,
-        p_max_pu=expanding.p_max_pu,
-        land_region=expanding.land_region,
-        **region_columns_of(expanding),
+        lifetime=retirement_gens.carrier.map(costs.lifetime).fillna(np.inf),
+        p_min_pu=retirement_gens.p_min_pu,
+        p_max_pu=retirement_gens.p_max_pu,
+        land_region=retirement_gens.land_region,
+        **region_columns_of(retirement_gens),
     )
-    n.generators.loc[expanding.index, "vom_cost"] = expanding.get("vom_cost", np.nan)
+    n.generators.loc[retirement_gens.index, "vom_cost"] = retirement_gens.get("vom_cost", np.nan)
     # the new units reprice their vintages with the ReEDS regional costs
-    copy_capex_columns(n, expanding, expanding.index)
+    copy_capex_columns(n, retirement_gens, retirement_gens.index)
 
-    apply_new_build_parameters(n, expanding, expanding.index, costs)
+    apply_new_build_parameters(n, retirement_gens, retirement_gens.index, costs)
 
 
 def attach_multihorizon_existing_generators(
@@ -501,10 +539,11 @@ def attach_multihorizon_existing_generators(
     bus_multipliers=None,
 ):
     """
-    Adds multiple investment options for generators types that were already
-    existing in the network. Function used for all carriers, renewable and
-    conventional. Generators are added only to the nodes where they already exist
-    because their cost information is spatially resolved.
+    Adds multiple investment options for renewable generators that already
+    exist in the network (renewable candidates only: thermal new build is
+    ``attach_thermal_candidates``). Generators are added only to the nodes where
+    they already exist because their resource potential and profile are
+    spatially resolved.
 
     Specifically this function does the following:
     1. Adds new generators for the given investment year, according that year's costs.
@@ -624,94 +663,457 @@ def attach_multihorizon_egs(
     )
 
 
-def get_new_carriers(
-    extendable_carriers: list[str],
-    network_carriers: set[str],
-    site_carriers: set[str],
-    everywhere_carriers: set[str],
-) -> list[str]:
-    """
-    Return the extendable carriers to offer at every bus.
+def fix_existing_generators(n: pypsa.Network, carriers) -> None:
+    """Technical retirement of existing generators: make them non-extendable.
 
-    These are the extendable carriers with no generator in the network, plus
-    ``everywhere_carriers``, which are offered at every bus even when they
-    have existing plants. Carriers in ``site_carriers`` (renewables and EGS)
-    can only be built at resource sites with a profile. If ``add_electricity`` attached none of them, the footprint
-    has no site for them, so they are left out with a warning instead of being
-    added at every bus with ``p_max_pu = 1``.
+    Every extendable generator of ``carriers`` that is already in the network
+    (i.e. before any candidate is attached) keeps its name, its ``p_nom``,
+    ``build_year`` and unit ``lifetime``; it becomes non-extendable with
+    ``p_nom_min = p_nom``, so it retires at the end of its lifetime only. Names
+    stay unchanged on purpose: an ``existing`` suffix would make
+    ``solve_network.freeze_prior_periods`` treat the unit as economically
+    retirable in myopic runs.
     """
-    missing = set(extendable_carriers) - network_carriers
-    no_sites = missing & site_carriers
-    if no_sites:
+    if not len(carriers):
+        return
+    mask = n.generators["carrier"].isin(list(carriers)) & n.generators["p_nom_extendable"].astype(bool)
+    if not mask.any():
+        return
+    n.generators.loc[mask, "p_nom_extendable"] = False
+    n.generators.loc[mask, "p_nom_min"] = n.generators.loc[mask, "p_nom"]
+
+
+def thermal_candidate_carriers(extendable_generators, renewable_carriers) -> list[str]:
+    """Extendable Generator carriers of the ``thermal`` class, in config order, without duplicates."""
+    seen: list[str] = []
+    for carrier in extendable_generators or []:
+        if carrier in seen:
+            continue
+        if carrier_class(carrier, "Generator", renewable_carriers or []) == "thermal":
+            seen.append(carrier)
+    return seen
+
+
+def carriers_without_sites(extendable_generators, network_carriers, renewable_carriers) -> list[str]:
+    """Extendable site-bound carriers (renewable, EGS, hydro) with no generator in the network; warns if any (#974).
+
+    Such a carrier can only be built at the resource sites ``add_electricity``
+    attaches with a profile. Without one in the footprint (e.g.
+    ``offwind_floating`` in an inland run) no new capacity of it is added: only
+    thermal carriers get a candidate at every bus
+    (:func:`thermal_candidate_carriers`), never one with ``p_max_pu = 1``.
+    """
+    missing = sorted(
+        carrier
+        for carrier in set(extendable_generators or []) - set(network_carriers)
+        if carrier_class(carrier, "Generator", renewable_carriers or []) != "thermal"
+    )
+    if missing:
         logger.warning(
-            f"Extendable carriers {sorted(no_sites)} have no resource sites in the network; "
-            "no new capacity of them is added.",
+            f"Extendable carriers {missing} have no resource sites in the network; no new capacity of them is added.",
         )
-    return sorted((missing - site_carriers) | everywhere_carriers)
+    return missing
 
 
-def attach_multihorizon_new_generators(n, costs, carriers, investment_year, bus_multipliers=None):
+CANDIDATE_UNIT_COLUMNS = ("carrier", "uc_carrier", "unit_size_mw", "source")
+
+
+def load_candidate_units(path) -> pd.DataFrame:
+    """Read ``repo_data/unit_commitment/candidate_units.csv`` (index ``carrier``) and validate it.
+
+    Raises ``ValueError`` on missing columns, duplicate carriers, a
+    ``uc_carrier`` that is not a key of ``UC_BOUNDS`` or a non-positive
+    ``unit_size_mw``.
     """
-    Attaches generators for carriers which did not previously exist in the
-    network (CCS, H2, SMR, etc). These generators do not have spatially resolved
-    costs, so they are added to all buses in the network.
+    units = pd.read_csv(path, comment="#", skipinitialspace=True)
+    missing = [c for c in CANDIDATE_UNIT_COLUMNS if c not in units.columns]
+    if missing:
+        raise ValueError(f"{path}: candidate unit table lacks column(s) {missing}")
+    if units["carrier"].duplicated().any():
+        raise ValueError(f"{path}: duplicate carrier(s) {sorted(units.carrier[units.carrier.duplicated()])}")
+    unknown = sorted(set(units["uc_carrier"]) - set(UC_BOUNDS))
+    if unknown:
+        raise ValueError(f"{path}: uc_carrier(s) {unknown} are not keys of UC_BOUNDS {sorted(UC_BOUNDS)}")
+    units["unit_size_mw"] = pd.to_numeric(units["unit_size_mw"], errors="coerce")
+    bad = units["unit_size_mw"].isna() | (units["unit_size_mw"] <= 0)
+    if bad.any():
+        raise ValueError(f"{path}: non-positive or missing unit_size_mw for {units.carrier[bad].tolist()}")
+    return units.set_index("carrier")
 
-    Unlike CT's and CCGT's we include nuclear in this function, since we assume
-    they can be built anywhere in the network.
 
-    Specifically this function does the following:
-    1. Adds new carriers to the network
-    2. Adds generators for the new carriers
+def candidate_operating_parameters(
+    carrier: str,
+    costs: pd.DataFrame,
+    units: pd.DataFrame,
+    unit_commitment: bool,
+    p_max_pu: float,
+) -> dict:
+    """Operating parameters of one generic thermal candidate.
 
-    Arguments:
+    UC data are the per-carrier defaults of ``UC_BOUNDS`` (through the
+    ``uc_carrier`` alias of the unit table) and the reference unit size; the
+    start-up cost is that of one reference unit. A non-committable candidate
+    gets PyPSA's defaults and ``p_min_pu = 0`` (no must-run on capacity the
+    model has not built). ``costs`` is accepted for symmetry with the cost
+    attributes and is not read here.
+    """
+    if carrier not in units.index:
+        raise ValueError(
+            f"Thermal candidate carrier {carrier!r} has no row in the candidate unit table "
+            f"(repo_data/unit_commitment/candidate_units.csv; carriers: {sorted(units.index)})",
+        )
+    uc_carrier = units.at[carrier, "uc_carrier"]
+    size = float(units.at[carrier, "unit_size_mw"])
+    bounds = UC_BOUNDS[uc_carrier]
+    ramp = bounds["ramp"][2]
+    params = {
+        "p_max_pu": float(p_max_pu),
+        "ramp_limit_up": ramp,
+        "ramp_limit_down": ramp,
+        "committable": bool(unit_commitment),
+        "up_time_before": 0,
+        "unit_size_mw": size,
+    }
+    if unit_commitment:
+        params.update(
+            min_up_time=bounds["up_h"][2],
+            min_down_time=bounds["down_h"][2],
+            start_up_cost=bounds["start_usd_mw"][2] * size,
+            p_min_pu=min(bounds["p_min_pu"][1], float(p_max_pu)),
+        )
+    else:
+        params.update(min_up_time=0, min_down_time=0, start_up_cost=0.0, p_min_pu=0.0)
+    return params
+
+
+def _fleet_mean_p_max_pu(n: pypsa.Network, carrier: str) -> float:
+    """Mean ``p_max_pu`` over all snapshots of the in-footprint existing units of ``carrier``, else 1."""
+    gens = n.generators
+    level = gens["region_level"] if "region_level" in gens else pd.Series("", index=gens.index)
+    existing = gens.index[(gens.carrier == carrier) & (gens.p_nom > 0) & (level != LEVEL_EXTERNAL)]
+    if existing.empty:
+        return 1.0
+    p_max_pu = n.get_switchable_as_dense("Generator", "p_max_pu", inds=existing)
+    value = float(p_max_pu.mean().mean())
+    return value if np.isfinite(value) else 1.0
+
+
+def implied_fuel_price(n: pypsa.Network, carrier: str, bus: str) -> pd.Series | None:
+    """Capacity-weighted fuel price ($/MMBtu per snapshot) implied by the units of ``carrier``.
+
+    ``(marginal_cost_t - vom_cost) / heat_rate`` of the same-carrier units with
+    a time-varying marginal cost on ``bus``; if there are none on ``bus``, of
+    those on every bus; ``None`` when no unit carries a usable series.
+    """
+    mc_t = n.generators_t.marginal_cost
+    gens = n.generators
+    if mc_t.empty or "vom_cost" not in gens or "heat_rate" not in gens:
+        return None
+    usable = (
+        (gens.carrier == carrier)
+        & (gens.p_nom > 0)
+        & gens.index.isin(mc_t.columns)
+        & gens.heat_rate.astype(float).gt(0)
+        & gens.vom_cost.astype(float).notna()
+    )
+    units = gens[usable]
+    if units.empty:
+        return None
+    local = units[units.bus == bus]
+    units = local if not local.empty else units
+    price = mc_t[units.index].sub(units.vom_cost.astype(float), axis=1).div(units.heat_rate.astype(float), axis=1)
+    weights = units.p_nom.astype(float)
+    return price.mul(weights, axis=1).sum(axis=1) / weights.sum()
+
+
+def attach_thermal_candidates(
     n: pypsa.Network,
     costs: pd.DataFrame,
-    carriers: List[str]
-        List of carriers to add to the network
-    investment_year: int
-        Year of investment
+    carriers,
+    investment_year: int,
+    *,
+    units: pd.DataFrame,
+    unit_commitment: bool,
+    min_years: dict | None = None,
+    dynamic_fuel_price: bool = False,
+    bus_multipliers: pd.DataFrame | None = None,
+) -> pd.Index:
+    """One generic new-build candidate per (cluster bus, thermal carrier) for ``investment_year``.
+
+    Added at every in-footprint AC bus as ``f"{bus} {carrier}_{investment_year}"``,
+    0 MW, extendable, with the period's cost-table capital cost (times the ReEDS
+    regional overnight multiplier of the bus, ``bus_multipliers`` from
+    ``regional_cost.build_bus_multipliers``; ``None`` keeps the uniform value),
+    marginal cost, efficiency and technical lifetime, and the reporting columns
+    ``vom_cost`` ($/MWh), ``heat_rate`` (MMBtu/MWh) and ``fuel_cost`` ($/MMBtu).
+    ``p_max_pu`` is the fleet mean of the carrier's existing in-footprint units,
+    else 1; the UC parameters come from :func:`candidate_operating_parameters`.
+    Carriers whose ``min_years`` entry is later than ``investment_year`` are skipped.
+
+    With ``dynamic_fuel_price`` the candidate's marginal cost becomes the series
+    ``vom_cost + implied_fuel_price x heat_rate`` where existing units of the
+    carrier imply a price.
+
+    Raises ``ValueError`` when the cost table has no finite marginal cost for a
+    carrier or the unit table has no row for it. Returns the added names.
     """
+    added = pd.Index([], dtype=object)
+    carriers = [c for c in carriers if not (min_years and min_years.get(c, 0) > investment_year)]
     if not carriers:
-        return
+        return added
+
+    for carrier in carriers:
+        for field in ("marginal_cost", "annualized_capex_fom", "efficiency"):
+            if not np.isfinite(_cost(costs, carrier, field)):
+                raise ValueError(
+                    f"Thermal candidate carrier {carrier!r} has no finite {field} in the {investment_year} cost "
+                    "table; add it to the cost data or remove the carrier from electricity.extendable_carriers.Generator",
+                )
+        if carrier not in units.index:
+            raise ValueError(
+                f"Thermal candidate carrier {carrier!r} has no row in the candidate unit table "
+                f"(repo_data/unit_commitment/candidate_units.csv; carriers: {sorted(units.index)})",
+            )
 
     add_missing_carriers(n, carriers)
     add_co2_emissions(n, costs, carriers)
-    min_years = snakemake.config["costs"].get("min_year")
-    buses_i = n.buses.index
+    bus_carrier = n.buses["carrier"] if "carrier" in n.buses else pd.Series("AC", index=n.buses.index)
+    buses_i = n.buses.index[bus_carrier.eq("AC")]
+    if buses_i.empty:
+        return added
+
     for carrier in carriers:
-        p_max_pu_t = None
-        if min_years and min_years.get(carrier, 0) > investment_year:
-            continue
-        # the fleet of the carrier, where there is one (nuclear), sets availability and ramping
-        existing_gens = n.generators[
-            (n.generators.carrier == carrier) & (n.generators.build_year <= n.investment_periods[0])
-        ].copy()
-
-        if not existing_gens.empty:
-            p_max_pu_t = n.get_switchable_as_dense("Generator", "p_max_pu")
-            p_max_pu_t = (p_max_pu_t[[x for x in existing_gens.index if x in p_max_pu_t.columns]]).mean().mean()
-
+        p_max_pu = _fleet_mean_p_max_pu(n, carrier)
+        operating = candidate_operating_parameters(carrier, costs, units, unit_commitment, p_max_pu)
+        heat_rate = _cost(costs, carrier, "heat_rate_mmbtu_per_mwh")
+        vom_cost = _cost(costs, carrier, "opex_variable_per_mwh")
+        names = buses_i + f" {carrier}_{investment_year}"
         n.add(
             "Generator",
-            buses_i,
-            suffix=f" {carrier}_{investment_year}",
+            names,
             bus=buses_i,
             carrier=carrier,
+            p_nom=0.0,
+            p_nom_min=0.0,
             p_nom_extendable=True,
-            capital_cost=regional_capital_cost(costs, carrier, buses_i, bus_multipliers),
-            marginal_cost=costs.at[carrier, "marginal_cost"],
-            efficiency=costs.at[carrier, "efficiency"],
+            # ReEDS regional overnight multiplier of each bus (#918), the uniform value when disabled
+            capital_cost=finite_regional_capital_cost(costs, carrier, buses_i, bus_multipliers, investment_year),
+            marginal_cost=_cost(costs, carrier, "marginal_cost"),
+            efficiency=_cost(costs, carrier, "efficiency"),
             build_year=investment_year,
+            # technical lifetime; cost_recovery_period_years only enters the annuity
             lifetime=costs.at[carrier, "lifetime"],
-            p_max_pu=p_max_pu_t if p_max_pu_t is not None else 1,
-            ramp_limit_up=existing_gens.ramp_limit_up.mean() or 1,
-            ramp_limit_down=existing_gens.ramp_limit_down.mean() or 1,
+            vom_cost=vom_cost,
+            heat_rate=heat_rate,
+            fuel_cost=_cost(costs, carrier, "fuel_cost_real_per_mwhth") / MMBTU_PER_MWH,
+            **operating,
             **cluster_level_columns("Generator"),
         )
-        n.generators.loc[buses_i + f" {carrier}_{investment_year}", "vom_cost"] = costs.at[
-            carrier,
-            "opex_variable_per_mwh",
-        ]
+        added = added.append(names)
+
+        if dynamic_fuel_price and np.isfinite(heat_rate) and np.isfinite(vom_cost):
+            series = {}
+            for bus, name in zip(buses_i, names):
+                price = implied_fuel_price(n, carrier, bus)
+                if price is not None:
+                    series[name] = vom_cost + price * heat_rate
+            if series:
+                n.generators_t["marginal_cost"] = pd.concat(
+                    [n.generators_t["marginal_cost"], pd.DataFrame(series, index=n.snapshots)],
+                    axis=1,
+                )
+    logger.info(
+        f"Attached {len(added)} generic thermal candidates for {investment_year}: {carriers} "
+        f"x {len(buses_i)} bus(es), committable={bool(unit_commitment)}",
+    )
+    return added
+
+
+def _generic_thermal_rows(gens: pd.DataFrame, thermal_carriers) -> pd.Series:
+    """Rows produced by candidate attachment (not EIA units): ``unit_size_mw`` set, or 0 MW extendable at cluster level.
+
+    Retrofits of an existing plant (``retrofit_from`` set, :func:`attach_retrofits`)
+    are plant-level options, not generic candidates, even where they share a
+    bus, carrier and build year with one.
+    """
+    thermal = gens.carrier.isin(list(thermal_carriers))
+    tagged = gens["unit_size_mw"].notna() if "unit_size_mw" in gens else pd.Series(False, index=gens.index)
+    level = gens["region_level"] if "region_level" in gens else pd.Series("", index=gens.index)
+    untagged = (
+        gens.p_nom_extendable.astype(bool)
+        & gens.p_nom.eq(0)
+        & level.eq(LEVEL_CLUSTER)
+        & ~gens.index.str.endswith(" existing")
+    )
+    if "retrofit_from" in gens:
+        retrofit = gens["retrofit_from"].fillna("").astype(str).ne("")
+    else:
+        retrofit = pd.Series(False, index=gens.index)
+    return thermal & (tagged | untagged) & ~retrofit
+
+
+def check_generator_invariants(n: pypsa.Network, thermal_carriers) -> None:
+    """Raise if the generator table violates the thermal new-build contract.
+
+    (a) a thermal row named ``"<...> <investment period>"`` (the old per-plant
+        twin / vintage pattern), or two generic thermal rows sharing
+        (bus, carrier, build_year). Rows of EIA units are not inspected for
+        duplicates, so a 0 MW unit in the data cannot trip it;
+    (b) a non-committable generic thermal candidate with ``p_min_pu > 0``
+        (an unconditional must-run on capacity the model has not built);
+    (c) an in-footprint thermal row (``region_level != external``) with a
+        non-finite static or time-varying ``marginal_cost``.
+    """
+    gens = n.generators
+    thermal = gens.carrier.isin(list(thermal_carriers))
+    problems: list[str] = []
+
+    period_suffixes = tuple(f" {p}" for p in n.investment_periods)
+    vintaged = gens.index[thermal & gens.index.str.endswith(period_suffixes)]
+    if len(vintaged):
+        problems.append(f"(a) thermal rows named '<unit> <period>' (per-plant twins/vintages): {list(vintaged[:20])}")
+
+    generic = gens[_generic_thermal_rows(gens, thermal_carriers)]
+    dup = generic.duplicated(subset=["bus", "carrier", "build_year"], keep=False)
+    if dup.any():
+        problems.append(
+            f"(a) more than one generic thermal row per (bus, carrier, build_year): {list(generic.index[dup][:20])}",
+        )
+
+    if "committable" in generic:
+        committable = generic["committable"].fillna(False).astype(bool)
+    else:
+        committable = pd.Series(False, index=generic.index)
+    must_run = generic.index[~committable & generic.p_min_pu.astype(float).gt(0)]
+    if len(must_run):
+        problems.append(f"(b) non-committable thermal candidates with p_min_pu > 0: {list(must_run[:20])}")
+
+    level = gens["region_level"] if "region_level" in gens else pd.Series("", index=gens.index)
+    in_footprint = thermal & level.ne(LEVEL_EXTERNAL)
+    static = gens.marginal_cost.astype(float)
+    bad = set(gens.index[in_footprint & ~np.isfinite(static)])
+    mc_t = n.generators_t.marginal_cost
+    cols = [c for c in gens.index[in_footprint] if c in mc_t.columns]
+    if cols:
+        finite = np.isfinite(mc_t[cols].astype(float)).all()
+        bad |= set(finite.index[~finite])
+    if bad:
+        problems.append(f"(c) in-footprint thermal rows with non-finite marginal_cost: {sorted(bad)[:20]}")
+
+    if problems:
+        raise ValueError("Generator invariants violated:\n  " + "\n  ".join(problems))
+
+
+def attach_generator_and_storage_options(
+    n: pypsa.Network,
+    costs_dict: dict,
+    elec_config: dict,
+    *,
+    retirement: str,
+    units: pd.DataFrame,
+    unit_commitment: bool,
+    min_years: dict | None = None,
+    dynamic_fuel_price: bool = False,
+    bus_multipliers: pd.DataFrame | None = None,
+) -> set[str]:
+    """The generator section of ``main``: existing rows, then candidates per period.
+
+    1. Existing thermal rows: economic retirement splits them into
+       ``"<name> existing"`` without a twin; technical retirement freezes them.
+       Either way an existing plant has no plant-level expansion: new thermal
+       capacity (nuclear included, #632) is only the generic candidate per bus.
+    2. Renewables split as before (twin per region, vintaged below).
+    3. Renewable candidates = extendable, non-``existing`` renewable rows
+       except EGS (vintaged by ``attach_multihorizon_egs``). An extendable
+       renewable carrier without any row has no site in the footprint and gets
+       nothing (:func:`carriers_without_sites` warns, #974).
+    4. Per period: battery candidates, renewable vintages, EGS vintages and
+       one generic thermal candidate per (bus, carrier). Battery, renewable
+       and thermal candidates take the ReEDS regional capital costs of
+       ``bus_multipliers`` (#918; ``None`` keeps the uniform costs).
+    5. The un-vintaged renewable and EGS source rows are removed.
+
+    Returns the thermal carriers (existing and candidate) for
+    :func:`check_generator_invariants`.
+    """
+    first = n.investment_periods[0]
+    renewables = list(elec_config.get("renewable_carriers") or [])
+    extendable = list(elec_config["extendable_carriers"].get("Generator") or [])
+
+    def cls(carrier):
+        return carrier_class(carrier, "Generator", renewables)
+
+    carriers_without_sites(extendable, n.generators.carrier.unique(), renewables)
+
+    # (1) existing thermal
+    thermal_existing = sorted({c for c in n.generators.carrier.unique() if cls(c) == "thermal"})
+    if retirement == "economic":
+        split_retirement_gens(n, costs_dict[first], thermal_existing, economic=True, add_candidates=False)
+    else:
+        fix_existing_generators(n, thermal_existing)
+
+    # (2) renewables (hydro rows are non-extendable; dropping it changes nothing)
+    split_retirement_gens(
+        n,
+        costs_dict[first],
+        {c for c in renewables if cls(c) == "renewable"},
+        economic=False,
+        add_candidates=True,
+    )
+
+    # (3) renewable candidates to vintage
+    gens = n.generators
+    renewable_rows = gens.carrier.map(lambda c: cls(c) == "renewable").astype(bool)
+    multi_horizon_gens = gens[
+        gens["p_nom_extendable"]
+        & gens["carrier"].isin(extendable)
+        & ~gens.index.str.contains("existing")
+        & renewable_rows
+        & ~gens["carrier"].str.contains("EGS")
+    ]
+    egs_gens = gens[gens["p_nom_extendable"]]
+    egs_gens = egs_gens.loc[egs_gens["carrier"].str.contains("EGS")]
+
+    thermal_new = thermal_candidate_carriers(extendable, renewables)
+
+    # (4) per period
+    for investment_year in n.investment_periods:
+        costs = costs_dict[investment_year]
+        attach_storageunits(n, costs, elec_config, investment_year, bus_multipliers=bus_multipliers)
+        attach_multihorizon_existing_generators(
+            n,
+            costs,
+            multi_horizon_gens,
+            investment_year,
+            bus_multipliers=bus_multipliers,
+        )
+        attach_multihorizon_egs(n, costs, costs_dict, egs_gens, investment_year)
+        attach_thermal_candidates(
+            n,
+            costs,
+            thermal_new,
+            investment_year,
+            units=units,
+            unit_commitment=unit_commitment,
+            min_years=min_years,
+            dynamic_fuel_price=dynamic_fuel_price,
+            bus_multipliers=bus_multipliers,
+        )
+
+    # (5) removals
+    if not multi_horizon_gens.empty and not len(n.investment_periods) == 1:
+        # Remove duplicate generators from first investment period,
+        # created by attach_multihorizon_existing_generators
+        n.remove("Generator", multi_horizon_gens.index)
+
+    if not egs_gens.empty and not len(n.investment_periods) == 1:
+        # Remove original EGS generators now that vintaged copies exist for
+        # each investment period. Without this, the originals (build_year=0)
+        # are always active, accumulate capacity through prepare_brownfield,
+        # and compound across periods.
+        n.remove("Generator", egs_gens.index)
+
+    return set(thermal_existing) | set(thermal_new)
 
 
 def attach_retrofits(n: pypsa.Network, costs_dict: dict[int, pd.DataFrame], retrofit: dict) -> None:
@@ -779,7 +1181,11 @@ def attach_retrofits(n: pypsa.Network, costs_dict: dict[int, pd.DataFrame], retr
             # recovered over the retrofit's lifetime, at most the ATB cost recovery period
             recovery = min(options["lifetime"], costs.at[target, "cost_recovery_period_years"])
             annuity = calculate_annuity(recovery, costs.at[target, "wacc_real"])
-            names = fleet.index.str.replace(source, target, n=1).str.replace(" existing", "") + f" retrofit_{year}"
+            # a plant kept per unit has no carrier in its name: name the target, or
+            # two retrofits of one plant (CCHT and CCGT-90CCS of a CCGT) would collide
+            names = fleet.index.str.replace(source, target, n=1)
+            names = names.where(names != fleet.index, fleet.index + f" {target}")
+            names = names.str.replace(" existing", "") + f" retrofit_{year}"
             n.add(
                 "Generator",
                 names,
@@ -1509,48 +1915,6 @@ def main(snakemake) -> None:
     if any("PHS" in s for s in elec_config["extendable_carriers"]["StorageUnit"]):
         attach_phs_storageunits(n, elec_config, costs_dict[n.investment_periods[0]])
 
-    # Nuclear can be built at any bus (attach_multihorizon_new_generators), so
-    # its existing plants get no expanding unit of their own
-    everywhere_carriers = {"nuclear"} & set(elec_config["extendable_carriers"].get("Generator", []))
-
-    # Split conventional generators so expansion is a new unit; with technical
-    # retirement the existing part is fixed and retires on its lifetime
-    split_retirement_gens(
-        n,
-        costs_dict[n.investment_periods[0]],
-        set(elec_config.get("conventional_carriers", None)),
-        economic=snakemake.params.retirement == "economic",
-        new_build_carriers=everywhere_carriers,
-    )
-    # Split renewable generators from the first investement period to support lifetime retirement
-    split_retirement_gens(
-        n,
-        costs_dict[n.investment_periods[0]],
-        set(elec_config.get("renewable_carriers", None)),
-        economic=False,
-    )
-
-    multi_horizon_gens = n.generators[
-        n.generators["p_nom_extendable"]
-        & n.generators["carrier"].isin(elec_config["extendable_carriers"]["Generator"])
-        & ~n.generators.index.str.contains("existing")
-    ]
-
-    multi_horizon_gens = multi_horizon_gens[
-        multi_horizon_gens["carrier"].isin(
-            [car for car in elec_config["extendable_carriers"]["Generator"] if "EGS" not in car],
-        )
-    ]
-    egs_gens = n.generators[n.generators["p_nom_extendable"]]
-    egs_gens = egs_gens.loc[egs_gens["carrier"].str.contains("EGS")]
-
-    new_carriers = get_new_carriers(
-        elec_config["extendable_carriers"].get("Generator", []),
-        set(n.generators.carrier.unique()),
-        set(elec_config["renewable_carriers"]) | set(VRE_PROFILE_CARRIERS) | {"EGS"},
-        everywhere_carriers,
-    )
-
     # ReEDS county overnight-capex multipliers for new builds (None when disabled,
     # which leaves every capital cost at its uniform national value)
     bus_multipliers = build_bus_multipliers(
@@ -1560,30 +1924,18 @@ def main(snakemake) -> None:
         snakemake.input.get("county_shapes"),
     )
 
-    for investment_year in n.investment_periods:
-        costs = costs_dict[investment_year]
-        attach_storageunits(n, costs, elec_config, investment_year, bus_multipliers=bus_multipliers)
-        attach_multihorizon_existing_generators(
-            n,
-            costs,
-            multi_horizon_gens,
-            investment_year,
-            bus_multipliers=bus_multipliers,
-        )
-        attach_multihorizon_egs(n, costs, costs_dict, egs_gens, investment_year)
-        attach_multihorizon_new_generators(n, costs, new_carriers, investment_year, bus_multipliers=bus_multipliers)
-
-    if not multi_horizon_gens.empty and not len(n.investment_periods) == 1:
-        # Remove duplicate generators from first investment period,
-        # created by attach_multihorizon_generators
-        n.remove("Generator", multi_horizon_gens.index)
-
-    if not egs_gens.empty and not len(n.investment_periods) == 1:
-        # Remove original EGS generators now that vintaged copies exist for
-        # each investment period. Without this, the originals (build_year=0)
-        # are always active, accumulate capacity through prepare_brownfield,
-        # and compound across periods.
-        n.remove("Generator", egs_gens.index)
+    thermal_carriers = attach_generator_and_storage_options(
+        n,
+        costs_dict,
+        elec_config,
+        retirement=snakemake.params.retirement,
+        units=load_candidate_units(snakemake.input.candidate_units),
+        unit_commitment=bool(snakemake.params.unit_commitment),
+        min_years=snakemake.params.min_year,
+        dynamic_fuel_price=bool(snakemake.params.dynamic_fuel_price),
+        bus_multipliers=bus_multipliers,
+    )
+    costs = costs_dict[n.investment_periods[-1]]
 
     attach_retrofits(n, costs_dict, elec_config.get("retrofit", {}))
 
@@ -1719,6 +2071,7 @@ def main(snakemake) -> None:
 
     # no NaN in the region columns of the export source (resource_region.py)
     fill_region_columns(n)
+    check_generator_invariants(n, thermal_carriers)
 
     n.consistency_check()
     n.meta = dict(snakemake.config, **dict(wildcards=dict(snakemake.wildcards)))

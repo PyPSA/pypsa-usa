@@ -27,10 +27,9 @@ A plain integer means the configured block; the default block is what ``m``
 meant. ``all`` with the default block keeps every asset class at its native
 level (:data:`LEGACY_ALL_RESOLUTION`), as the no-op clustering did.
 
-New thermal capacity is offered as a copy of each existing extendable thermal
-row, so ``new_build.thermal`` has one allowed value, ``cluster``. With
-``existing.thermal: base`` those copies are per unit (known issue, fixed by the
-generic-candidate follow-up); :func:`validate_clustering_resolution` warns.
+New thermal capacity is one generic candidate per (cluster bus, carrier,
+period) whatever the existing level (``add_extra_components.attach_thermal_candidates``),
+so ``new_build.thermal`` has one allowed value, ``cluster``.
 
 Imported at Snakemake parse time by ``workflow/rules/common.smk``, so it uses the
 standard library only (and PyYAML, which Snakemake itself needs, for the stamp text).
@@ -71,7 +70,6 @@ __all__ = [
     "resolution_text",
     "resolve_resolution",
     "stamp_file",
-    "thermal_base_messages",
     "validate_clustering_resolution",
 ]
 
@@ -100,9 +98,8 @@ def _legacy(existing: tuple[str, str, str, str], new_build: tuple[str, str, str]
 #: Translation of the deprecated ``{clusters}`` letters into a full block. Derived
 #: from the former ``parse_clusters_wildcard``; storage is merged per cluster bus
 #: under every letter (``StorageUnit`` was always aggregated, ``a`` included).
-#: ``new_build.thermal`` is ``cluster`` in all four: new thermal capacity is a copy
-#: of each existing extendable row, which is per unit where ``existing.thermal`` is
-#: ``base`` (``c``, ``a``).
+#: ``new_build.thermal`` is ``cluster`` in all four: new thermal capacity is one
+#: generic candidate per cluster bus and carrier.
 LEGACY_SUFFIX_RESOLUTION: dict[str, dict] = {
     "m": _legacy(
         ("cluster", "resource_region", "base", "cluster"),
@@ -167,18 +164,6 @@ _SUFFIX_DEPRECATION = (
     "The {{clusters}} suffix letter {letter!r} (wildcard {wc!r}) is deprecated and will be removed after "
     "one release; it is translated into clustering.resolution = {block}. Set clusters to the integer and "
     "write the block instead."
-)
-_THERMAL_BASE_WARNING = (
-    "scenario.clusters {wc!r}: {cells} keep existing thermal units per unit (level 'base'). New thermal "
-    "capacity is offered as a copy of each existing extendable thermal row, so these carriers get "
-    "per-unit thermal expansion copies, not one candidate per cluster bus (known issue, fixed by the "
-    "generic thermal candidates follow-up)."
-)
-_THERMAL_REGION_WARNING = (
-    "scenario.clusters {wc!r}: {cells} merge existing thermal units per {{simpl}} region (level "
-    "'resource_region'). New thermal capacity is offered as a copy of each existing extendable thermal "
-    "row, so each cluster bus gets one thermal expansion copy per {{simpl}} region it contains; copies "
-    "of one carrier on one bus with equal costs make the LP degenerate."
 )
 _SUFFIX_OVER_BLOCK = (
     "The {{clusters}} suffix letter {letter!r} (wildcard {wc!r}) decides the resolution of this target; "
@@ -516,43 +501,10 @@ def deprecation_messages(
     return messages
 
 
-def thermal_base_messages(
-    resolution: Resolution,
-    cluster_wc,
-    renewable_carriers: Iterable[str] = (),
-    storage_carriers: Iterable[str] = (),
-) -> list[str]:
-    """Warnings when existing thermal rows are not merged per cluster bus, so expansion copies are not either.
-
-    One message for rows kept per unit (``base``) and one for rows merged per
-    ``{simpl}`` region (``resource_region``).
-
-    Covers ``existing.thermal`` and every override of a thermal carrier (including
-    those translated from ``exclude_carriers``) whose ``existing`` level is ``base``.
-    """
-    renewable_carriers = list(renewable_carriers)
-    cells: dict[str, list[str]] = {"base": [], "resource_region": []}
-    level = resolution.existing.get("thermal")
-    if level in cells:
-        cells[level].append("clustering.resolution.existing.thermal")
-    for carrier, axes in sorted(resolution.overrides.items()):
-        level = (axes or {}).get("existing")
-        if level not in cells:
-            continue
-        if _override_class(carrier, renewable_carriers, storage_carriers) == "thermal":
-            cells[level].append(f"clustering.resolution.overrides.{carrier}.existing")
-    messages = []
-    for level, template in (("base", _THERMAL_BASE_WARNING), ("resource_region", _THERMAL_REGION_WARNING)):
-        if cells[level]:
-            messages.append(template.format(wc=str(cluster_wc), cells=", ".join(cells[level])))
-    return messages
-
-
 def validate_clustering_resolution(config: Mapping) -> None:
     """Parse-time check of ``clustering.resolution`` against every ``scenario.clusters`` entry.
 
-    Logs the deprecation warnings (suffix letters, ``exclude_carriers``) and the
-    per-unit thermal expansion warning (:func:`thermal_base_messages`).
+    Logs the deprecation warnings (suffix letters, ``exclude_carriers``).
 
     A lettered entry next to a block that differs from the default is a problem:
     the config says two things. (A lettered target outside ``scenario.clusters``
@@ -593,7 +545,6 @@ def validate_clustering_resolution(config: Mapping) -> None:
         ):
             problems.append(f"scenario.clusters {entry!r}: {problem}")
         warnings.extend(deprecation_messages(resolution, entry, exclude))
-        warnings.extend(thermal_base_messages(resolution, entry, renewable, storage))
 
     for message in dict.fromkeys(warnings):
         logger.warning(message)
