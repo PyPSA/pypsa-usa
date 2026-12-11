@@ -115,7 +115,8 @@ def _line_link_capacity(
 
 def get_color_palette(n: pypsa.Network) -> pd.Series:
     """Returns colors based on nice name."""
-    colors = (n.carriers.reset_index().set_index("nice_name")).color
+    # a carrier missing from tech_colors gets grey rather than NaN, which matplotlib rejects
+    colors = (n.carriers.reset_index().set_index("nice_name")).color.fillna("#999999")
 
     # additional = {
     #     "Battery Charge": n.carriers.loc["battery"].color,
@@ -253,14 +254,14 @@ def plot_emissions_map(
 
     with plt.rc_context({"patch.linewidth": 0.1}):
         n.plot(
-            bus_sizes=emissions / bus_scale,
-            bus_colors="k",
+            bus_size=emissions / bus_scale,
+            bus_color="k",
             bus_alpha=0.6,
-            line_widths=0,
-            link_widths=0,
+            line_width=0,
+            link_width=0,
             ax=ax,
             margin=0.2,
-            color_geomap=None,
+            geomap_color=None,
         )
 
     ax.set_extent(regions.total_bounds[[0, 2, 1, 3]])
@@ -327,20 +328,22 @@ def _plot_capacity_on_ax(
     # array. Skip the network draw and leave the region backdrop in place.
     if not bus_values.empty:
         with plt.rc_context({"patch.linewidth": 0.1}):
+            # PyPSA >= 1.0 keyword names: color_geomap, flow and line_norm raise a
+            # TypeError, the plural names (bus_sizes, line_widths, ...) are deprecated.
             n.plot(
-                bus_sizes=bus_values / bus_scale,
-                bus_colors=bus_colors,
+                bus_size=bus_values / bus_scale,
+                bus_color=bus_colors,
                 bus_alpha=0.7,
-                line_widths=line_width,
-                link_widths=0 if link_width.empty else link_width,
-                line_colors=line_colors,
-                link_colors=link_colors,
+                line_width=line_width,
+                link_width=0 if link_width.empty else link_width,
+                line_color=line_colors,
+                link_color=link_colors,
                 ax=ax,
                 margin=0.2,
-                color_geomap=True,
-                flow=flow,
+                geomap_color=True,
+                line_flow=flow,
                 line_cmap=line_cmap,
-                line_norm=line_norm,
+                line_cmap_norm=line_norm,
             )
 
     ax.set_extent(regions.total_bounds[[0, 2, 1, 3]])
@@ -649,13 +652,13 @@ def _plot_choropleth_on_ax(
     if show_lines and not n.lines.empty:
         with plt.rc_context({"patch.linewidth": 0.05}):
             n.plot(
-                bus_sizes=0,
-                line_widths=0.4,
-                link_widths=0,
-                line_colors="black",
+                bus_size=0,
+                line_width=0.4,
+                link_width=0,
+                line_color="black",
                 ax=ax,
                 margin=0.2,
-                color_geomap=None,
+                geomap_color=None,
             )
 
     ax.set_extent(regions.total_bounds[[0, 2, 1, 3]])
