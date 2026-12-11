@@ -93,7 +93,7 @@ def stacked_bar_horizons(
     carriers,
 ):
     carriers = carriers.set_index("nice_name")
-    colors_ = carriers["color"]
+    colors_ = carriers["color"].fillna("#999999")  # a carrier missing from tech_colors must not crash the plot
     carriers_legend = carriers  # to track which carriers have non-zero values
     # Create subplots
     planning_horizons = stats[next(iter(stats.keys()))].columns
@@ -144,7 +144,7 @@ def stacked_bar_horizons(
 
     # Create legend handles and labels from the carriers DataFrame
     carriers_legend = carriers_legend[carriers_legend["value"] > 0.01]
-    colors_ = carriers_legend["color"]
+    colors_ = carriers_legend["color"].fillna("#999999")
     legend_handles = [plt.Rectangle((0, 0), 1, 1, color=colors_[tech]) for tech in carriers_legend.index]
     # fig.legend(handles=legend_handles, labels=carriers.index.tolist(), loc='lower center', bbox_to_anchor=(0.5, -0.4), ncol=4, title='Technologies')
     ax.legend(
@@ -276,7 +276,8 @@ def plot_global_constraint_shadow_prices(
     **wildcards,
 ) -> None:
     """Plots shadow prices on global constraints."""
-    shadow_prices = n.global_constraints.mu.round(3).reset_index()
+    # PyPSA >= 1.0 names every component index "name"; keep the GlobalConstraint label
+    shadow_prices = n.global_constraints.mu.round(3).rename_axis("GlobalConstraint").reset_index()
 
     # plot data
     fig, ax = plt.subplots(figsize=(10, 10))
@@ -1361,7 +1362,8 @@ def compute_corrected_curtailment(n, groupby=None):
             )
             period_results[period] = grouped.set_axis(idx)
         else:
-            # a str/list groupby is a key spec, not a callable: resolve it as n.statistics does
+            # a str/list groupby is a key spec, not a callable: resolve it the
+            # way n.statistics does (PyPSA >= 1.0 groupers registry)
             grouper = groupby if callable(groupby) else pypsa.statistics.groupers[groupby]
             grouping_result = grouper(n, "Generator", nice_names=True)
             if isinstance(grouping_result, list):
