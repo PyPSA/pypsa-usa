@@ -613,6 +613,102 @@ allOf:
         properties:
           solver_options: {type: object, minProperties: 1}
 
+# The selected options block must not be named after another solver: the block
+# is passed to the solver as it is, and e.g. `name: highs` with the default
+# `options: gurobi-default` made HiGHS skip every option it does not know, with
+# only a warning in the solver log. Blocks with other names (a user's own) are
+# not checked.
+- if:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties: {name: {const: gurobi}}
+            required: [name, options]
+        required: [solver]
+    required: [solving]
+  then:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties:
+              options:
+                description: solving.solver.name is gurobi; select a gurobi-* options block.
+                not: {pattern: "^(highs|cplex|cbc|glpk)-"}
+- if:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties: {name: {const: highs}}
+            required: [name, options]
+        required: [solver]
+    required: [solving]
+  then:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties:
+              options:
+                description: solving.solver.name is highs; select a highs-* options block.
+                not: {pattern: "^(gurobi|cplex|cbc|glpk)-"}
+- if:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties: {name: {const: cplex}}
+            required: [name, options]
+        required: [solver]
+    required: [solving]
+  then:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties:
+              options:
+                description: solving.solver.name is cplex; select a cplex-* options block.
+                not: {pattern: "^(gurobi|highs|cbc|glpk)-"}
+- if:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties: {name: {const: cbc}}
+            required: [name, options]
+        required: [solver]
+    required: [solving]
+  then:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties:
+              options:
+                description: solving.solver.name is cbc; select a cbc-* options block.
+                not: {pattern: "^(gurobi|highs|cplex|glpk)-"}
+- if:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties: {name: {const: glpk}}
+            required: [name, options]
+        required: [solver]
+    required: [solving]
+  then:
+    properties:
+      solving:
+        properties:
+          solver:
+            properties:
+              options:
+                description: solving.solver.name is glpk; select a glpk-* options block.
+                not: {pattern: "^(gurobi|highs|cplex|cbc)-"}
+
 # GODEEEP needs an NREL land-access overlay and ReEDS picks its supply-curve
 # variant by it: the key must be declared and non-null (null is only valid with
 # dataset: atlite).
