@@ -125,8 +125,8 @@ def substation_cf_series(
     w = av[ns, ew]
     positive = np.isfinite(w) & (w > 0)
     area_fallback = np.bincount(rows[positive], weights=w[positive], minlength=len(ids)) == 0
-    # Zero-availability cells are left out of the matrix (no explicit zeros: 0 x NaN
-    # would make the whole series NaN); a fallback substation takes all its cells at weight 1.
+    # Zero-availability cells are left out of the matrix; a fallback substation (no
+    # available cell) takes all its cells at weight 1, averaged over the finite ones.
     use = positive | area_fallback[rows]
     shape = (len(ids), len(used))
     wmat = sp.csr_matrix((np.where(positive, w, 1.0)[use], (rows[use], col[use])), shape=shape)

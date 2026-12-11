@@ -215,7 +215,8 @@ def hac_features(cf_steps: Mapping[str, pd.DataFrame], ids: pd.Index) -> np.ndar
         if bad_rows.any():
             raise ValueError(
                 f"CF of carrier {c!r} has NaN or infinite values for {int(bad_rows.sum())} of {len(values)} "
-                f"substations, e.g. {list(frame.index[bad_rows][:5])}; rebuild rule build_substation_resource_potential.",
+                f"substations, e.g. {list(frame.index[bad_rows][:5])}: the capacity-factor input has no finite value "
+                "in their cells, which a rebuild does not change. Check the CF file, or cluster with `partition: kmeans`.",
             )
         mu, sd = values.mean(), values.std()
         if not sd > 0:
