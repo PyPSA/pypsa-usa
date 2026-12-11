@@ -243,7 +243,17 @@ def interconnect_network(interconnect="Western"):
         orient="index",
         columns=["interconnect", "reeds_state", "balancing_area", "load_weight"],
     )
-    for col, value in {"Pd": 1.0, "baseKV": 230.0, "state": "x", "country": "US", "county": "c", "reeds_zone": "p", "reeds_ba": "p", "lon": 0.0, "lat": 0.0}.items():
+    for col, value in {
+        "Pd": 1.0,
+        "baseKV": 230.0,
+        "state": "x",
+        "country": "US",
+        "county": "c",
+        "reeds_zone": "p",
+        "reeds_ba": "p",
+        "lon": 0.0,
+        "lat": 0.0,
+    }.items():
         gdf[col] = value
     gdf["sub_id"] = gdf.index
     n = add_buses_from_file(pypsa.Network(), gdf, interconnect, offshore_sub_id_min=None)
