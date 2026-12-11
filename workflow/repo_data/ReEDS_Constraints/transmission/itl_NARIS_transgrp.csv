@@ -2,13 +2,6 @@ interface,transgrp,transgrpp,MW_f0,MW_r0,MW_f1,MW_r1
 CAISO||NorthernGrid_South,CAISO,NorthernGrid_South,6532.9,6149.0,0.0,0.0
 CAISO||NorthernGrid_West,CAISO,NorthernGrid_West,3283.0,3334.4,0.0,0.0
 CAISO||WestConnect_South,CAISO,WestConnect_South,4115.8,3666.2,0.0,0.0
-NorthernGrid_East||NorthernGrid_South,NorthernGrid_East,NorthernGrid_South,3247.3,3012.4,0.0,0.0
-NorthernGrid_East||NorthernGrid_West,NorthernGrid_East,NorthernGrid_West,5517.9,6620.0,0.0,0.0
-NorthernGrid_East||WestConnect_North,NorthernGrid_East,WestConnect_North,2319.3,2919.6,0.0,0.0
-NorthernGrid_South||NorthernGrid_West,NorthernGrid_South,NorthernGrid_West,329.1,282.0,0.0,0.0
-NorthernGrid_South||WestConnect_North,NorthernGrid_South,WestConnect_North,1573.1,1624.8,0.0,0.0
-NorthernGrid_South||WestConnect_South,NorthernGrid_South,WestConnect_South,4860.1,6856.6,0.0,0.0
-WestConnect_North||WestConnect_South,WestConnect_North,WestConnect_South,779.0,994.4,0.0,0.0
 FRCC||SERTP,FRCC,SERTP,3986.6,3686.8,0.0,0.0
 ISONE||NYISO,ISONE,NYISO,2596.7,2664.5,0.0,0.0
 MISO_Central||MISO_North,MISO_Central,MISO_North,3708.8,4105.1,0.0,0.0
@@ -22,6 +15,13 @@ MISO_North||SPP_North,MISO_North,SPP_North,4978.6,7136.6,0.0,0.0
 MISO_North||SPP_South,MISO_North,SPP_South,960.0,1026.0,0.0,0.0
 MISO_South||SERTP,MISO_South,SERTP,4893.5,6052.3,0.0,0.0
 MISO_South||SPP_South,MISO_South,SPP_South,2705.7,2639.7,0.0,0.0
+NorthernGrid_East||NorthernGrid_South,NorthernGrid_East,NorthernGrid_South,3247.3,3012.4,0.0,0.0
+NorthernGrid_East||NorthernGrid_West,NorthernGrid_East,NorthernGrid_West,5517.9,6620.0,0.0,0.0
+NorthernGrid_East||WestConnect_North,NorthernGrid_East,WestConnect_North,2319.3,2919.6,0.0,0.0
+NorthernGrid_South||NorthernGrid_West,NorthernGrid_South,NorthernGrid_West,329.1,282.0,0.0,0.0
+NorthernGrid_South||WestConnect_North,NorthernGrid_South,WestConnect_North,1573.1,1624.8,0.0,0.0
+NorthernGrid_South||WestConnect_South,NorthernGrid_South,WestConnect_South,4860.1,6856.6,0.0,0.0
 NYISO||PJM_East,NYISO,PJM_East,3127.4,4232.1,0.0,0.0
 PJM_East||SERTP,PJM_East,SERTP,7269.1,7656.9,0.0,0.0
 SPP_North||SPP_South,SPP_North,SPP_South,4049.1,3231.1,0.0,0.0
+WestConnect_North||WestConnect_South,WestConnect_North,WestConnect_South,779.0,994.4,0.0,0.0

@@ -100,6 +100,24 @@ def test_group_level_table_hashes_the_member_counties(reeds):
 
 
 @pytest.mark.fast
+def test_zones_are_ordered_by_number_and_limits_follow():
+    itls = pd.DataFrame(
+        {
+            "r": ["p10", "p2", "p1"],
+            "rr": ["p9", "p10", "p2"],
+            "MW_forward": [1.0, 2.0, 3.0],
+            "MW_reverse": [4.0, 5.0, 6.0],
+        },
+    )
+    assert convert.orient(itls).to_dict("list") == {
+        "r": ["p1", "p2", "p9"],
+        "rr": ["p2", "p10", "p10"],
+        "MW_forward": [3.0, 2.0, 4.0],
+        "MW_reverse": [6.0, 5.0, 1.0],
+    }
+
+
+@pytest.mark.fast
 def test_interface_without_itl_raises(reeds):
     itls = reeds / "inputs" / "transmission" / "itl_NARIS.csv"
     pd.read_csv(itls).iloc[1:].to_csv(itls, index=False)

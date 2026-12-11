@@ -16,6 +16,7 @@ tables come from.
 
 import argparse
 import hashlib
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -73,7 +74,28 @@ def read_itls(reeds: Path, zone_set: str, level: str) -> pd.DataFrame:
     missing = df[df[["MW_forward", "MW_reverse"]].isna().any(axis=1)]
     if not missing.empty:
         raise KeyError(f"{len(missing)} interfaces of {zone_set} ({level}) have no ITL: {list(missing.interface[:10])}")
-    return df[["r", "rr", "MW_forward", "MW_reverse"]]
+    return orient(df[["r", "rr", "MW_forward", "MW_reverse"]])
+
+
+def natural_key(zone: str) -> tuple:
+    """Return a sort key that orders ``p9`` before ``p10`` and ignores case."""
+    return tuple(int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", zone))
+
+
+def orient(itls: pd.DataFrame) -> pd.DataFrame:
+    """
+    Put the lower zone of every interface first and sort the interfaces.
+
+    ReEDS orders the two zones of an interface as text (``p10~~p9``). The
+    PyPSA-USA tables name it ``p9||p10``, and the links built from them take
+    that name, so the zones are swapped where needed, with their limits.
+    """
+    flip = itls["r"].map(natural_key) > itls["rr"].map(natural_key)
+    out = itls.copy()
+    out.loc[flip, ["r", "rr"]] = itls.loc[flip, ["rr", "r"]].values
+    out.loc[flip, ["MW_forward", "MW_reverse"]] = itls.loc[flip, ["MW_reverse", "MW_forward"]].values
+    order = sorted(out.index, key=lambda i: (natural_key(out.at[i, "r"]), natural_key(out.at[i, "rr"])))
+    return out.loc[order].reset_index(drop=True)
 
 
 def to_table(itls: pd.DataFrame, interface_col: str, zone_cols: tuple[str, str]) -> pd.DataFrame:

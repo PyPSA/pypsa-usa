@@ -31,7 +31,7 @@ The script needs only pandas. It mirrors `reeds.inputs.get_itls`: ReEDS keys `it
 Things to know when reading the tables:
 
 - `MW_f0` and `MW_r0` hold the limits and are the only columns the workflow reads. ReEDS publishes one limit per direction, calculated with n-1 contingency flows. `MW_f1` and `MW_r1` held a second contingency level in older ReEDS files; ReEDS no longer publishes one and they are 0.
-- An interface appears once, with `r` before `rr` in ReEDS order. Interfaces are never listed in both directions.
+- An interface appears once, with the lower zone first (`p9||p10`, as in the previous tables; ReEDS itself writes `p10~~p9`, and the converter swaps the two limits with the zones). Interfaces are never listed in both directions.
 - ReEDS calculates no AC limit across the interconnection seams. The state table therefore has no interface between Texas and its neighbours, or across the eastern-western seam.
 - Zones without an interface are absent. `p19` has none in the BA table (`cluster_network.py` adds a `p19`-`p20` link by hand). 110 of the 3,108 counties have none in the county table.
 
