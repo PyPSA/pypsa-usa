@@ -338,6 +338,34 @@ def freeze_prior_periods(n: pypsa.Network, prior_period: int):
         c.static.loc[retirable, attr + "_max"] = c.static.loc[retirable, attr]
 
 
+def cap_solver_threads(solver_options: dict, available) -> dict:
+    """Return a copy of ``solver_options`` whose thread count is at most ``available``.
+
+    The block's ``threads`` sets the cores the rule asks Snakemake for, but
+    Snakemake gives the rule fewer when ``--cores``/``-j`` is smaller; the solver
+    would then start more threads than the job has cores. Gurobi reads parameter
+    names without regard to case, so any key spelled ``threads`` in any case is
+    capped. ``available`` that is not a positive integer (no Snakemake job), and a
+    thread count of 0 (the solver's own choice), are left alone.
+    """
+    options = dict(solver_options)
+    if isinstance(available, bool) or not isinstance(available, int) or available < 1:
+        return options
+    for key, value in solver_options.items():
+        if key.lower() != "threads" or isinstance(value, bool):
+            continue
+        try:
+            requested = int(value)
+        except (TypeError, ValueError):
+            continue
+        if requested > available:
+            logger.info(
+                f"Solver option {key}={requested} lowered to {available}, the threads Snakemake gave this job.",
+            )
+            options[key] = available
+    return options
+
+
 def solve_network(n, config, solving, opts="", **kwargs):
     set_of_options = solving["solver"]["options"]
     cf_solving = solving["options"]
@@ -345,7 +373,8 @@ def solve_network(n, config, solving, opts="", **kwargs):
     foresight = snakemake.params.foresight
     kwargs["multi_investment_periods"] = True
 
-    kwargs["solver_options"] = solving["solver_options"][set_of_options] if set_of_options else {}
+    solver_options = solving["solver_options"][set_of_options] if set_of_options else {}
+    kwargs["solver_options"] = cap_solver_threads(solver_options, getattr(snakemake, "threads", None))
     kwargs["solver_name"] = solving["solver"]["name"]
     kwargs["extra_functionality"] = extra_functionality
     kwargs["transmission_losses"] = cf_solving.get("transmission_losses", False)
