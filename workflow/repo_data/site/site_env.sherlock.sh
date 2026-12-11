@@ -46,8 +46,8 @@ export PYPSAUSA_LOGIN_HOST_PATTERN="${PYPSAUSA_LOGIN_HOST_PATTERN:-*-ln*}"
 # GitHub CLI) is optional; the /pr skill uses it. Sherlock runs CentOS 7
 # (glibc 2.17), for which highspy 1.16 has no wheel, so `uv sync` builds highspy
 # and highspy-extras from source: that build needs cmake, and git plus network
-# access to GitHub (it fetches OpenBLAS). It was checked with gcc 14.2 and
-# cmake 3.31.4 in a compute-node job.
+# access to GitHub (it fetches OpenBLAS). That build was checked with gcc 14.2
+# and cmake 3.31.4 in a compute-node job, not with the gcc 12.4.0 loaded here.
 if [ -z "${PYPSAUSA_MODULES+set}" ]; then
     PYPSAUSA_MODULES=(
         "devel uv/0.10.8"

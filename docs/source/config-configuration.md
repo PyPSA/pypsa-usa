@@ -820,9 +820,9 @@ solver as it is. The shipped blocks, and what a benchmark on a US-wide electrici
 - **Change `name` and `options` together.** The block is passed to the solver named in
   `solving: solver: name`, so switching solver means setting both, for example
   `solving: {solver: {name: highs, options: highs-default}}`. Setting only `name: highs`
-  leaves `options: gurobi-default` selected: HiGHS does not know Gurobi's option names,
-  skips them with a warning in the solver log and solves with its own defaults. The
-  configuration check refuses a block whose name starts with another solver's name.
+  leaves `options: gurobi-default` selected, and the configuration check stops the run:
+  it refuses a block whose name starts with another solver's name. (HiGHS would
+  otherwise skip Gurobi's option names with a warning and solve with its own defaults.)
 - **HiPO needs `highspy-extras`.** It is installed with the environment
   (`highspy[extras]`). Selecting `highs-default` without it fails in HiGHS; use `highs-ipx`.
   On Linux systems older than glibc 2.24 (RHEL or CentOS 7, for example) there is no
@@ -830,7 +830,7 @@ solver as it is. The shipped blocks, and what a benchmark on a US-wide electrici
   {ref}`install_highs_source` for what that build needs.
 - **`threads` is capped at the job's cores.** The block's `threads` sets how many cores the
   solve rule asks Snakemake for. When Snakemake gives the rule fewer (a smaller
-  `--cores`/`-j`), `solve_network` lowers the solver's `threads` to match and logs it.
+  `--cores`/`-j`), `solve_network` lowers the solver's `threads` to match and logs it. A block without a `threads` entry is not capped: the rule asks for 4 cores and the solver uses its own default.
 - **PDHG gives a looser solution than barrier.** At the shipped tolerances (1e-4) the
   objective was within 2e-4 of the barrier objective and a few hundred MW of capacity moved
   between near-equivalent options. It applies to LPs only (no unit commitment with integer

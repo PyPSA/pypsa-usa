@@ -116,8 +116,11 @@ def config_provider(*keys, default=None):
 def solver_threads(w):
     solver_options = config_provider("solving", "solver_options")(w)
     option_set = config_provider("solving", "solver", "options")(w)
-    threads = solver_options[option_set].get("threads", 4)
-    return threads
+    # Gurobi also accepts "Threads"; read the key whatever its case, as solve_network does.
+    for key, value in solver_options[option_set].items():
+        if str(key).lower() == "threads":
+            return value
+    return 4
 
 
 def memory(w):

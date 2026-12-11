@@ -123,8 +123,8 @@ example commands on the [usage page](https://pypsa-usa.readthedocs.io/en/latest/
 pass `--scheduler-ilp-solver GUROBI_CMD`. If you do not have a Gurobi license, set
 `solving: solver: name: highs` **and** `solving: solver: options: highs-default` in your
 configuration — the HiGHS python package (`highspy`) is already installed with the
-environment. Setting only the name leaves the Gurobi options block selected, whose
-options HiGHS skips with a warning. Then simply drop the
+environment. Setting only the name leaves the Gurobi options block selected, and the
+configuration check then stops the run with a message asking for a `highs-*` block. Then simply drop the
 `--scheduler-ilp-solver GUROBI_CMD` flag from your `snakemake` commands (it only configures
 Snakemake's internal job scheduler, not the optimization solver).
 ```
