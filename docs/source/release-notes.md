@@ -22,6 +22,28 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### Data updates
+
+- **Existing gas units retire on evidence-based lifetimes per EIA technology.**
+  Every existing CCGT and OCGT unit used to carry the 55 y cost-table lifetime.
+  `add_electricity` now gives an existing unit the lifetime of its EIA
+  `technology_description` from `repo_data/unit_lifetimes/eia_unit_lifetimes.csv`:
+  the US capacity-weighted median survival age from EIA-860 where the survival
+  curve crosses 50 % (combustion turbines 53 y, steam turbines 64 y), else
+  55 y (combined cycle, internal combustion engines). The cost-table OCGT
+  lifetime of new builds (and of OCHT) is now 53 y; the annualized capital cost
+  is unchanged, because it uses the cost recovery period. Gas steam turbines
+  therefore stay in service nine years longer and gas combustion turbines retire
+  two years earlier. See {doc}`data-lifetimes`.
+
+### Correctness fixes
+
+- **A blank cost-table lifetime no longer means a lifetime of 0.** `load_costs`
+  fills a blank lifetime (`hydro`) with 0, which made remote contracted hydro
+  (`electricity: remote_contracted_resources`, the Hoover entitlements) and any
+  vintage copy, expansion copy or storage candidate of such a carrier active in
+  no investment period. They now take an infinite lifetime.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
