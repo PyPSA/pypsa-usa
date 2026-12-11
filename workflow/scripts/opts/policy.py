@@ -304,28 +304,33 @@ def check_zero_emission_feasibility(n: pypsa.Network, planning_horizon: int, con
     ``sum(p * em_pu) <= 0``. It is infeasible as soon as an emitting generator
     active in the horizon carries capacity it cannot shed (non-extendable with
     ``p_nom > 0``, or extendable with ``p_nom_min > 0``) and must produce (static
-    ``p_min_pu > 0`` or a positive ``p_min_pu`` series in the horizon). A
-    committable unit is never flagged: it can stay off.
+    ``p_min_pu > 0`` in the horizon). A committable unit is never flagged: it can
+    stay off. Nothing is checked when no generator is extendable (the cap is not
+    added then) or when a negative-emission generator is active (it can offset).
     """
     if planning_horizon not in get_zero_emission_periods(n, config):
         return
 
     gens = n.generators
-    if gens.empty:
+    # the cap is only added when something can be built (solve_network.extra_functionality)
+    if not gens.p_nom_extendable.any():
         return
 
-    emitting = gens.carrier.map(n.carriers.co2_emissions).fillna(0) > 0
+    emissions = gens.carrier.map(n.carriers.co2_emissions).fillna(0)
     active = n.get_active_assets("Generator", planning_horizon).reindex(gens.index, fill_value=False)
+    # a negative-emission generator can offset a must-run emitter under the cap
+    if (emissions[active] < 0).any():
+        return
     capacity = gens.p_nom.where(~gens.p_nom_extendable, gens.p_nom_min)
 
     sns = n.snapshots
     if isinstance(sns, pd.MultiIndex):
         sns = sns[sns.get_level_values(0) == planning_horizon]
-    p_min_t = n.generators_t.p_min_pu
-    min_series = (p_min_t.loc[sns] > 0).any().reindex(gens.index, fill_value=False)
-    must_produce = ((gens.p_min_pu > 0) | min_series) & ~gens.committable.astype(bool)
+    # a p_min_pu series overrides the static value
+    p_min_pu = n.get_switchable_as_dense("Generator", "p_min_pu").loc[sns]
+    must_produce = (p_min_pu > 0).any() & ~gens.committable.astype(bool)
 
-    offenders = gens.index[emitting & active & (capacity > 0) & must_produce]
+    offenders = gens.index[(emissions > 0) & active & (capacity > 0) & must_produce]
     if offenders.empty:
         return
 

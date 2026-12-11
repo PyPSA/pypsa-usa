@@ -962,3 +962,33 @@ def test_zero_emission_feasibility_check_ignores_what_can_idle(multi_period_base
     n.generators_t.p_min_pu["gas1"] = series
     with pytest.raises(ValueError, match="gas1"):
         check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_skips_what_the_cap_allows(multi_period_base_network, tmp_path):
+    """No raise when the cap is not built, a series lifts the must-run, or an offset exists."""
+    from opts.policy import check_zero_emission_feasibility
+
+    config = _zero_cap_config(tmp_path)
+    n = multi_period_base_network
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    with pytest.raises(ValueError, match="must produce"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    # a p_min_pu series of zero overrides the static must-run
+    n.generators_t.p_min_pu["gas1"] = 0.0
+    check_zero_emission_feasibility(n, 2040, config)
+    n.generators_t.p_min_pu.drop(columns="gas1", inplace=True)
+
+    # an active negative-emission generator can offset the emitter
+    n.add("Carrier", "beccs", co2_emissions=-0.3)
+    n.add("Generator", "offset", bus=n.generators.at["gas1", "bus"], carrier="beccs", p_nom=10.0, build_year=2025)
+    check_zero_emission_feasibility(n, 2040, config)
+    n.remove("Generator", "offset")
+    with pytest.raises(ValueError, match="must produce"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    # nothing extendable: the cap is not added, so nothing to check
+    n.generators["p_nom_extendable"] = False
+    check_zero_emission_feasibility(n, 2040, config)
+

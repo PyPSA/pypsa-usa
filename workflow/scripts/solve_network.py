@@ -411,7 +411,7 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
     match foresight:
         case "perfect":
-            if "REM" in opts:
+            if "REM" in opts and "sector" not in opts:
                 for period in n.investment_periods:
                     check_zero_emission_feasibility(n, period, config)
             run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
@@ -423,7 +423,7 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
                 if "TCT" in opts:
                     apply_forced_retirements(n, planning_horizon, config)
-                if "REM" in opts:
+                if "REM" in opts and "sector" not in opts:
                     check_zero_emission_feasibility(n, planning_horizon, config)
 
                 run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
