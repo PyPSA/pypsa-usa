@@ -29,14 +29,15 @@
   constraint skipped them and each vintage could build the full potential of
   its site again. They now share one land region per site and quality tier
   (`"<land_region> EGS Q<q>"`). Multi-period runs with EGS can build less EGS.
-- **Myopic statistics report each period's own capacity.** Each myopic solve
+- **The statistics tables of a myopic run report each period's own capacity.** Each myopic solve
   overwrites `p_nom_opt` of earlier rows (economic and forced retirement), and
   the per-period network files `plot_statistics` looked for were never
   written, so Optimal Capacity, Capital Expenditure, Capacity Factor and
   Curtailment of every period came from the end-of-horizon capacity.
   `solve_network` now records `p_nom_opt_<year>` (`s_nom_opt_<year>` on lines,
   `e_nom_opt_<year>` on stores) after each period, and `plot_statistics`
-  recomputes those statistics per period from them. The "existing" capacity
+  recomputes those statistics per period from them. The capacity plots and
+  maps still use the end-of-horizon capacity. The "existing" capacity
   baseline reads `p_nom_initial`, and the disaggregated curtailment no longer
   fails on a multi-period network.
 

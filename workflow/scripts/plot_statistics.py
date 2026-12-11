@@ -1433,14 +1433,15 @@ def apply_per_period_capacity(
                 # drop_zero=False: a period without capacity reports 0, not NaN
                 "Optimal Capacity": n.statistics.optimal_capacity(drop_zero=False, **kwargs),
                 "Capital Expenditure": n.statistics.capex(drop_zero=False, **kwargs),
-                "Capacity Factor": n.statistics.capacity_factor(**kwargs),
+                "Capacity Factor": n.statistics.capacity_factor(drop_zero=False, **kwargs),
             }
             curtailment = compute_corrected_curtailment(n, groupby=groupby)
 
         for name, values in fresh.items():
             key = (name, period)
             if key in stats.columns and period in values.columns:
-                stats[key] = values[period].reindex(stats.index).round(decimals)
+                common = values.index.intersection(stats.index)
+                stats.loc[common, key] = values.loc[common, period].round(decimals)
 
         key = ("Curtailment", period)
         if key in stats.columns and period in curtailment.columns:

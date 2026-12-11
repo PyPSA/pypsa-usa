@@ -302,9 +302,9 @@ With the `{clusters}` suffixes `m`/`a`/`c`, non-aggregated carriers keep their
 pre-clustering bus as `land_region`, so land limits are enforced at `{simpl}` resolution
 even when the transmission network is coarser.
 
-EGS vintages added for each investment period share one land region per site and resource
-quality tier, `"<land_region> EGS Q<q>"`: each tier is its own row of the supply curve with
-its own potential, and the vintages of a tier together cannot build more than it.
+With several investment periods, the EGS vintages added for each period share one land region
+per site and resource quality tier, `"<land_region> EGS Q<q>"`: each tier is its own row of the
+supply curve with its own potential, and the vintages of a tier together cannot build more than it.
 
 ## Bidirectional link coupling
 
