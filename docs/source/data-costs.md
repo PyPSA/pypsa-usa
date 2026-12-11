@@ -118,6 +118,8 @@ A carrier or year that is not set, or set to `null`, keeps the credit of its ATB
 
 Carriers whose costs are not in the cost table (pumped hydro takes its capital cost from its supply curve) cannot be set here; `load_costs` warns about them.
 
+EGS is priced from its supply curve, not from the cost table. `add_electricity` annualizes the capex of each site (of the selected `drilling_cost`) over 25 years at 7%, and keeps that annualized capex `A` and the fixed O&M `F` (USD/kW-yr) in the generator columns `egs_annualized_capex_per_kw` and `egs_opex_fixed_per_kw`. `costs: itc_modifier: EGS` pays back that share of the annualized supply-curve capex of each vintage, with the ITC of its build year; fixed O&M gets none. A vintage built in year `y` costs `LR_y × 1000 × (A × (1 − ITC_y) + F)` USD/MW-yr, where the learning ratio `LR_y` is the EGS `capex_per_kw` of year `y` over that of the first investment period. The learning ratio scales the fixed O&M as well. An unset ITC is 0, and the capital costs are those without a credit.
+
 ### Candidate Resources
 
 - **Coal Plants**: With and without Carbon Capture Storage (CCS) at 95% and 99% capture rates.
