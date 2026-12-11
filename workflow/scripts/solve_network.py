@@ -373,6 +373,23 @@ def freeze_prior_periods(n: pypsa.Network, prior_period: int):
         c.static.loc[retirable, attr + "_max"] = c.static.loc[retirable, attr]
 
 
+def blank_placeholder_constraint_buses(n: pypsa.Network) -> None:
+    """Set an empty ``bus`` on global constraints whose bus is not a string.
+
+    With ``assign_all_duals`` pypsa keeps the shadow price of each custom constraint
+    named ``GlobalConstraint-<x>`` in a new global constraint ``<x>`` whose attributes
+    are all None. ``n.optimize()`` checks buses strictly and accepts a global
+    constraint only with a known bus or ``""``, so the next myopic period would fail.
+    The rows and their ``mu`` are kept. If the table was empty before, the column
+    is float NaN, hence ``where`` rather than an assignment into it.
+    """
+    static = n.components["GlobalConstraint"].static
+    if static.empty:
+        return
+    bus = static["bus"]
+    static["bus"] = bus.where(bus.map(lambda b: isinstance(b, str)), "")
+
+
 def solve_network(n, config, solving, opts="", **kwargs):
     set_of_options = solving["solver"]["options"]
     cf_solving = solving["options"]
@@ -431,6 +448,7 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
                 logger.info(f"Preparing brownfield from {planning_horizon}")
                 freeze_prior_periods(n, planning_horizon)
+                blank_placeholder_constraint_buses(n)
             # Restore the pre-solve p_nom/e_nom baseline so downstream statistics
             # and plots can compute (p_nom_opt - p_nom) = what was actually built
             # across the myopic horizons. Without this, the inter-period freeze

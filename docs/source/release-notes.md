@@ -45,6 +45,13 @@
   generators that cannot shed capacity and must produce (`p_min_pu > 0`, not
   committable); the solve raises naming them instead of failing as infeasible
   at that horizon.
+- **A myopic run with custom global constraints solves past its first period.**
+  With `assign_all_duals` (the default), pypsa keeps the dual of each custom
+  `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
+  targets, RPS and CES, `ERM` reserve margins) in a global constraint whose bus
+  is None, and the next period's solve stopped on a `ConsistencyError` naming
+  them. `solve_network` now gives those rows an empty bus after each period;
+  their shadow prices are kept.
 
 ## v1.1.0 (2026-12-05)
 
