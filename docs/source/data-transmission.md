@@ -10,7 +10,7 @@ PyPSA-USA offers three transmission networks: the ReEDS NARIS-derived zonal netw
 
 We integrate networks at three spatial scales (County, Balance Area, and FERC 1000) derived from the North American Renewable Integration Study ([NARIS](https://www.nrel.gov/analysis/naris.html)) network. These zonal networks are derived from the non-public NARIS nodal network for the US electricity system, by the authors in [Brown et. al.](https://arxiv.org/abs/2308.03612) and [Sergi et. al.](https://research-hub.nrel.gov/en/publications/transmission-interface-limits-for-high-spatial-resolution-capacit). These networks are calculated to be N-1 contingency compliant zonal transfer capacity limits. We describe how these networks can be meshed together to create custom network topologies on the `Spatial Configuration` page.
 
-- **County ITLs**: For higher resolution models that focus on limited spatial scopes, we integrate the county level ITLs which contain 3,108 zones across the United States.
+- **County ITLs**: For higher resolution models that focus on limited spatial scopes, we integrate the county level ITLs. ReEDS models 3,108 counties; 2,998 of them have at least one interface in the shipped county table, and the other 110 have no AC transfer limit in the ReEDS data.
 - **ReEDS Balancing Authorities**: The ReEDS balancing authority (BA) network has 134 zones across the United States boundaries (133 of which appear in the shipped BA interface table) and can be mapped to balancing authorities, NERC regions, and RTOs/ISOs. Smaller Balancing authorities are not individually represented in this network. For example, BANC is combined into the CAISO north region.
 - **FERC 1000 Planning Regions**: The FERC 1000 network splits up FERC 1000 transmission planning regions in to 17 sub-regions and nodes for the United States. These 17 regions are supersets of the ReEDS Balancing Authorities, and respect state borders to enable enforcement of regional policy constraints.
 
@@ -98,7 +98,7 @@ are enabled, and they only see flow that crosses the boundary of the modeled foo
 
 `p8` (northeastern California) appears in the `region_2` list of every RESOLVE row but is
 itself a California zone. In a California-only model it is therefore *inside* the network, and
-the internal `p8`-`p9` AC corridor — about 300 MW in the ReEDS/NARIS balancing-area table —
+the internal `p8`-`p9` AC corridor — about 200 MW in the ReEDS/NARIS balancing-area table —
 carries no trade links and escapes the `CAISO_Imports` cap. Simultaneous CAISO imports are
 understated by roughly that amount. This gap is documented rather than corrected: closing it
 would require constraining internal AC lines alongside the trade links.

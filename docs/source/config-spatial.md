@@ -58,8 +58,8 @@ model_topology:
 number of zones in the footprint, and California holds exactly four.
 
 To run the same footprint at **county resolution**, switch `topological_boundaries` to
-`county` and raise `clusters` to 58 — the number of California counties, and the number of
-`p06xxx` nodes in the county NARIS interface table. `simpl: ['county']` selects the
+`county` and raise `clusters` to 58 — the number of California counties. 57 of them appear as
+`p06xxx` nodes in the county NARIS interface table; Alpine County (`p06003`) has no interface. `simpl: ['county']` selects the
 county-FIPS fast path in `cluster_simpl`, so the resource layer is built directly on county
 boundaries (a numeric `simpl` of at least 58 also works if you want more resource zones than
 transmission nodes):

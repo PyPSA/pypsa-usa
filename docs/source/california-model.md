@@ -143,8 +143,9 @@ The footprint is set once, by `model_topology: include: reeds_state: ['CA']` (eq
 | `county` | `58` — the 58 California counties | `'county'` (county-FIPS fast path) or any number ≥ 58 | `itl_NARIS_county.csv` |
 
 `clusters` cannot go below the number of zones in the footprint, which is why the zonal case is
-pinned to 4. The county case is pinned to 58 because the county NARIS interface table carries
-exactly 58 `p06xxx` nodes. `add_extra_components` swaps the flowgate file automatically from
+pinned to 4. The county case is pinned to 58, the number of California counties. The county
+NARIS interface table carries 57 of them: Alpine County (`p06003`) has no interface in the
+ReEDS data, so it has no AC link to its neighbours. `add_extra_components` swaps the flowgate file automatically from
 `topological_boundaries`; no other key changes. See [Spatial Configuration](spatial) for the
 `simpl`/`clusters` split.
 
@@ -324,7 +325,7 @@ their four deliberate simplifications.
   footprint, carry no SERVM load and are dropped.
 - `p8` appears in the `region_2` list of every RESOLVE interface row but is itself a California
   zone. In a California-only model it is *inside* the network, so the internal `p8`-`p9` AC
-  corridor (~300 MW in the ReEDS/NARIS balancing-area table) carries no trade links and escapes
+  corridor (~200 MW in the ReEDS/NARIS balancing-area table) carries no trade links and escapes
   the `CAISO_Imports` cap. Simultaneous CAISO imports are understated by roughly that amount.
   This is documented rather than corrected.
 
