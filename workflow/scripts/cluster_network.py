@@ -751,7 +751,7 @@ def cluster_regions(busmaps, input=None, output=None):
 def plot_busmap(n, busmap, fn=None):
     cs = busmap.unique()
     cr = sns.color_palette("hls", len(cs))
-    n.plot(bus_colors=busmap.map(dict(zip(cs, cr))))
+    n.plot(bus_color=busmap.map(dict(zip(cs, cr))))
     if fn is not None:
         plt.savefig(fn, bbox_inches="tight")
     del cs, cr
