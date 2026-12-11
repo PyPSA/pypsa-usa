@@ -81,7 +81,7 @@ clustering:
       hydro:     base              # base | resource_region | cluster
       storage:   cluster           # base | resource_region | cluster
     new_build:
-      thermal:   cluster           # cluster: a copy of each existing extendable thermal row; new carriers and nuclear at every bus
+      thermal:   cluster           # cluster: one generic candidate per cluster bus, carrier and period
       renewable: resource_region   # must equal existing.renewable
       storage:   cluster           # cluster: one candidate per cluster bus
     load:        cluster           # fixed: loads on one bus are one load
@@ -117,19 +117,18 @@ only to these). Carriers that keep a `{simpl}`-level row keep their `land_region
 land-use limits stay at `{simpl}` resolution.
 
 ```{note}
-**New thermal capacity is a copy of the existing rows.** `add_extra_components` offers new
-thermal capacity as a copy of each existing extendable thermal row, so `new_build.thermal`
-has one allowed value, `cluster`, which is what it means with the default block. With
-`existing.thermal: base` (or a thermal override at `base`, or the `c` / `a` letters, or
-`all`) those copies are per unit, not one candidate per cluster bus. This is a known issue,
-to be fixed by generic thermal candidates; the workflow logs a warning when it applies.
+**New thermal capacity is one generic candidate per cluster bus.** Whatever level the
+existing thermal rows keep, `add_extra_components` offers new thermal capacity as one
+candidate per (cluster bus, extendable thermal carrier, investment period), named
+`"{bus} {carrier}_{year}"`, so `new_build.thermal` has one allowed value, `cluster`. Existing
+plants get no expansion copy of their own: with `retirement: economic` an extendable plant
+becomes `"<name> existing"` and may only retire; with `retirement: technical` it keeps its
+name and capacity until the end of its lifetime. See {doc}`model-components`.
 ```
 
-A thermal carrier that is only extendable (listed under `extendable_carriers: Generator` but
-not under `conventional_carriers`) but has EIA plants gets 0 MW per-plant rows from
-`add_electricity`. The block classes it as thermal, so it follows `existing.thermal`: with the
-default block those rows are merged per cluster bus, where the former wildcard parsing kept
-them per plant. No carrier of the default configuration is affected.
+Only the plants of `conventional_carriers` are attached as existing units. A thermal carrier
+that is only extendable (listed under `extendable_carriers: Generator` but not under
+`conventional_carriers`) gets no per-plant rows, only its candidates.
 
 `all` with the default block keeps every asset class at its native level (thermal, hydro and
 storage per unit, renewables per `{simpl}` region): the clustering is the identity, as

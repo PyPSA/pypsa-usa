@@ -20,6 +20,8 @@ In production cost-minimizing optimization models, a generator’s marginal cost
     - Missing data is imputed using capacity-weighted averages calculated by NERC region and unit technology type.
     - Wholesale daily natural gas prices for fuel regions across the WECC are imputed using CAISO OASIS data.
     - Monthly fuel prices for coal and natural gas, spatially resolved by state, are supplemented by data from the EIA.
+    - Variable O&M (VOM) is the WECC ADS value of the unit where there is one. Otherwise it is the capacity-weighted mean VOM of the unit's technology and build decade, then of its prime mover and build decade, then of its carrier and build decade. A thermal unit still without a value takes the mean of its technology (any decade), then of its carrier; other units that of their carrier. The step that supplied each value is the `vom_source` column of `powerplants.csv` (`reported`, `tech_decade`, `prime_mover_decade`, `carrier_decade`, `technology`, `carrier` or `missing`). `add_electricity` uses the cost table's VOM for a unit still without one.
+    - An existing or proposed thermal unit whose marginal cost (VOM plus fuel cost times heat rate) is not finite after imputation stops the workflow: PyPSA would read it as a free unit. The `vom_cost`, `fuel_cost` and `heat_rate` columns of each generator are the parts of its own marginal cost.
     - For technologies like biomass and nuclear, where fuel prices are not available from other sources, the fuel costs of the NREL ATB are used (see below).
 
 - **Future Fuel Costs**:

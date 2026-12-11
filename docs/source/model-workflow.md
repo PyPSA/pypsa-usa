@@ -115,8 +115,10 @@ next to the network, and reads a stamp file of the resolved block that is writte
 whenever the two differ, so a changed block rebuilds the clustered network even under
 `--rerun-triggers mtime`;
 `add_extra_components` refuses a network clustered under a different block.
-`add_extra_components` adds extendable storage (battery durations, pumped hydro) and
-other investment options.
+`add_extra_components` adds the investment options: extendable storage (battery
+durations, pumped hydro), renewable vintages per resource region, and one generic thermal
+candidate per cluster bus, carrier and period (unit-commitment defaults per reference unit
+from `repo_data/unit_commitment/candidate_units.csv`; see {doc}`model-components`).
 `prepare_network` applies the `{ll}` transmission-limit scenario and the `{opts}`
 tokens — temporal resolution (`3h`, segmentation), emissions limits or prices, and
 per-carrier cost/potential adjustments ({doc}`model-constraints`). Power-only runs

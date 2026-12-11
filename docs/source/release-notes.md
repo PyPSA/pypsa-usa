@@ -21,6 +21,34 @@
   over its lifetime.** It was applied un-levelized for the whole operating
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
+- **New thermal capacity is one generic candidate per cluster bus, carrier and period.**
+  `add_extra_components` used to offer new thermal capacity as a 0 MW copy of each existing
+  extendable thermal row, vintaged per period, with the plant's efficiency, ramp limits,
+  `p_min_pu` and `p_max_pu` series; only carriers without plants (and nuclear) got one row per
+  bus. Every extendable thermal carrier now gets one candidate `"{bus} {carrier}_{year}"` at
+  every bus of the footprint, whether or not the bus has plants of it, with the cost table's
+  capital cost, marginal cost, efficiency and lifetime, the fleet-mean availability, and the
+  unit-commitment defaults of a reference unit (new `repo_data/unit_commitment/candidate_units.csv`,
+  new column `unit_size_mw`). Results change wherever thermal expansion is possible:
+  - candidate names: `"<plant or merged row> <year>"` becomes `"{bus} {carrier}_{year}"`;
+  - a candidate is committable only with `conventional: unit_commitment: true`; otherwise it
+    has no minimum loading (a copy of a plant with a minimum loading was an unconditional
+    must-run on capacity the model had not built) and its ramp limits are the per-carrier
+    defaults;
+  - with `existing.thermal: base` there is no longer one candidate per unit;
+  - existing plants get no expansion copy of their own (nuclear already did not); with
+    `retirement: technical` they keep their names, capacity and capital cost and are fixed
+    until the end of their lifetime instead of being renamed `"<name> existing"`;
+  - a carrier that is only extendable gets no 0 MW per-plant rows from `add_electricity`;
+  - a thermal candidate carrier without a finite cost-table marginal cost, capital cost or
+    efficiency, or without a row in `candidate_units.csv`, stops the workflow.
+- **Missing VOM of thermal units falls back to their technology before their carrier.**
+  `build_powerplants` fills a thermal unit's VOM that no build-decade group supplies from the
+  capacity-weighted mean of its EIA technology, then of its carrier, and records the step in a
+  new `vom_source` column of `powerplants.csv`. An existing or proposed thermal unit (or remote
+  contracted thermal unit) whose marginal cost is still not finite stops the workflow instead
+  of being dispatched for free. The `heat_rate` column of existing generators is the plant's
+  own heat rate, as its marginal cost uses, instead of the cost table's.
 
 ### New features
 
@@ -42,8 +70,6 @@
     `existing.storage`, as storage always did). One edge case changed: with `N` equal to the
     number of `{simpl}` buses and no generator carrier left to merge (`Na`, for one), storage
     is now merged per bus, where clustering used to be skipped.
-  - New thermal capacity is still a copy of each existing extendable thermal row, so with
-    `existing.thermal: base` the copies are per unit; a warning says so.
   - `cluster_network` writes the resolved block into `n.meta["clustering_resolution"]` and
     records it next to the network (`elec_s{simpl}_c{clusters}.resolution.yaml`); a stamp file
     per block among its inputs makes a changed block rebuild the clustered network even under

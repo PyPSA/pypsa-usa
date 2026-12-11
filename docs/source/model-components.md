@@ -142,7 +142,24 @@ which groups land-use limits.
 In capacity-expansion mode, carriers listed under `electricity: extendable_carriers`
 may build new capacity (`p_nom_opt` ≥ existing), with annualized capital costs from
 the NREL ATB ({doc}`data-costs`) and operating costs from fuel prices and heat rates.
-Everything else is dispatch-only. In production-cost mode no investment is allowed and
+Everything else is dispatch-only.
+
+New thermal capacity is one generic candidate per (cluster bus, extendable thermal
+carrier, investment period), named `"{bus} {carrier}_{year}"`, at every bus of the
+footprint whether or not it has plants of that carrier. A candidate takes its capital
+cost (with the ReEDS regional multiplier of its bus where enabled), marginal cost,
+efficiency and lifetime from the cost table of its period, and its availability from the
+mean `p_max_pu` of the carrier's existing in-footprint units (1 where there are none). Its
+unit-commitment data are per-carrier defaults (`unit_commitment_defaults.py`) for a
+reference unit of the size listed in `repo_data/unit_commitment/candidate_units.csv`
+(column `unit_size_mw`); it is committable only with `conventional: unit_commitment: true`,
+and otherwise carries no minimum loading. Existing plants get no expansion copy of their
+own: with `retirement: economic` an extendable plant becomes `"<name> existing"`, priced at
+its fixed O&M, and may only retire; with `retirement: technical` it keeps its name and is
+fixed until the end of its lifetime. Renewables are expanded per resource region, from
+their own rows and profiles.
+
+In production-cost mode no investment is allowed and
 the existing fleet is dispatched against demand. The optimization itself — objective,
 nodal balance, flow physics — is standard PyPSA; PyPSA-USA's additions are the custom
 constraints documented in {doc}`model-constraints`.

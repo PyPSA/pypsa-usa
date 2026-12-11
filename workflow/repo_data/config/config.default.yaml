@@ -449,7 +449,7 @@ clustering:
       hydro:     base              # base | resource_region | cluster
       storage:   cluster           # base | resource_region | cluster
     new_build:
-      thermal:   cluster           # cluster: a copy of each existing extendable thermal row (per unit if existing.thermal is base)
+      thermal:   cluster           # cluster: one generic candidate per cluster bus, carrier and period
       renewable: resource_region   # must equal existing.renewable
       storage:   cluster           # cluster: one candidate per cluster bus
     load:        cluster           # fixed: loads on one bus are one load
