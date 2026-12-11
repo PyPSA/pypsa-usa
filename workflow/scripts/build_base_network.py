@@ -7,7 +7,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
-from _helpers import configure_logging, log_network_schema
+from _helpers import collapse_eia_balancing_areas, configure_logging, log_network_schema
 from build_bus_population import assign_load_weight, load_county_population
 from build_shapes import load_na_shapes
 from constants import EARTH_RADIUS_KM, FWD_SUFFIX, REC_TRADING_ZONE_MAPPER, REV_SUFFIX, STATE_2_CODE
@@ -593,6 +593,36 @@ def state_load_allocation_factors(
     return laf.reindex(gdf_bus.index)
 
 
+def ba_load_allocation_factors(
+    gdf_bus: gpd.GeoDataFrame,
+    network_ba: pd.Series | None = None,
+) -> pd.Series:
+    """
+    Share of its balancing area's ``load_weight`` that each bus carries, on the national bus set.
+
+    The balancing area is the key ``build_demand`` disaggregates EIA demand by:
+    the EIA-930 code, with the sub-areas of an ISO collapsed
+    (``_helpers.collapse_eia_balancing_areas``). ``network_ba`` is the area as
+    the network ends up with it (``n.buses.balancing_area``, by bus name), which
+    wins for the buses it holds, as in :func:`state_load_allocation_factors`.
+    Because the totals are national, an area that the model footprint cuts
+    (PACW, WALC in a California run) sums to its in-footprint share, not to one.
+    A bus without a balancing area gets 0. Each bus counts once.
+
+    Returned on the index of ``gdf_bus``.
+    """
+    unique = gdf_bus[~gdf_bus.index.duplicated()]
+    key = unique.balancing_area.astype(object)
+    if network_ba is not None:
+        in_network = pd.Series(unique.index.astype(str), index=unique.index).map(network_ba.dropna())
+        key = in_network.astype(object).fillna(key)
+    key = collapse_eia_balancing_areas(key.fillna("").astype(str).str.strip())
+    key = key.where(key != "")
+    totals = unique.load_weight.groupby(key).sum()
+    laf = (unique.load_weight / key.map(totals)).fillna(0.0)
+    return laf.reindex(gdf_bus.index)
+
+
 def assign_missing_regions(n: pypsa.Network):
     """Assign buses missing state and countries to their nearest neighbor bus value."""
     # Define the region attributes to check and assign
@@ -810,6 +840,8 @@ def main(snakemake):
     laf_state = state_load_allocation_factors(gdf_bus, snakemake.input.reeds_memberships, n.buses.reeds_state)
     laf_state.index = laf_state.index.astype(str)
     n.buses["LAF_state"] = laf_state.reindex(n.buses.index)
+    # balancing areas of the whole interconnect, for LAF_ba below
+    network_ba = n.buses.balancing_area.copy()
     n.buses["rec_trading_zone"] = n.buses.reeds_state.map(REC_TRADING_ZONE_MAPPER).fillna(n.buses.reeds_state)
 
     # Filter Network to Only Specified Regions
@@ -836,6 +868,15 @@ def main(snakemake):
             )
         if is_hifld:
             n = merge_footprint_islands(n)
+
+    # same for balancing areas: EIA-930 demand is per balancing area, and one
+    # cut by the model footprint must only bring in its in-footprint share. The
+    # totals are national; a bus of the network counts for the balancing area it
+    # ends up with, which merge_footprint_islands may have changed.
+    network_ba.update(n.buses.balancing_area)
+    laf_ba = ba_load_allocation_factors(gdf_bus, network_ba)
+    laf_ba.index = laf_ba.index.astype(str)
+    n.buses["LAF_ba"] = laf_ba[~laf_ba.index.duplicated()].reindex(n.buses.index).fillna(0.0)
 
     col_list = ["poi_bus", "poi_sub", "poi"]
     n.buses = n.buses.drop(columns=[col for col in col_list if col in n.buses])

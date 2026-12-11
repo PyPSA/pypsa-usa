@@ -357,6 +357,7 @@ def clustering_for_n_clusters(
         "Pd": "sum",
         "load_weight": "sum",
         "LAF_state": "sum",
+        "LAF_ba": "sum",
         "rec_trading_zone": "first",
         "original_reeds_zone": "first",
     }
