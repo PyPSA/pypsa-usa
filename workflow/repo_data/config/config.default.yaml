@@ -492,7 +492,7 @@ solving:
 
   solver:
     name: gurobi                           # gurobi | highs | cplex | cbc | glpk
-    options: gurobi-default                # name of options block below
+    options: gurobi-default                # name of options block below; change it with name (e.g. highs-default)
 
   # Solver-native tuning blocks. The selected block above is passed
   # verbatim to the solver. Refer to each solver's docs for the keys.
@@ -516,7 +516,7 @@ solving:
       parallel: "on"
       random_seed: 123
     highs-ipx:                             # the default block before HiPO: IPX, single-threaded
-      threads: 4
+      threads: 1                           # IPX runs on one core whatever this says
       solver: "ipm"
       run_crossover: "on"
       small_matrix_value: 1e-6
@@ -527,7 +527,7 @@ solving:
       parallel: "on"
       random_seed: 123
     # First-order LP solvers of HiGHS (PDLP), experimental: on CPU neither
-    # finished a model larger than the tutorial in the benchmark of issue #1014.
+    # converged on any model of the benchmark of issue #1014, the tutorial included.
     # LP only, looser tolerances, no basic solution. The option names below
     # need HiGHS >= 1.16 (highspy >= 1.16).
     highs-pdlp:                            # cuPDLP-C

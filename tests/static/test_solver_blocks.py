@@ -1,9 +1,10 @@
 """The solver option blocks shipped in ``config.default.yaml`` (issue #1014).
 
-Checks the shape of every block the docs name, and solves a small LP through
-linopy with each HiGHS interior-point block, so a block whose options the
-installed HiGHS rejects (or a missing ``highspy-extras``, which HiPO needs)
-fails here and not in a user's solve.
+Checks the shape of every block the docs name, that the installed HiGHS accepts
+every option of every ``highs-*`` block, and solves a small LP through linopy
+with each HiGHS interior-point block, so a block whose options the installed
+HiGHS rejects (or a missing ``highspy-extras``, which HiPO needs) fails here and
+not in a user's solve.
 """
 
 from pathlib import Path
@@ -45,6 +46,44 @@ def test_block_selects_the_documented_method(solving, block, expected):
 def test_gpu_block_is_the_cpu_pdhg_block_plus_the_gpu_switch(solving):
     blocks = solving["solver_options"]
     assert {**blocks["gurobi-pdhg"], "PDHGGPU": 1} == blocks["gurobi-pdhg-gpu"]
+
+
+def _highs_blocks():
+    blocks = yaml.safe_load(CONFIG.read_text())["solving"]["solver_options"]
+    return sorted(name for name in blocks if name.startswith("highs-"))
+
+
+def test_the_highs_blocks_are_found():
+    assert {"highs-default", "highs-ipx", "highs-pdlp", "highs-hipdlp"} <= set(_highs_blocks())
+
+
+@pytest.mark.parametrize("block", _highs_blocks())
+def test_every_option_of_a_highs_block_is_accepted(solving, block):
+    """Every option of the block is accepted by the installed HiGHS.
+
+    linopy passes each option to ``Highs.setOptionValue`` and ignores the status,
+    so an option HiGHS does not know, or a value it refuses, is only a warning in
+    the solver log. Check the status here instead.
+    """
+    assert _rejected_by_highs(solving["solver_options"][block]) == {}, f"rejected by highspy {_highspy_version()}"
+
+
+def test_the_option_check_catches_a_renamed_option_and_a_bad_value():
+    rejected = _rejected_by_highs({"pdlp_no_such_option": 1, "solver": "no_such_solver", "threads": 2})
+    assert set(rejected) == {"pdlp_no_such_option", "solver"}
+
+
+def _rejected_by_highs(options):
+    highspy = pytest.importorskip("highspy")
+    highs = highspy.Highs()
+    highs.setOptionValue("output_flag", False)
+    return {key: value for key, value in options.items() if highs.setOptionValue(key, value) != highspy.HighsStatus.kOk}
+
+
+def _highspy_version():
+    from importlib.metadata import version
+
+    return version("highspy")
 
 
 @pytest.mark.parametrize("block", ["highs-default", "highs-ipx"])
