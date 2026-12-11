@@ -35,6 +35,40 @@
   and `unspecified_imports` and `load` (load shedding) have a colour and a nice name.
 ### Correctness fixes
 
+- **EGS vintages are bound by the land-use limit.** With several investment
+  periods, the EGS rows added per period had no `land_region`, so the land-use
+  constraint skipped them and each vintage could build the full potential of
+  its site again. They now share one land region per site and quality tier
+  (`"<land_region> EGS Q<q>"`). Multi-period runs with EGS can build less EGS.
+  With a single investment period the EGS rows keep the same per-tier land
+  region; before, all quality tiers at a bus shared the bus as land region and
+  were capped together at the largest tier's potential, so single-period runs
+  with several `renewable: EGS: quality` tiers can build more EGS.
+- **The statistics tables of a myopic run report each period's own capacity.** Each myopic solve
+  overwrites `p_nom_opt` of earlier rows (economic and forced retirement), and
+  the per-period network files `plot_statistics` looked for were never
+  written, so Optimal Capacity, Capital Expenditure, Capacity Factor and
+  Curtailment of every period came from the end-of-horizon capacity.
+  `solve_network` now records `p_nom_opt_<year>` (`s_nom_opt_<year>` on lines,
+  `e_nom_opt_<year>` on stores) after each period, and `plot_statistics`
+  recomputes those statistics per period from them. The capacity plots and
+  maps still use the end-of-horizon capacity. The "existing" capacity
+  baseline reads `p_nom_initial`, and the disaggregated curtailment no longer
+  fails on a multi-period network. Rows not active in a horizon carry NaN in
+  its column.
+- **The multi-period curtailment correction reaches the summary statistics
+  table.** The curtailment recomputed over the generators active in each
+  period was indexed by carrier while the table is indexed by the carrier's
+  nice name, so for every carrier with a nice name the summary table kept
+  PyPSA's uncorrected value. The
+  `statistics_summary` Curtailment of multi-period runs changes accordingly.
+- **A zero national CO2 cap that cannot be met fails before the solve.** With
+  `REM`, a horizon whose `all` limit is 0 is checked for active emitting
+  generators that cannot shed capacity and must produce (`p_min_pu > 0` in a
+  solved snapshot, not committable); the solve raises naming them instead of
+  failing as infeasible at that horizon. An active negative-emission
+  generator switches the check off only if it can produce (standing capacity
+  or room to build, and `p_max_pu > 0`).
 - **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
   the link index, which is not a string index when the network has no links, so every solve of
   such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
