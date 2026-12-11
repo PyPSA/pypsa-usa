@@ -17,7 +17,7 @@
 # PYPSA_* environment variable as a library option.
 #   PYPSAUSA_SITE_ENV    site profile; default workflow/config/site_env.sh.
 #                        `none` skips it silently. Example to copy:
-#                        workflow/repo_data/site/site_env.sherlock.sh
+#                        workflow/repo_data/site/site_env.example.sh
 #   PYPSAUSA_VENV        uv project environment; default <repo>/.venv. Give each
 #                        worktree its own, outside the checkout.
 #   PYPSAUSA_CACHE_ROOT  root for the uv / pip / XDG / matplotlib caches; unset
@@ -54,7 +54,7 @@ elif [ -f "$_pypsausa_site" ]; then
     . "$_pypsausa_site"
 else
     echo "slurm_env.sh: no site profile at $_pypsausa_site; continuing without one." >&2
-    echo "  To create one: cp workflow/repo_data/site/site_env.sherlock.sh workflow/config/site_env.sh" >&2
+    echo "  To create one: cp workflow/repo_data/site/site_env.example.sh workflow/config/site_env.sh" >&2
     echo "  and edit it (or set PYPSAUSA_SITE_ENV=none to silence this)." >&2
 fi
 

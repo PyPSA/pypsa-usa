@@ -1,9 +1,9 @@
 ---
-name: job-status
-description: Read the Slurm queue, or one job's log in a fixed order (environment failure, then Snakemake no-op, then Snakemake errors, then sacct/seff accounting), and report a one-line verdict with the request to use next time. Use when the user types /job-status or asks how a job went.
+name: hpc-status
+description: Read the Slurm queue, or one job's log in a fixed order (environment failure, then Snakemake no-op, then Snakemake errors, then sacct/seff accounting), and report a one-line verdict with the request to use next time. Use when the user types /hpc-status or asks how a job went.
 ---
 
-# /job-status: the queue, or one job
+# /hpc-status: the queue, or one job
 
 Safe on a login node: it only runs `squeue`, `sacct`, `seff`, `scontrol` and
 reads logs. One look per invocation. If the user wants to keep watching, wait
@@ -14,7 +14,7 @@ at least 60 seconds between checks, never in a loop, and suggest
 
 ## Arguments
 
-`/job-status` for your whole queue, `/job-status <jobid>` for one job.
+`/hpc-status` for your whole queue, `/hpc-status <jobid>` for one job.
 
 ## Step 1: The queue
 
@@ -86,4 +86,4 @@ with `attempt` will run out of memory again on retry.
 - `MaxRSS`, `Elapsed`, CPU efficiency, and the request they suggest next time.
 
 Do not resubmit a failed job until the cause is found and fixed. Then the next
-submission goes through `/submit`.
+submission goes through `/hpc-submit`.

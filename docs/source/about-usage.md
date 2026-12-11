@@ -75,15 +75,14 @@ the site profile that holds your cluster's settings, and how to size and read a 
 The scripts carry no site settings. Set Slurm's own `SBATCH_*` environment variables, which `sbatch`
 reads whenever the matching flag is not given, for example in `~/.bashrc`:
 
-| Variable | Meaning | Sherlock (Stanford) | Alliance clusters, e.g. Fir |
-|---|---|---|---|
-| `SBATCH_ACCOUNT` | allocation to charge | leave unset (no accounts) | `def-<pi>` or `rrg-<pi>`; required |
-| `SBATCH_PARTITION` | partition / queue | e.g. `serc`, `normal` | leave unset; jobs are routed by size |
-| `SBATCH_MAIL_USER` | job e-mail (failures only, unless `SBATCH_MAIL_TYPE` is set) | optional | optional |
+| Variable | Meaning |
+|---|---|
+| `SBATCH_ACCOUNT` | allocation to charge; leave unset if your site has no accounts |
+| `SBATCH_PARTITION` | partition / queue; leave unset if your site routes jobs by size |
+| `SBATCH_MAIL_USER` | job e-mail (failures only, unless `SBATCH_MAIL_TYPE` is set); optional |
 
 Anything else `man sbatch` lists as an input environment variable (`SBATCH_QOS`,
-`SBATCH_CONSTRAINT`, ...) works the same way. Check your site's documentation for the values;
-the table above is a starting point, not a guarantee.
+`SBATCH_CONSTRAINT`, ...) works the same way. Check your site's documentation for the values.
 
 `SBATCH_MAIL_USER` and `SBATCH_MAIL_TYPE` are the exception: `sbatch` has no environment variable
 for mail, so `workflow/slurm_submit.sh` reads these two and passes them as `--mail-user` and
@@ -121,8 +120,8 @@ sbatch --time=2-00:00:00 -c 2 --mem=8G -o logs/driver-%j.out \
     --wrap "bash run_slurm.sh --configfile config/config.my_scenario.yaml"
 ```
 
-For a short or interactive run, start it inside an interactive allocation instead (`sh_dev` on
-Sherlock, `salloc` elsewhere). The script warns if it is not inside a Slurm job.
+For a short or interactive run, start it inside an interactive allocation instead (`salloc`, or your
+site's own command for one). The script warns if it is not inside a Slurm job.
 
 ### 3. Tune and size the run
 
