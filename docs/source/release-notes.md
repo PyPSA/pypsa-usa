@@ -22,6 +22,17 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### Workflow
+
+- **The plotting rules run under PyPSA 1.3** (#891). `plot_network_maps` passed
+  `color_geomap`, `flow` and `line_norm` to `n.plot()`, which PyPSA 1.x rejects, and
+  the plural names (`bus_sizes`, `line_widths`, ...) it deprecates; they are now
+  `geomap_color`, `line_flow`, `line_cmap_norm` and the singular names, also in
+  `plot_docs_figures`. `export_statistics` no longer fails on the curtailment of a
+  multi-period network (`groupby` given as a list of keys), and `plot_statistics` reads
+  the constraint and generator names under the index name `name` that PyPSA 1.x uses.
+  A carrier without a `tech_colors` entry is drawn in grey instead of failing the chart,
+  and `unspecified_imports` and `load` (load shedding) have a colour and a nice name.
 ### Correctness fixes
 
 - **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
