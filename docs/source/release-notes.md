@@ -22,6 +22,14 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### Correctness fixes
+
+- **EGS vintages are bound by the land-use limit.** With several investment
+  periods, the EGS rows added per period had no `land_region`, so the land-use
+  constraint skipped them and each vintage could build the full potential of
+  its site again. They now share one land region per site and quality tier
+  (`"<land_region> EGS Q<q>"`). Multi-period runs with EGS can build less EGS.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional

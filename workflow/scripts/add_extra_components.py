@@ -553,6 +553,21 @@ def attach_multihorizon_existing_generators(
     apply_new_build_parameters(n, gens, gens.index + f" {investment_year}", costs)
 
 
+def egs_land_region(gens: pd.DataFrame) -> pd.Series:
+    """
+    Land-use group of each EGS row: its ``land_region`` (or bus if unset), plus
+    ``" EGS Q<q>"`` for a row named ``"<bus> EGS Q<q>"``.
+
+    Each quality tier is a separate row of the supply curve with its own
+    ``p_nom_max``, so each is its own (carrier, land_region) group in
+    ``opts.land.add_land_use_constraints``.
+    """
+    base = gens["land_region"] if "land_region" in gens else pd.Series(np.nan, index=gens.index)
+    base = base.where(base.notna() & (base != ""), gens["bus"]).astype(str)
+    quality = gens.index.to_series().str.extract(r"\bEGS Q(\d+)\b", expand=False)
+    return base.where(quality.isna(), base + " EGS Q" + quality).astype(object)
+
+
 def attach_multihorizon_egs(
     n: pypsa.Network,
     costs: pd.DataFrame,
@@ -597,6 +612,7 @@ def attach_multihorizon_egs(
         capital_cost=capital_cost,
         build_year=investment_year,
         lifetime=lifetime,
+        land_region=egs_land_region(gens),
     )
 
     # time dependent factors added after
