@@ -938,6 +938,20 @@ def test_zero_emission_feasibility_check(
         check_zero_emission_feasibility(n, 2040, config)
 
 
+def test_zero_emission_feasibility_check_skips_networks_with_co2_stores(multi_period_base_network, tmp_path):
+    """With a co2 carrier the cap also counts the CO2 stores, so the generator-only check stays silent."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year", "p_nom_extendable", "p_nom"]] = [0.3, 2025, False, 100.0]
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    n.add("Carrier", "co2")
+    check_zero_emission_feasibility(n, 2040, config)
+
+
 def test_zero_emission_feasibility_check_ignores_what_can_idle(multi_period_base_network, tmp_path):
     """Only emitting capacity that cannot be shed is flagged, also through a p_min_pu series."""
     from opts.policy import check_zero_emission_feasibility

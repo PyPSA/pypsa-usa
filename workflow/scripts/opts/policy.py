@@ -313,10 +313,13 @@ def check_zero_emission_feasibility(
     that is solved (``snapshots``, all of ``n.snapshots`` if None). A
     committable unit is never flagged: it can stay off. Nothing is checked when
     no generator is extendable (the cap is not added then), when none of the
-    horizon's snapshots is solved, or when an active negative-emission generator
-    can produce (it can offset).
+    horizon's snapshots is solved, when an active negative-emission generator
+    can produce (it can offset), or when the network has a ``co2`` carrier: the
+    cap then also counts the CO2 stores, which DAC and capture links can empty.
     """
     if planning_horizon not in get_zero_emission_periods(n, config):
+        return
+    if "co2" in n.carriers.index:
         return
 
     gens = n.generators
