@@ -24,6 +24,10 @@
 
 ### Correctness fixes
 
+- **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
+  the link index, which is not a string index when the network has no links, so every solve of
+  such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
+  solver.
 - **A myopic run with custom global constraints solves past its first period.**
   With `assign_all_duals` (the default), pypsa keeps the dual of each custom
   `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
