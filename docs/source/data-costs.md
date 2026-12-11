@@ -158,13 +158,13 @@ costs:
     solar: 0.3                    # every build year
     offwind: {2030: 0.3, 2040: 0}  # 2035 is unset and keeps the ATB credit
   ptc_modifier:
-    onwind: {2030: 27.5, 2035: 0}
+    onwind: {2030: 32.0, 2035: 0}  # as received: ATB's 33 USD/MWh less its 3% transfer discount
 ```
 
 A carrier or year that is not set, or set to `null`, keeps the credit of its ATB case; `0` sets no credit. The overrides are applied by `load_costs` (`scripts/tax_credits.py`), so every rule reads the same costs:
 
 - **ITC** is the effective share of the capital charge the credit pays back. `build_cost_data` stores the ITC each ATB row holds as `itc_effective`: a `+ TC` case also changes the WACC of every technology, so the credit is read off ATB's project finance factor (fixed charge rate over capital recovery factor) against the case without tax credits, `1 − factor(+ TC) / factor`. A carrier with an ITC set is annualized at `capital_charge_rate × (1 − ITC) / (1 − itc_effective)`, which keeps the WACC of its case and replaces only the credit; FOM is unaffected, and `load_costs` logs both values. The effective ITC holds the depreciation basis reduction and the tax gross-up of the credit, so it differs from the statutory rate.
-- **PTC** is the first-year credit in USD/MWh of `costs: dollar_year`, paid for 10 years and levelized over the cost recovery period at the carrier's WACC, the basis of the ATB-derived `ptc_per_mwh`.
+- **PTC** is the first-year credit in USD/MWh of `costs: dollar_year` as the project receives it (after any transfer or tax-equity discount), paid for 10 years. It is grossed up by `1 / (1 − tax rate)`, because a credit comes off the tax bill while marginal cost is pre-tax revenue, and levelized over the cost recovery period at the carrier's real WACC: ATB's `PTC / (1 − TR) × CRF / CRF_10yrs`, the basis of the ATB-derived `ptc_per_mwh`. The tax rate is `costs: ptc_tax_rate`, by default ATB's 25.74% combined rate. The same rate is applied to every carrier with a `ptc_modifier`, including carriers whose capital charge carries no ATB tax treatment (gas, coal, oil, retrofits); `0` disables the gross-up. A carrier without a cost recovery period in the cost table is levelized over its lifetime, with a warning, and one with neither raises an error.
 - A project claims one of the two. A positive value of one drops the ATB value of the other for that carrier and year, unless both are set.
 
 Carriers whose costs are not in the cost table (pumped hydro takes its capital cost from its supply curve) cannot be set here; `load_costs` warns about them.

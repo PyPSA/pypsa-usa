@@ -16,8 +16,14 @@
 | `config.default.yaml` | the scenario base — every user-facing knob, with defaults |
 
 Three optional per-user overlays follow (`config/config.api.yaml`,
-`config/config.slurm.yaml`, `config/config.sector.yaml`, seeded by `init_pypsa_usa.sh`), and whatever you
-pass with `--configfile` is merged last.
+`config/config.slurm.yaml`, `config/config.sector.yaml`, seeded by `init_pypsa_usa.sh`), then
+`config/config.site.yaml` if it exists, and whatever you pass with `--configfile` is merged last.
+
+`config/config.site.yaml` holds paths that belong to one machine, not to a scenario, such as
+the root of a local GODEEEP capacity-factor mirror (`godeeep_cf_registry: local_root:`, see
+[below](godeeep_cf)). It is not seeded; copy
+`workflow/repo_data/config/config.site.example.yaml`. Like everything under `workflow/config/`,
+it is gitignored, so the tracked configs carry no site paths.
 
 Because `config.default.yaml` is itself a loaded layer, **your scenario config is
 an overlay, not a fork**: it only needs the keys it actually changes. Nested
@@ -363,13 +369,36 @@ copy instead) and verified against the mirror's `SHA256SUMS` manifest before use
 
 #### Which data is available
 
-Dataset keys are `{tech}{wind_height}_{scenario}_compressed`. On Sherlock all of the following is
-reachable out of the box, because the shipped config declares the group's Oak mirror
-(`/oak/stanford/groups/iazevedo/GoDEEEP_Capacity_Factors_compressed`, group `oak_iazevedo`) as the
-first source. Off Sherlock, edit `godeeep_cf_registry` to remove or repoint the `local` source —
-only the Zenodo subset is then reachable.
+Dataset keys are `{tech}{wind_height}_{scenario}_compressed`. The shipped registry lists a
+`local` mirror first and Zenodo second. The local source has no path in the tracked config: it
+takes `godeeep_cf_registry: local_root:`, which you set in `workflow/config/config.site.yaml`
+(see [How configuration is layered](config)):
 
-| Dataset key | `godeeep_wind_height` | Oak mirror | Zenodo |
+```yaml
+godeeep_cf_registry:
+  local_root: /path/to/GoDEEEP_Capacity_Factors_compressed
+```
+
+A leading `~` is expanded, and a relative path is resolved against the directory snakemake runs
+in (`workflow/`). When `local_root` is unset, the `GODEEEP_LOCAL_ROOT` environment variable is
+read instead, which serves checkouts that have no site file (a fresh clone, a git worktree):
+
+```console
+export GODEEEP_LOCAL_ROOT=/path/to/GoDEEEP_Capacity_Factors_compressed
+```
+
+With neither set the local source is inactive: requests fall through to Zenodo, and a year only
+the mirror holds fails at parse time with a message saying to set `local_root`. A `local` source
+that sets its own `root:` uses it and ignores both.
+
+A year that both sources declare (historical 2012) is then taken from Zenodo, with a warning,
+because the Zenodo file is not guaranteed to match the mirror's: the 2012 files are not
+byte-identical. The resolved source is a parameter of `retrieve_godeeep_cf`, so snakemake
+retrieves the file again once you set the root. Under `--rerun-triggers mtime` (the default of
+`run_slurm_weather_years.sh`) parameters are ignored: delete
+`workflow/data/godeeep/<scenario>/<file>` to switch source.
+
+| Dataset key | `godeeep_wind_height` | Local mirror | Zenodo |
 |---|---|---|---|
 | `solar_historical_compressed` | — | 1980–2022 | 2012 only ([20127513](https://doi.org/10.5281/zenodo.20127513)) |
 | `wind_100m_historical_compressed` | `"_100m"` | 1980–2022 | not published |
@@ -385,14 +414,14 @@ only the Zenodo subset is then reachable.
 
 Notable gaps:
 
-- **Full historical coverage (1980–2022) requires the Oak mirror.** From Zenodo the historical
+- **Full historical coverage (1980–2022) requires the local mirror.** From Zenodo the historical
   scenario is a single year, 2012.
-- **100 m hub-height wind exists only on the Oak mirror.** Zenodo publishes 125 m only.
+- **100 m hub-height wind exists only on the local mirror.** Zenodo publishes 125 m only.
 - **`rcp45hotter` is solar-only.** The corresponding 125 m wind record was never registered, so the
   registry declares it with an empty year list; requesting it fails with `available years: (none)`
   rather than silently downloading nothing.
 
-The Oak mirror also holds an 80 m wind archive (1980–2022, sha256-verified alongside the rest), but
+The full GODEEEP archive also has an 80 m wind set (1980–2022, sha256-verified alongside the rest), but
 it is not yet wired into `godeeep_cf_registry` and the workflow accepts only `"_100m"` and
 `"_125m"` for `godeeep_wind_height`. (`"_80m"` was the silent default behind
 [#803](https://github.com/PyPSA/pypsa-usa/issues/803) and is now rejected.)
@@ -417,7 +446,7 @@ A complete godeeep configuration requires four config blocks beyond the standard
 
 2. **Scenario and year selection**. The GODEEEP dataset has a historical scenario and four future
    climate scenarios (`rcp45hotter`, `rcp45cooler`, `rcp85hotter`, `rcp85cooler`) at planning
-   horizons 2030 / 2040 / 2050. Historical years run 1980–2022 via the Oak mirror; from Zenodo only
+   horizons 2030 / 2040 / 2050. Historical years run 1980–2022 via the local mirror; from Zenodo only
    2012 is available. Any `(scenario, year)` outside the table above fails at parse time.
 
    ```yaml
@@ -431,7 +460,7 @@ A complete godeeep configuration requires four config blocks beyond the standard
    run:
 
    ```yaml
-   godeeep_wind_height: "_125m"   # "_100m" (Oak mirror only) | "_125m" (Oak mirror + Zenodo)
+   godeeep_wind_height: "_125m"   # "_100m" (local mirror only) | "_125m" (local mirror + Zenodo)
    ```
 
 3. **Snapshots** — the temporal slice within the chosen year. For godeeep this controls how much of the 8760-hour GODEEEP CF is sampled:

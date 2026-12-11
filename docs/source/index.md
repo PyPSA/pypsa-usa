@@ -54,6 +54,7 @@ For additional publications using PyPSA-USA, see the [Publications](publications
 about-introduction
 about-install
 about-usage
+about-slurm
 ```
 
 ```{toctree}

@@ -28,7 +28,7 @@ Historical records — true as of their date, may be out of date; verify against
 
 ## Running the workflow
 
-**All `snakemake` invocations run from `workflow/`** — `cd workflow/` first. `workflow/Snakefile` auto-loads the whole layered base out of the tracked templates: `repo_data/config/config.{slurm,common,plotting,api,sector,default}.yaml`, then the optional per-user overlays `config/config.{api,slurm,sector}.yaml`, then whatever is passed via `--configfile`. Because `config.default.yaml` is a loaded layer, a scenario config is a sparse **overlay** — it only needs the keys it changes (nested mappings merge; lists and scalars are replaced wholesale).
+**All `snakemake` invocations run from `workflow/`** — `cd workflow/` first. `workflow/Snakefile` auto-loads the whole layered base out of the tracked templates: `repo_data/config/config.{slurm,common,plotting,api,sector,default}.yaml`, then the optional per-user overlays `config/config.{api,slurm,sector,site}.yaml`, then whatever is passed via `--configfile`. Because `config.default.yaml` is a loaded layer, a scenario config is a sparse **overlay** — it only needs the keys it changes (nested mappings merge; lists and scalars are replaced wholesale).
 
 ```bash
 cd workflow
@@ -43,6 +43,8 @@ Useful targets:
 - Tutorial config (`repo_data/config/config.tutorial.yaml`, CA only, simpl=75, clusters=4, 2050) is the smallest meaningful end-to-end run.
 
 HPC: `bash workflow/run_slurm.sh <snakemake args>` runs the scheduler (inside a Slurm job, not on a login node) and submits each rule through `workflow/slurm_submit.sh`, with `workflow/slurm_status.sh` reporting killed jobs. Site settings are the `SBATCH_ACCOUNT` / `SBATCH_PARTITION` / `SBATCH_MAIL_USER` env vars (the first two read by sbatch, mail passed on by `slurm_submit.sh`), never hard-coded in the scripts. Per-rule wall times: `walltime:` in `config.slurm.yaml`. How-to: "Running on HPC Cluster" in `docs/source/about-usage.md`. The CA weather-year campaign driver is `workflow/run_slurm_weather_years.sh`.
+
+On a Slurm cluster, read `docs/source/about-slurm.md` before running, submitting, sizing or debugging anything. In short: read the site's policy file (`PYPSAUSA_SITE_POLICY`) first; on a login node only edit, inspect, submit and check; `source workflow/slurm_env.sh` in every job script and interactive shell; write jobs from `workflow/job_template.sbatch` (or use `/submit` and `/job-status`); submit without asking only within the site profile's `PYPSAUSA_SUBMIT_*` ceiling. Every cluster-specific value lives in the gitignored site profile `workflow/config/site_env.sh` (example: `workflow/repo_data/site/site_env.sherlock.sh`), never in the tracked scripts.
 
 ## Tests and lint
 
@@ -134,7 +136,7 @@ Defined in `workflow/Snakefile`:
 - `workflow/repo_data/config/` is canonical and is what the Snakefile loads. It is also the source for `docs/source/configtables/` documentation.
 - `repo_data/config/config.default.yaml` — the scenario base layer: every user-facing knob, with defaults. Auto-loaded, and also the file users copy as a starting scenario.
 - `repo_data/config/config.tutorial.yaml`, `config.test.yaml` — sparse overlays (only keys that differ from the base). `config.equivalence*.yaml` are deliberately self-contained because the Tier C harness replays them against the `master-benchmark` baseline, whose Snakefile does not load the base.
-- `workflow/config/` is untracked and holds only per-user files, seeded by `init_pypsa_usa.sh`: `config.default.yaml` (your scenario starting point), `config.api.yaml`, `config.slurm.yaml`, `config.sector.yaml` (the last three are auto-loaded overlays). Do not add other layered configs back into it.
+- `workflow/config/` is untracked and holds only per-user files, seeded by `init_pypsa_usa.sh`: `config.default.yaml` (your scenario starting point), `config.api.yaml`, `config.slurm.yaml`, `config.sector.yaml` (the last three are auto-loaded overlays). It may also hold two files that are not seeded: `config.site.yaml` (copy `repo_data/config/config.site.example.yaml`), an auto-loaded overlay for machine-specific paths such as `godeeep_cf_registry.local_root` (the `GODEEEP_LOCAL_ROOT` environment variable is read when that key is unset), and `site_env.sh`, the Slurm site profile you create. Tracked configs carry no site paths. Do not add other layered configs back into it.
 - `policy_constraints/` CSVs are read straight from `repo_data/config/policy_constraints/`.
 - The merged config is validated against `workflow/schemas/config.schema.yaml` at parse time (`snakemake.utils.validate`, `set_default=False`). The top level is open (snakemake/scenarios inject keys) but `electricity:`, `model_topology:`, `clustering:`, `solving:` etc. are closed, so a typo'd key fails loudly. Adding a config key means adding it to the schema.
 
