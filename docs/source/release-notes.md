@@ -40,6 +40,11 @@
   maps still use the end-of-horizon capacity. The "existing" capacity
   baseline reads `p_nom_initial`, and the disaggregated curtailment no longer
   fails on a multi-period network.
+- **A zero national CO2 cap that cannot be met fails before the solve.** With
+  `REM`, a horizon whose `all` limit is 0 is checked for active emitting
+  generators that cannot shed capacity and must produce (`p_min_pu > 0`, not
+  committable); the solve raises naming them instead of failing as infeasible
+  at that horizon.
 
 ## v1.1.0 (2026-12-05)
 

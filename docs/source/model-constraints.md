@@ -150,6 +150,10 @@ that horizon alone. In sector-coupled studies the `REM` token instead dispatches
 sector-specific CO2 constraints that allow different end-use sectors to decarbonize at
 different rates; see {ref}`sector emission targets <data-sector-coupling>`.
 
+A horizon whose `all` limit is 0 is infeasible if an emitting generator active in it has
+capacity it cannot shed and must produce (`p_min_pu > 0` and not committable). The solve
+checks this before each such horizon and stops with the offending generators listed.
+
 (energy-reserve-margin-erm)=
 ## Energy reserve margin (ERM)
 

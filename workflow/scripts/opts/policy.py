@@ -10,6 +10,7 @@ from opts._helpers import (
     get_last_snapshot,
     get_model_horizon,
     get_region_buses,
+    get_zero_emission_periods,
 )
 
 logger = logging.getLogger(__name__)
@@ -294,6 +295,46 @@ def apply_forced_retirements(n, planning_horizon, config):
         # min_down_time constraints carrying over a committed status from the prior period.
         if "committable" in n.generators.columns:
             n.generators.loc[retirement_gens, "committable"] = False
+
+
+def check_zero_emission_feasibility(n: pypsa.Network, planning_horizon: int, config: dict) -> None:
+    """Fail before the solve if a zero national CO2 cap meets a unit that must produce.
+
+    In a planning horizon whose national (``all``) CO2 limit is 0, the cap is
+    ``sum(p * em_pu) <= 0``. It is infeasible as soon as an emitting generator
+    active in the horizon carries capacity it cannot shed (non-extendable with
+    ``p_nom > 0``, or extendable with ``p_nom_min > 0``) and must produce (static
+    ``p_min_pu > 0`` or a positive ``p_min_pu`` series in the horizon). A
+    committable unit is never flagged: it can stay off.
+    """
+    if planning_horizon not in get_zero_emission_periods(n, config):
+        return
+
+    gens = n.generators
+    if gens.empty:
+        return
+
+    emitting = gens.carrier.map(n.carriers.co2_emissions).fillna(0) > 0
+    active = n.get_active_assets("Generator", planning_horizon).reindex(gens.index, fill_value=False)
+    capacity = gens.p_nom.where(~gens.p_nom_extendable, gens.p_nom_min)
+
+    sns = n.snapshots
+    if isinstance(sns, pd.MultiIndex):
+        sns = sns[sns.get_level_values(0) == planning_horizon]
+    p_min_t = n.generators_t.p_min_pu
+    min_series = (p_min_t.loc[sns] > 0).any().reindex(gens.index, fill_value=False)
+    must_produce = ((gens.p_min_pu > 0) | min_series) & ~gens.committable.astype(bool)
+
+    offenders = gens.index[emitting & active & (capacity > 0) & must_produce]
+    if offenders.empty:
+        return
+
+    shown = ", ".join(offenders[:20]) + (" ..." if len(offenders) > 20 else "")
+    raise ValueError(
+        f"The national CO2 limit of {planning_horizon} is 0, but {len(offenders)} active emitting "
+        f"generator(s) with {capacity[offenders].sum():.1f} MW must produce (p_min_pu > 0), "
+        f"so the solve is infeasible: {shown}. Check conventional.must_run and the forced retirements.",
+    )
 
 
 def _process_reeds_data(filepath, carriers, value_col):

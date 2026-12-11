@@ -56,6 +56,7 @@ from opts.policy import (
     add_RPS_constraints_sector,
     add_technology_capacity_target_constraints,
     apply_forced_retirements,
+    check_zero_emission_feasibility,
 )
 from opts.reserves import (
     add_ERM_constraints,
@@ -410,6 +411,9 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
     match foresight:
         case "perfect":
+            if "REM" in opts:
+                for period in n.investment_periods:
+                    check_zero_emission_feasibility(n, period, config)
             run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
         case "myopic":
             _stash_original_nominal(n)
@@ -419,6 +423,8 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
                 if "TCT" in opts:
                     apply_forced_retirements(n, planning_horizon, config)
+                if "REM" in opts:
+                    check_zero_emission_feasibility(n, planning_horizon, config)
 
                 run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
                 record_period_capacity(n, planning_horizon)
