@@ -29,6 +29,10 @@
   constraint skipped them and each vintage could build the full potential of
   its site again. They now share one land region per site and quality tier
   (`"<land_region> EGS Q<q>"`). Multi-period runs with EGS can build less EGS.
+  With a single investment period the EGS rows keep the same per-tier land
+  region; before, all quality tiers at a bus shared the bus as land region and
+  were capped together at the largest tier's potential, so single-period runs
+  with several `renewable: EGS: quality` tiers can build more EGS.
 - **The statistics tables of a myopic run report each period's own capacity.** Each myopic solve
   overwrites `p_nom_opt` of earlier rows (economic and forced retirement), and
   the per-period network files `plot_statistics` looked for were never
@@ -39,12 +43,21 @@
   recomputes those statistics per period from them. The capacity plots and
   maps still use the end-of-horizon capacity. The "existing" capacity
   baseline reads `p_nom_initial`, and the disaggregated curtailment no longer
-  fails on a multi-period network.
+  fails on a multi-period network. Rows not active in a horizon carry NaN in
+  its column.
+- **The multi-period curtailment correction reaches the summary statistics
+  table.** The curtailment recomputed over the generators active in each
+  period was indexed by carrier while the table is indexed by the carrier's
+  nice name, so for every carrier with a nice name the summary table kept
+  PyPSA's uncorrected value. The
+  `statistics_summary` Curtailment of multi-period runs changes accordingly.
 - **A zero national CO2 cap that cannot be met fails before the solve.** With
   `REM`, a horizon whose `all` limit is 0 is checked for active emitting
-  generators that cannot shed capacity and must produce (`p_min_pu > 0`, not
-  committable); the solve raises naming them instead of failing as infeasible
-  at that horizon.
+  generators that cannot shed capacity and must produce (`p_min_pu > 0` in a
+  solved snapshot, not committable); the solve raises naming them instead of
+  failing as infeasible at that horizon. An active negative-emission
+  generator switches the check off only if it can produce (standing capacity
+  or room to build, and `p_max_pu > 0`).
 - **A myopic run with custom global constraints solves past its first period.**
   With `assign_all_duals` (the default), pypsa keeps the dual of each custom
   `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`

@@ -151,8 +151,9 @@ sector-specific CO2 constraints that allow different end-use sectors to decarbon
 different rates; see {ref}`sector emission targets <data-sector-coupling>`.
 
 A horizon whose `all` limit is 0 is infeasible if an emitting generator active in it has
-capacity it cannot shed and must produce (`p_min_pu > 0` and not committable). The solve
-checks this before each such horizon and stops with the offending generators listed.
+capacity it cannot shed and must produce (`p_min_pu > 0` in a solved snapshot and not
+committable), unless an active negative-emission generator that can produce offsets it. The
+solve checks this before each such horizon and stops with the offending generators listed.
 
 (energy-reserve-margin-erm)=
 ## Energy reserve margin (ERM)
@@ -306,9 +307,10 @@ With the `{clusters}` suffixes `m`/`a`/`c`, non-aggregated carriers keep their
 pre-clustering bus as `land_region`, so land limits are enforced at `{simpl}` resolution
 even when the transmission network is coarser.
 
-With several investment periods, the EGS vintages added for each period share one land region
-per site and resource quality tier, `"<land_region> EGS Q<q>"`: each tier is its own row of the
-supply curve with its own potential, and the vintages of a tier together cannot build more than it.
+EGS rows have one land region per site and resource quality tier, `"<land_region> EGS Q<q>"`,
+with one investment period or several: each tier is its own row of the supply curve with its
+own potential, so tiers at one site are not capped together, and the vintages of a tier added
+for each investment period together cannot build more than it.
 
 ## Bidirectional link coupling
 

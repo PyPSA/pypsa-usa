@@ -38,7 +38,10 @@ are not repeated here.
 
 ## Generator
 
-(no custom columns observed yet — extend as later-stage smoke tests are added)
+| Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
+|--------|-------|----------|-------------|-------------|------------|-------------|
+| land_region | str | add_electricity.py (EGS rows: their bus); cluster_network.py (non-aggregated carriers: their pre-clustering bus; NaN filled with the bus); add_extra_components.py (vintaged copies inherit it; EGS rows: `"<land_region> EGS Q<q>"`) | opts/land.py (land-use constraint), plot_docs_figures.py | not in `generator_strategies`; cluster_network.py sets it before clustering and fills NaN after | `""` = no land-use limit; NaN after clustering is filled with the bus | Land-use group: extendable generators of one carrier with the same `land_region` share one developable potential. EGS rows have one group per site and resource quality tier, `"<land_region> EGS Q<q>"`, with one investment period or several. |
+| p_nom_opt_\<year\> | float | solve_network.py (`record_period_capacity`, `foresight: myopic` only) | plot_statistics.py (`apply_per_period_capacity`) | n/a (written after the solve) | NaN on rows not active in `<year>` (built later or retired) | `p_nom_opt` solved in planning horizon `<year>`, clipped at zero; later myopic solves overwrite `p_nom_opt`, so `p_nom_opt` itself is the end-of-horizon capacity. |
 
 ## Line
 
@@ -46,12 +49,14 @@ are not repeated here.
 |--------|-------|----------|-------------|-------------|------------|-------------|
 | interconnect | str | build_base_network.py (`add_branches_from_file`) | cluster_network.py (drops/regenerates), plot_*.py | consense (safe within interconnect run) | None expected | Interconnect tag inherited from the source line table; dropped during `cluster_network` and rebuilt from bus assignments. |
 | underwater_fraction | float | build_base_network.py (`add_branches_from_file`, constant `0.0`) | add_electricity.py (DC capex), cluster_network.py | consense (constant 0.0 for AC lines) | Never NaN (initialized 0) | Fraction of line length that runs underwater; non-zero values come from offshore wind / DC link logic in renewable profile and link builders. |
+| s_nom_opt_\<year\> | float | solve_network.py (`record_period_capacity`, `foresight: myopic` only) | plot_statistics.py (`apply_per_period_capacity`) | n/a (written after the solve) | NaN on rows not active in `<year>` | `s_nom_opt` solved in planning horizon `<year>`, clipped at zero (see Generator `p_nom_opt_<year>`). |
 
 ## Link
 
 | Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
 |--------|-------|----------|-------------|-------------|------------|-------------|
 | underwater_fraction | float | build_base_network.py (`add_dclines_from_file`, constant `0.0`); reset to `0` for new links in aggregate_to_substations.py | add_electricity.py (HVDC overhead vs submarine capex blend) | consense | Never NaN (initialized 0) | Fraction of DC link length underwater; used to split HVDC capex between overhead and submarine costs. |
+| p_nom_opt_\<year\> | float | solve_network.py (`record_period_capacity`, `foresight: myopic` only) | plot_statistics.py (`apply_per_period_capacity`) | n/a (written after the solve) | NaN on rows not active in `<year>` | `p_nom_opt` solved in planning horizon `<year>`, clipped at zero (see Generator). |
 
 ## Load
 
@@ -59,7 +64,15 @@ are not repeated here.
 
 ## StorageUnit
 
-(no custom columns observed yet — extend as later-stage smoke tests are added)
+| Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
+|--------|-------|----------|-------------|-------------|------------|-------------|
+| p_nom_opt_\<year\> | float | solve_network.py (`record_period_capacity`, `foresight: myopic` only) | plot_statistics.py (`apply_per_period_capacity`) | n/a (written after the solve) | NaN on rows not active in `<year>` | `p_nom_opt` solved in planning horizon `<year>`, clipped at zero (see Generator). |
+
+## Store
+
+| Column | dtype | Added by | Consumed by | Aggregation | NaN policy | Description |
+|--------|-------|----------|-------------|-------------|------------|-------------|
+| e_nom_opt_\<year\> | float | solve_network.py (`record_period_capacity`, `foresight: myopic` only) | plot_statistics.py (`apply_per_period_capacity`) | n/a (written after the solve) | NaN on rows not active in `<year>` | `e_nom_opt` solved in planning horizon `<year>`, clipped at zero (see Generator `p_nom_opt_<year>`). |
 
 ## Transformer
 
