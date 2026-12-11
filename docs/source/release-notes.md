@@ -27,18 +27,22 @@
   `p_min_pu` and `p_max_pu` series; only carriers without plants (and nuclear) got one row per
   bus. Every extendable thermal carrier now gets one candidate `"{bus} {carrier}_{year}"` at
   every bus of the footprint, whether or not the bus has plants of it, with the cost table's
-  capital cost, marginal cost, efficiency and lifetime, the fleet-mean availability, and the
+  capital cost, marginal cost, efficiency and lifetime, the capacity-weighted mean availability of the existing units, and the
   unit-commitment defaults of a reference unit (new `repo_data/unit_commitment/candidate_units.csv`,
   new column `unit_size_mw`). Results change wherever thermal expansion is possible:
   - candidate names: `"<plant or merged row> <year>"` becomes `"{bus} {carrier}_{year}"`;
   - a candidate is committable only with `conventional: unit_commitment: true`; otherwise it
-    has no minimum loading (a copy of a plant with a minimum loading was an unconditional
-    must-run on capacity the model had not built) and its ramp limits are the per-carrier
-    defaults;
+    has no minimum loading (with `conventional: must_run: true`, a copy of a must-run plant
+    kept its minimum loading, an unconditional must-run on capacity the model had not built)
+    and its ramp limits are the per-carrier defaults;
   - with `existing.thermal: base` there is no longer one candidate per unit;
   - existing plants get no expansion copy of their own (nuclear already did not); with
-    `retirement: technical` they keep their names, capacity and capital cost and are fixed
-    until the end of their lifetime instead of being renamed `"<name> existing"`;
+    `retirement: technical` they keep their names and capacity and are fixed until the end
+    of their lifetime instead of being renamed `"<name> existing"`. They also keep the capital
+    cost `add_electricity` gives them, the new-build annuity rather than the fixed O&M an
+    economically retirable plant carries (CCGT in the test case: about 134,500 instead of
+    34,200 USD/MW-yr). It does not change the solution, since the plants are not extendable,
+    but it shows in reported fixed costs, about four times higher;
   - a carrier that is only extendable gets no 0 MW per-plant rows from `add_electricity`;
   - a thermal candidate carrier without a finite cost-table marginal cost, capital cost or
     efficiency, or without a row in `candidate_units.csv`, stops the workflow.

@@ -149,7 +149,7 @@ carrier, investment period), named `"{bus} {carrier}_{year}"`, at every bus of t
 footprint whether or not it has plants of that carrier. A candidate takes its capital
 cost (with the ReEDS regional multiplier of its bus where enabled), marginal cost,
 efficiency and lifetime from the cost table of its period, and its availability from the
-mean `p_max_pu` of the carrier's existing in-footprint units (1 where there are none). Its
+capacity-weighted mean `p_max_pu` of the carrier's existing in-footprint units (1 where there are none). Its
 unit-commitment data are per-carrier defaults (`unit_commitment_defaults.py`) for a
 reference unit of the size listed in `repo_data/unit_commitment/candidate_units.csv`
 (column `unit_size_mw`); it is committable only with `conventional: unit_commitment: true`,
