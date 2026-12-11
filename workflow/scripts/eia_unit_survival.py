@@ -1,8 +1,13 @@
 """Regenerate ``repo_data/unit_lifetimes/eia_unit_lifetimes.csv`` from EIA-860 survival evidence.
 
 Not a snakemake rule: the lifetimes table is a checked-in input of
-``add_electricity`` and is refreshed by hand when a newer PUDL release is
-adopted. Run from ``workflow/``::
+``add_electricity`` and a recorded decision. It is not regenerated
+automatically; a newer PUDL release changes it only when the table is
+rewritten by hand. The checked-in values were computed from a PUDL
+``pudl.sqlite`` dated 2025-02-11 (EIA-860 report year 2024); the command below,
+on PUDL v2026.10.0, gives combined cycle 68, combustion turbine 54, steam 62 and
+internal combustion engine 55 (see ``docs/source/data-lifetimes.md``). Run from
+``workflow/``::
 
     python scripts/eia_unit_survival.py --pudl s3://pudl.catalyst.coop/v2026.10.0
         --out repo_data/unit_lifetimes/eia_unit_lifetimes.csv --figure eia_unit_survival.png
@@ -19,7 +24,7 @@ Method (see ``docs/source/data-lifetimes.md``):
    that had not retired before age ``a``. Ages with less than 500 MW of eligible
    capacity are skipped.
 3. Median survival age: the first age with ``S(a) <= 0.5``.
-4. Decision rule (2026-10-02): lifetime = US median survival age where the
+4. Decision rule: lifetime = US median survival age where the
    survival curve crosses 50 %, else the prior value (55 y).
 """
 
@@ -55,7 +60,6 @@ TECHNOLOGIES = {
 PRIOR_LIFETIME = 55  # value kept where the fleet is too young for the median to be observed
 AGES = range(0, 76)
 MIN_ELIGIBLE_MW = 500.0
-DECIDED = "2026-10-02"
 
 COLUMNS = [
     "technology_description",
@@ -69,7 +73,6 @@ COLUMNS = [
     "us_capacity_mw",
     "ca_median_survival_age",
     "data_source",
-    "decided",
 ]
 
 
@@ -175,7 +178,6 @@ def lifetime_table(
     last_year: int,
     data_source: str,
     technologies: dict = TECHNOLOGIES,
-    decided: str = DECIDED,
 ) -> tuple[pd.DataFrame, dict]:
     """One row per technology in the ``eia_unit_lifetimes.csv`` schema, plus the US/CA curves."""
     rows, curves = [], {}
@@ -202,7 +204,6 @@ def lifetime_table(
                 "us_capacity_mw": round(float(us.capacity_mw.sum()), 1),
                 "ca_median_survival_age": median_survival_age(ca_curve),
                 "data_source": data_source,
-                "decided": decided,
             },
         )
     table = pd.DataFrame(rows, columns=COLUMNS)
@@ -262,7 +263,7 @@ def main(argv=None) -> None:
     table, curves = lifetime_table(df, last_year, data_source)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(args.out, index=False)
-    print(table.drop(columns=["data_source", "decided"]).to_string(index=False))
+    print(table.drop(columns=["data_source"]).to_string(index=False))
     if args.figure is not None:
         plot_survival(curves, table, last_year, args.figure)
 

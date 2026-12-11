@@ -4,9 +4,11 @@ Toy inputs only: small cost tables, a handful of plants, a one-bus network with
 three investment periods, and synthetic survival frames with a known answer.
 """
 
+import ast
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -15,9 +17,16 @@ import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
+import add_electricity
 import add_extra_components as aec
 import build_cost_data
-from add_electricity import REMOTE_PREFIX, attach_remote_units
+from add_electricity import (
+    REMOTE_PREFIX,
+    _attach_remote_batteries,
+    _attach_remote_vre,
+    attach_conventional_generators,
+    attach_remote_units,
+)
 from eia_unit_survival import (
     COLUMNS,
     decide_lifetime,
@@ -145,6 +154,115 @@ def test_remote_firm_hydro_with_blank_cost_lifetime_is_active_in_every_period(bl
         assert bool(active[name]), f"{name} inactive in {period}"
 
 
+@pytest.mark.parametrize("blank", [0.0, np.nan])
+def test_remote_vre_with_blank_cost_lifetime_is_active_in_every_period(blank):
+    n = _network()
+    n.add("Carrier", ["solar"])
+    n.add("Generator", "b1 solar", bus="b1", carrier="solar", p_max_pu=pd.Series(0.5, index=n.snapshots))
+    vre = pd.DataFrame(
+        {"carrier": ["solar"], "bus": ["b1"], "p_nom": [50.0], "build_year": [2020]},
+        index=[REMOTE_PREFIX + "SOLAR_TEST"],
+    )
+    costs = pd.DataFrame({"lifetime": {"solar": blank}, "annualized_capex_fom": {"solar": 0.0}})
+    assert _attach_remote_vre(n, vre, costs) == []
+    name = vre.index[0]
+    assert n.generators.at[name, "lifetime"] == np.inf
+    for period in PERIODS:
+        assert bool(n.components["Generator"].get_active_assets(investment_period=period)[name]), period
+
+
+@pytest.mark.parametrize("blank", [0.0, np.nan])
+def test_remote_battery_with_blank_cost_lifetime_is_active_in_every_period(blank):
+    n = _network()
+    n.add("Carrier", ["battery"])
+    batteries = pd.DataFrame(
+        {"bus": ["b1"], "p_nom": [20.0], "duration": [4.0], "build_year": [2022]},
+        index=[REMOTE_PREFIX + "BESS_TEST"],
+    )
+    costs = pd.DataFrame(
+        {"lifetime": {"4hr_battery_storage": blank}, "opex_fixed_per_kw": {"4hr_battery_storage": 0.0}}
+    )
+    _attach_remote_batteries(n, batteries, costs)
+    name = batteries.index[0]
+    assert n.storage_units.at[name, "lifetime"] == np.inf
+    for period in PERIODS:
+        assert bool(n.components["StorageUnit"].get_active_assets(investment_period=period)[name]), period
+
+
+# --------------------------------------------------------------------------- existing fleet wiring
+
+
+def _plants() -> pd.DataFrame:
+    """One existing unit per case: three table technologies, one OCGT technology outside it, one coal unit."""
+    index = ["ct", "steam", "cc", "other_gas", "coal"]
+    return pd.DataFrame(
+        {
+            "carrier": ["OCGT", "OCGT", "CCGT", "OCGT", "coal"],
+            "technology_description": [CT, STEAM, CC, "Other Natural Gas", "Conventional Steam Coal"],
+            "p_nom": [100.0, 200.0, 300.0, 10.0, 400.0],
+            "bus_assignment": "b1",
+            "efficiency": np.nan,
+            "vom": 1.0,
+            "fuel_cost": 3.0,
+            "heat_rate": 10.0,
+            "marginal_cost": 31.0,
+            "ramp_limit_up": 1.0,
+            "ramp_limit_down": 1.0,
+            "build_year": [1980, 1970, 2000, 1990, 1975],
+            "heat_rate_mmbtu_per_mwh": 10.0,
+            "balancing_authority_code": "CISO",
+        },
+        index=index,
+    )
+
+
+def test_attach_conventional_generators_takes_the_lifetime_of_each_technology(table):
+    n = _network()
+    costs = pd.DataFrame(
+        {
+            "lifetime": {"OCGT": 53.0, "CCGT": 55.0, "coal": 70.0},
+            "efficiency": {"OCGT": 0.35, "CCGT": 0.55, "coal": 0.33},
+            "annualized_capex_fom": {"OCGT": 0.0, "CCGT": 0.0, "coal": 0.0},
+            "opex_variable_per_mwh": {"OCGT": 1.0, "CCGT": 1.0, "coal": 1.0},
+        },
+    )
+    attach_conventional_generators(
+        n,
+        costs,
+        _plants(),
+        ["OCGT", "CCGT", "coal"],
+        {"Generator": []},
+        [],
+        unit_commitment=False,
+        unit_lifetimes=table,
+    )
+    lifetimes = n.generators.lifetime
+    expected = {"Cct": 53.0, "Csteam": 64.0, "Ccc": 55.0, "Cother_gas": 53.0, "Ccoal": 70.0}
+    assert lifetimes.loc[list(expected)].to_dict() == expected
+
+
+def test_attach_conventional_generators_requires_the_lifetimes_table():
+    with pytest.raises(TypeError, match="unit_lifetimes"):
+        attach_conventional_generators(_network(), pd.DataFrame(), _plants(), [], {"Generator": []}, [])
+
+
+def test_add_electricity_main_passes_the_lifetimes_table():
+    """main() hands the rule's ``unit_lifetimes`` input to attach_conventional_generators."""
+    tree = ast.parse(Path(add_electricity.__file__).read_text())
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    calls = [
+        node
+        for node in ast.walk(main)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "attach_conventional_generators"
+    ]
+    assert len(calls) == 1
+    keywords = {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}
+    assert keywords.get("unit_lifetimes") == "load_unit_lifetimes(snakemake.input.unit_lifetimes)"
+    rules = Path(__file__).resolve().parents[2] / "rules" / "build_electricity.smk"
+    rule = rules.read_text().split("rule add_electricity:")[1].split("\nrule ")[0]
+    assert 'unit_lifetimes="repo_data/unit_lifetimes/eia_unit_lifetimes.csv"' in rule
+
+
 # --------------------------------------------------------------------------- lifetime vs cost recovery period
 
 # Technical lifetimes differ from the 30-year cost recovery period on purpose:
@@ -229,6 +347,21 @@ def test_expansion_copy_with_blank_cost_lifetime_is_active_in_every_period():
     for period in PERIODS:
         active = n.components["Generator"].get_active_assets(investment_period=period)
         assert bool(active["b1 hydro"]), f"expansion copy inactive in {period}"
+
+
+@pytest.mark.parametrize("blank", [0.0, np.nan])
+def test_new_carrier_candidates_with_blank_cost_lifetime_are_active_in_every_period(monkeypatch, blank):
+    monkeypatch.setattr(aec, "snakemake", SimpleNamespace(config={"costs": {}}), raising=False)
+    n = _network()
+    costs = CANDIDATE_COSTS.assign(marginal_cost=0.0)
+    costs.loc["hydro", "lifetime"] = blank
+    for year in PERIODS:
+        aec.attach_multihorizon_new_generators(n, costs, ["hydro", "OCGT"], year)
+    for year in PERIODS:
+        assert n.generators.at[f"b1 hydro_{year}", "lifetime"] == np.inf
+        assert n.generators.at[f"b1 OCGT_{year}", "lifetime"] == 53.0
+    active = n.components["Generator"].get_active_assets(investment_period=PERIODS[-1])
+    assert active[[f"b1 hydro_{year}" for year in PERIODS]].all()
 
 
 def test_storage_candidates_take_the_technical_lifetime_and_the_crp_annuity():

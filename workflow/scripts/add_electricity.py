@@ -763,16 +763,16 @@ def attach_conventional_generators(
     extendable_carriers: list,
     renewable_carriers: list,
     unit_commitment=None,
-    unit_lifetimes: pd.Series | None = None,
+    *,
+    unit_lifetimes: pd.Series,
 ):
     """Attach the existing conventional fleet.
 
     ``unit_lifetimes`` (``unit_lifetimes.load_unit_lifetimes``) maps an EIA
     ``technology_description`` to an evidence-based lifetime; units whose
     technology it does not cover keep the cost-table lifetime of their carrier.
+    It is required: an empty Series gives every unit its carrier's lifetime.
     """
-    if unit_lifetimes is None:
-        unit_lifetimes = pd.Series(dtype=float)
     carriers = [
         carrier
         for carrier in set(conventional_carriers) | set(extendable_carriers["Generator"])

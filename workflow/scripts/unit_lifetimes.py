@@ -1,8 +1,9 @@
 """Generator lifetimes: evidence-based per EIA technology, cost-table lifetime otherwise.
 
 ``repo_data/unit_lifetimes/eia_unit_lifetimes.csv`` holds the lifetimes decided
-from EIA-860 survival evidence (regenerated with ``scripts/eia_unit_survival.py``;
-method and decision in ``docs/source/data-lifetimes.md``). Existing units whose
+from EIA-860 survival evidence (computed with ``scripts/eia_unit_survival.py``,
+not regenerated automatically; method, data vintage and decision in
+``docs/source/data-lifetimes.md``). Existing units whose
 EIA ``technology_description`` is in that table take its lifetime; every other
 unit keeps the cost-table lifetime of its carrier.
 """
