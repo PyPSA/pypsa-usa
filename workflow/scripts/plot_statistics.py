@@ -30,6 +30,8 @@ Emission charts for:
 
 import logging
 import math
+import re
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +44,7 @@ import seaborn as sns
 from _helpers import configure_logging
 from add_electricity import sanitize_carriers
 from plot_network_maps import get_color_palette
+from pypsa.descriptors import nominal_attrs
 from summary import (
     get_demand_timeseries,
     get_energy_timeseries,
@@ -165,17 +168,15 @@ def stacked_bar_horizons(
 def _original_p_nom(gens: pd.DataFrame) -> pd.Series:
     """Return the original installed capacity for a set of existing generators.
 
-    In myopic mode, prepare_brownfield overwrites p_nom with p_nom_opt after each
-    period solve, permanently zeroing out economically retired units. Generators
-    processed by split_retirement_gens carry their original capacity in p_nom_max
-    (set once, never touched by prepare_brownfield), identifiable by 'existing' in
-    their name. All other existing generators are non-extendable so p_nom is stable.
+    In myopic mode, ``solve_network.freeze_prior_periods`` overwrites ``p_nom``
+    with ``p_nom_opt`` after each period solve and sets ``p_nom_max = p_nom`` on
+    the retirable ``existing`` rows, so neither holds the original capacity at
+    the end. ``solve_network`` stashes the pre-solve ``p_nom`` in
+    ``p_nom_initial``; it is used when present, otherwise ``p_nom``.
     """
-    existing_suffix = gens.index.str.contains("existing", case=False)
-    p_nom = gens["p_nom"].copy()
-    if existing_suffix.any():
-        p_nom.loc[existing_suffix] = gens.loc[existing_suffix, "p_nom_max"]
-    return p_nom
+    if "p_nom_initial" in gens:
+        return gens["p_nom_initial"].copy()
+    return gens["p_nom"].copy()
 
 
 def _capacity_existing_at_start(n: pypsa.Network) -> tuple[pd.Series, pd.Series]:
@@ -1359,7 +1360,9 @@ def compute_corrected_curtailment(n, groupby=None):
             )
             period_results[period] = grouped.set_axis(idx)
         else:
-            grouping_result = groupby(n, "Generator", nice_names=True)
+            # a str/list groupby is a key spec, not a callable: resolve it as n.statistics does
+            grouper = groupby if callable(groupby) else pypsa.statistics.groupers[groupby]
+            grouping_result = grouper(n, "Generator", nice_names=True)
             if isinstance(grouping_result, list):
                 grouping = [g.loc[active_gens] if hasattr(g, "loc") else g for g in grouping_result]
             else:
@@ -1373,6 +1376,77 @@ def compute_corrected_curtailment(n, groupby=None):
             period_results[period] = grouped.set_axis(idx)
 
     return pd.DataFrame(period_results)
+
+
+PERIOD_CAPACITY_COLUMN = re.compile(r"^(p|s|e)_nom_opt_(\d{4})$")
+
+
+def per_period_capacity_columns(n: pypsa.Network) -> dict[int, dict[str, str]]:
+    """Period -> {component: column} of the ``<attr>_opt_<year>`` columns written by ``solve_network``.
+
+    A column counts only on a component whose nominal attribute it names.
+    """
+    columns: dict[int, dict[str, str]] = {}
+    for component, attr in nominal_attrs.items():
+        for column in n.components[component].static.columns:
+            match = PERIOD_CAPACITY_COLUMN.match(column)
+            if match and f"{match.group(1)}_nom" == attr:
+                columns.setdefault(int(match.group(2)), {})[component] = column
+    return dict(sorted(columns.items()))
+
+
+@contextmanager
+def with_period_capacity(n: pypsa.Network, columns: dict[str, str]):
+    """Put each component's period column in ``<attr>_opt`` for the duration of the block.
+
+    A NaN in the period column keeps the final value. ``<attr>_opt`` is restored on exit.
+    """
+    saved = {}
+    try:
+        for component, column in columns.items():
+            static = n.components[component].static
+            attr = f"{nominal_attrs[component]}_opt"
+            saved[component] = static[attr].copy()
+            static[attr] = static[column].fillna(static[attr])
+        yield n
+    finally:
+        for component, values in saved.items():
+            n.components[component].static[f"{nominal_attrs[component]}_opt"] = values
+
+
+def apply_per_period_capacity(
+    n: pypsa.Network,
+    stats: pd.DataFrame,
+    groupby=None,
+    decimals: int = 2,
+) -> pd.DataFrame:
+    """Recompute the capacity-based statistics of each period from that period's solved capacity.
+
+    Optimal Capacity, Capital Expenditure, Capacity Factor and Curtailment of the
+    ``(name, period)`` columns of ``stats`` are overwritten; returns a copy.
+    """
+    stats = stats.copy()
+    kwargs = {} if groupby is None else {"groupby": groupby}
+    for period, columns in per_period_capacity_columns(n).items():
+        with with_period_capacity(n, columns):
+            fresh = {
+                # drop_zero=False: a period without capacity reports 0, not NaN
+                "Optimal Capacity": n.statistics.optimal_capacity(drop_zero=False, **kwargs),
+                "Capital Expenditure": n.statistics.capex(drop_zero=False, **kwargs),
+                "Capacity Factor": n.statistics.capacity_factor(**kwargs),
+            }
+            curtailment = compute_corrected_curtailment(n, groupby=groupby)
+
+        for name, values in fresh.items():
+            key = (name, period)
+            if key in stats.columns and period in values.columns:
+                stats[key] = values[period].reindex(stats.index).round(decimals)
+
+        key = ("Curtailment", period)
+        if key in stats.columns and period in curtailment.columns:
+            common = curtailment.index.intersection(stats.index)
+            stats.loc[common, key] = curtailment.loc[common, period].round(decimals)
+    return stats
 
 
 if __name__ == "__main__":
@@ -1426,36 +1500,17 @@ if __name__ == "__main__":
             gen_idx_disagg = corrected_curt_disagg.index.intersection(stats_disagg["Curtailment"].index)
             stats_disagg.loc[gen_idx_disagg, "Curtailment"] = corrected_curt_disagg.loc[gen_idx_disagg]
 
-        # In myopic mode, solve_network saves a _period_{year}.nc for each planning horizon
-        # immediately after each solve (before prepare_brownfield or apply_forced_retirements
-        # modifies p_nom). Load these to replace Installed Capacity and Optimal Capacity with
-        # correct per-period values. Falls back to single-network stats if no period files exist.
-        network_path = Path(snakemake.input.network)
-        period_files = sorted(network_path.parent.glob(f"{network_path.stem}_period_*.nc"))
-        if period_files and isinstance(stats_summary.columns, pd.MultiIndex):
-
-            def _has_col(df, name):
-                return name in df.columns.get_level_values(0)
-
-            for pf in period_files:
-                period = int(pf.stem.split("_period_")[-1])
-                np_ = pypsa.Network(str(pf))
-                sanitize_carriers(np_, snakemake.config)
-                period_stats = np_.statistics().round(2)
-                period_stats_disagg = np_.statistics(
-                    groupby=["name", "bus", "carrier"],
-                ).round(3)
-                # Use tuple key to select a single-period Series from the MultiIndex columns.
-                # Selecting by string returns a sub-DataFrame across all periods, which cannot
-                # be assigned to one column.
-                for col in ("Installed Capacity", "Optimal Capacity"):
-                    key = (col, period)
-                    if _has_col(stats_summary, col) and key in period_stats.columns:
-                        new_vals = period_stats[key].reindex(stats_summary.index)
-                        stats_summary.loc[:, key] = new_vals.fillna(stats_summary[key])
-                    if _has_col(stats_disagg, col) and key in period_stats_disagg.columns:
-                        new_vals_d = period_stats_disagg[key].reindex(stats_disagg.index)
-                        stats_disagg.loc[:, key] = new_vals_d.fillna(stats_disagg[key])
+        # Under myopic foresight later solves overwrite p_nom_opt (economic and forced
+        # retirement), so the capacity-based statistics of each period are recomputed
+        # from the p_nom_opt_<year> columns that solve_network records after each solve.
+        if per_period_capacity_columns(n) and isinstance(stats_summary.columns, pd.MultiIndex):
+            stats_summary = apply_per_period_capacity(n, stats_summary)
+            stats_disagg = apply_per_period_capacity(
+                n,
+                stats_disagg,
+                groupby=["name", "bus", "carrier"],
+                decimals=3,
+            )
 
         stats_disagg.to_csv(snakemake.output.statistics_dissaggregated)
         stats_summary.to_csv(snakemake.output.statistics_summary)

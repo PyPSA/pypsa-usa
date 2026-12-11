@@ -21,6 +21,15 @@ Additionally, some extra constraints specified in :mod:`solve_network` are added
     The rules ``solve_elec_networks`` and ``solve_sector_networks`` run
     the workflow for all scenarios in the configuration file (``scenario:``)
     based on the rule :mod:`solve_network`.
+
+Outputs
+-------
+
+Under ``foresight: myopic`` the solved network carries, besides the usual
+``*_opt`` columns (end-of-horizon capacity), the capacity solved in each
+planning horizon, clipped at zero: ``p_nom_opt_<year>`` on generators, storage
+units and links, ``s_nom_opt_<year>`` on lines and ``e_nom_opt_<year>`` on
+stores. ``plot_statistics`` reads them to report per-period capacity and capex.
 """
 
 import logging
@@ -297,6 +306,29 @@ def _restore_original_nominal(n: pypsa.Network) -> None:
             c.static[attr] = c.static[col]
 
 
+PERIOD_CAPACITY_ATTRS = {
+    "Generator": "p_nom",
+    "StorageUnit": "p_nom",
+    "Link": "p_nom",
+    "Line": "s_nom",
+    "Store": "e_nom",
+}
+
+
+def record_period_capacity(n: pypsa.Network, period: int) -> None:
+    """Keep the capacity solved for ``period`` in ``<attr>_opt_<period>`` columns, clipped at zero.
+
+    Under myopic foresight later solves overwrite ``<attr>_opt`` on the same rows
+    (economic and forced retirement), so the final ``<attr>_opt`` is the
+    end-of-horizon capacity.
+    """
+    for name, attr in PERIOD_CAPACITY_ATTRS.items():
+        c = n.components[name]
+        if c.static.empty or f"{attr}_opt" not in c.static:
+            continue
+        c.static[f"{attr}_opt_{period}"] = c.static[f"{attr}_opt"].clip(lower=0.0)
+
+
 def freeze_prior_periods(n: pypsa.Network, prior_period: int):
     renewable_carriers = set(n.config["electricity"].get("renewable_carriers", []))
     economic = n.config["electricity"].get("retirement", "technical") == "economic"
@@ -389,6 +421,7 @@ def solve_network(n, config, solving, opts="", **kwargs):
                     apply_forced_retirements(n, planning_horizon, config)
 
                 run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
+                record_period_capacity(n, planning_horizon)
 
                 logger.info(f"Preparing brownfield from {planning_horizon}")
                 freeze_prior_periods(n, planning_horizon)

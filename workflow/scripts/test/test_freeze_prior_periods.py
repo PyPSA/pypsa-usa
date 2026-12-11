@@ -12,7 +12,7 @@ import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
-from solve_network import freeze_prior_periods
+from solve_network import freeze_prior_periods, record_period_capacity
 
 
 @pytest.fixture
@@ -53,3 +53,21 @@ def test_freeze_clips_negative_solved_capacity(economic_network):
     assert gas.p_nom_max == 0
     assert gas.p_nom_extendable
     assert gas.p_nom_max >= gas.p_nom_min
+
+
+def test_record_period_capacity_writes_clipped_columns(economic_network):
+    n = economic_network
+    n.generators.loc["wind1", "p_nom_opt"] = -1e-5
+    n.generators.loc["wind2", "p_nom_opt"] = 12.5
+    n.lines["s_nom_opt"] = [-1e-5] + [7.0] * (len(n.lines) - 1)
+
+    record_period_capacity(n, 2030)
+
+    assert n.generators.at["wind1", "p_nom_opt_2030"] == 0.0
+    assert n.generators.at["wind2", "p_nom_opt_2030"] == 12.5
+    assert (n.storage_units["p_nom_opt_2030"] == n.storage_units["p_nom_opt"].clip(lower=0)).all()
+    assert n.lines["s_nom_opt_2030"].iloc[0] == 0.0
+    # the source columns are left as they were
+    assert n.generators.at["wind1", "p_nom_opt"] == -1e-5
+    # each component gets only its own attribute
+    assert "s_nom_opt_2030" not in n.generators
