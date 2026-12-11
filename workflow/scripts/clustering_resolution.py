@@ -19,6 +19,10 @@ the block documents the whole network.
 
 During one release the letters are still accepted: :data:`LEGACY_SUFFIX_RESOLUTION`
 translates each letter into a full block and a deprecation warning is logged.
+A lettered entry of ``scenario.clusters`` next to a block that differs from the
+default is rejected at parse time; a lettered target that is not in
+``scenario.clusters`` (requested by name, or by a rule such as ``docs_figures``)
+takes the block of its letter, whatever the configured block is.
 A plain integer means the configured block; the default block is what ``m``
 meant. ``all`` with the default block keeps every asset class at its native
 level (:data:`LEGACY_ALL_RESOLUTION`), as the no-op clustering did.
@@ -29,14 +33,16 @@ row, so ``new_build.thermal`` has one allowed value, ``cluster``. With
 generic-candidate follow-up); :func:`validate_clustering_resolution` warns.
 
 Imported at Snakemake parse time by ``workflow/rules/common.smk``, so it uses the
-standard library only.
+standard library only (and PyYAML, which Snakemake itself needs, for the stamp text).
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -62,10 +68,11 @@ __all__ = [
     "merge_block",
     "parse_clusters",
     "resolution_problems",
+    "resolution_text",
     "resolve_resolution",
+    "stamp_file",
     "thermal_base_messages",
     "validate_clustering_resolution",
-    "write_if_changed",
 ]
 
 LEVELS = ("base", "resource_region", "cluster")
@@ -173,9 +180,18 @@ _THERMAL_REGION_WARNING = (
     "row, so each cluster bus gets one thermal expansion copy per {{simpl}} region it contains; copies "
     "of one carrier on one bus with equal costs make the LP degenerate."
 )
+_SUFFIX_OVER_BLOCK = (
+    "The {{clusters}} suffix letter {letter!r} (wildcard {wc!r}) decides the resolution of this target; "
+    "the configured clustering.resolution block is not used for it."
+)
 _EXCLUDE_DEPRECATION = (
     "clustering.cluster_network.exclude_carriers is deprecated: {carriers} are translated into "
     "clustering.resolution.overrides at their native level. Write the overrides instead."
+)
+_EXCLUDE_STORAGE = (
+    "clustering.cluster_network.exclude_carriers is deprecated and does not apply to storage units: "
+    "{carriers} follow clustering.resolution.existing.storage. To keep a storage carrier per unit, "
+    "set clustering.resolution.overrides.<carrier>.existing: base."
 )
 
 
@@ -298,14 +314,31 @@ def merge_block(block: Mapping | None) -> dict:
     return merged
 
 
+def _exclude_split(exclude_carriers: Iterable[str]) -> tuple[list[str], list[str]]:
+    """``exclude_carriers`` split into (generator carriers, storage carriers), order kept.
+
+    Storage carriers are recognised by name (``battery``, ``PHS``,
+    ``<n>hr_battery_storage``, ``<n>hr_PHS``), the only ``StorageUnit`` carriers
+    the workflow creates, so every caller splits the list the same way.
+    """
+    exclude = list(exclude_carriers or ())
+    storage = [c for c in exclude if _is_storage_carrier(c, ())]
+    return [c for c in exclude if c not in storage], storage
+
+
 def _exclude_overrides(exclude_carriers: Iterable[str]) -> dict[str, dict[str, str]]:
     """``exclude_carriers`` entries as native-level overrides.
 
     A renewable carrier gets both axes at ``resource_region`` (its axes must be
-    equal); every other carrier gets ``existing: base``.
+    equal); every other generator carrier gets ``existing: base``. A storage
+    carrier gets no override: ``exclude_carriers`` chose which generator
+    carriers ``cluster_network`` merged, and storage units were merged per
+    cluster bus whether listed or not (except where clustering was skipped
+    altogether: the cluster count equal to the bus count and no generator
+    carrier left to merge).
     """
     overrides: dict[str, dict[str, str]] = {}
-    for carrier in exclude_carriers or ():
+    for carrier in _exclude_split(exclude_carriers)[0]:
         if carrier in PROFILE_CARRIERS:
             overrides[carrier] = {"existing": "resource_region", "new_build": "resource_region"}
         else:
@@ -316,25 +349,21 @@ def _exclude_overrides(exclude_carriers: Iterable[str]) -> dict[str, dict[str, s
 def resolve_resolution(cluster_wc, block: Mapping | None, exclude_carriers: Iterable[str] = ()) -> Resolution:
     """Resolve the wildcard, the configured block and ``exclude_carriers`` into a :class:`Resolution`.
 
-    A deprecated letter is translated by :data:`LEGACY_SUFFIX_RESOLUTION`; ``all``
+    A deprecated letter is translated by :data:`LEGACY_SUFFIX_RESOLUTION` and
+    replaces the configured block (:func:`validate_clustering_resolution` rejects
+    a lettered ``scenario.clusters`` entry next to a non-default block, so this
+    only happens for a lettered target outside ``scenario.clusters``); ``all``
     with the default block becomes :data:`LEGACY_ALL_RESOLUTION` (``source="all"``).
 
     Raises
     ------
     ValueError
-        On an unparseable wildcard, a deprecated letter together with a block
-        that differs from :data:`DEFAULT_RESOLUTION`, or a carrier that is both
-        in ``exclude_carriers`` and in ``overrides``.
+        On an unparseable wildcard, or a carrier that is both in
+        ``exclude_carriers`` and in ``overrides``.
     """
     _, letter = parse_clusters(cluster_wc)
     merged = merge_block(block)
     if letter:
-        if merged != DEFAULT_RESOLUTION:
-            raise ValueError(
-                f"scenario.clusters {cluster_wc!r} carries the deprecated suffix letter {letter!r} and "
-                "clustering.resolution differs from the default block: set either the suffix or "
-                "clustering.resolution, not both.",
-            )
         merged = copy.deepcopy(LEGACY_SUFFIX_RESOLUTION[letter])
         source = f"suffix:{letter}"
     elif str(cluster_wc) == "all" and merged == DEFAULT_RESOLUTION:
@@ -462,16 +491,28 @@ def _known_carriers(config: Mapping) -> tuple[set[str], list[str], set[str]]:
     return known, renewable, storage
 
 
-def deprecation_messages(resolution: Resolution, cluster_wc, exclude_carriers: Iterable[str] = ()) -> list[str]:
-    """Deprecation warnings that apply to one resolved wildcard (letter, ``exclude_carriers``)."""
+def deprecation_messages(
+    resolution: Resolution,
+    cluster_wc,
+    exclude_carriers: Iterable[str] = (),
+    block: Mapping | None = None,
+) -> list[str]:
+    """Deprecation warnings that apply to one resolved wildcard (letter, ``exclude_carriers``).
+
+    With the configured ``block``, a letter that replaced a non-default block says so.
+    """
     messages = []
     if resolution.source.startswith("suffix:"):
         letter = resolution.source.split(":", 1)[1]
-        block = {k: v for k, v in resolution.to_dict().items() if k != "source"}
-        messages.append(_SUFFIX_DEPRECATION.format(letter=letter, wc=str(cluster_wc), block=block))
-    exclude = list(exclude_carriers or ())
-    if exclude:
-        messages.append(_EXCLUDE_DEPRECATION.format(carriers=exclude))
+        translated = {k: v for k, v in resolution.to_dict().items() if k != "source"}
+        messages.append(_SUFFIX_DEPRECATION.format(letter=letter, wc=str(cluster_wc), block=translated))
+        if block and merge_block(block) != DEFAULT_RESOLUTION:
+            messages.append(_SUFFIX_OVER_BLOCK.format(letter=letter, wc=str(cluster_wc)))
+    generators, storage = _exclude_split(exclude_carriers)
+    if generators:
+        messages.append(_EXCLUDE_DEPRECATION.format(carriers=generators))
+    if storage:
+        messages.append(_EXCLUDE_STORAGE.format(carriers=storage))
     return messages
 
 
@@ -513,6 +554,10 @@ def validate_clustering_resolution(config: Mapping) -> None:
     Logs the deprecation warnings (suffix letters, ``exclude_carriers``) and the
     per-unit thermal expansion warning (:func:`thermal_base_messages`).
 
+    A lettered entry next to a block that differs from the default is a problem:
+    the config says two things. (A lettered target outside ``scenario.clusters``
+    is not checked here; :func:`resolve_resolution` gives it the letter's block.)
+
     Raises
     ------
     ValueError
@@ -529,6 +574,13 @@ def validate_clustering_resolution(config: Mapping) -> None:
     warnings: list[str] = []
     for entry in clusters or []:
         try:
+            _, letter = parse_clusters(entry)
+            if letter and merge_block(block) != DEFAULT_RESOLUTION:
+                raise ValueError(
+                    f"scenario.clusters {entry!r} carries the deprecated suffix letter {letter!r} and "
+                    "clustering.resolution differs from the default block: set either the suffix or "
+                    "clustering.resolution, not both.",
+                )
             resolution = resolve_resolution(entry, block, exclude)
         except ValueError as exc:
             problems.append(str(exc))
@@ -597,21 +649,48 @@ def check_network_resolution(meta: Mapping | None, expected: Resolution | Mappin
     return dict(stored)
 
 
-def write_if_changed(path: str | Path, text: str) -> bool:
-    """Write ``text`` to ``path`` unless the file already holds exactly that; True when written.
+def resolution_text(resolution: Resolution) -> str:
+    """The resolved block as the text of the stamp and of the record ``cluster_network`` writes."""
+    import yaml
 
-    Leaves the mtime of an unchanged file alone, so the stamp only triggers a
-    rebuild under ``--rerun-triggers mtime`` when the resolved block changed.
+    return yaml.safe_dump(resolution.to_dict(), sort_keys=True)
+
+
+def stamp_file(path: str | Path, text: str, record: str | Path) -> str:
+    """The file that stands for the resolved block among the inputs of ``cluster_network``.
+
+    ``record`` is the file ``cluster_network`` writes next to the clustered
+    network: the block that network was built with. ``path`` names the stamp;
+    the returned path has a hash of ``text`` before the extension, so every
+    block has a stamp file of its own.
+
+    - The network was built with this block (``record`` holds ``text``) and the
+      stamp of the block exists: the stamp is returned untouched. It is older
+      than the network, so nothing is due.
+    - Otherwise (never built, built with another block, or the stamp is gone):
+      the stamp of this block is written anew and returned. It is newer than
+      the network and is not the stamp the network was built from, so
+      ``cluster_network`` and what follows it are due, also under
+      ``--rerun-triggers mtime``. (Snakemake does not count a rewritten input
+      whose content is what the last build of the outputs read, so writing
+      the stamp of the built block again, e.g. after it was deleted, changes
+      nothing.)
+
+    This is called while the DAG is built, by every Snakemake invocation: dry
+    runs, ``--dag``, ``--report``, a run that the directory lock then refuses.
+    None of them can make a finished run stale, because none touches the record
+    or the stamp of the block the run was built with.
     """
-    path = Path(path)
-    if path.exists():
-        try:
-            if path.read_text() == text:
-                return False
-        except OSError:
-            pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    root, ext = os.path.splitext(str(path))
+    stamp = f"{root}.{hashlib.sha1(text.encode()).hexdigest()[:10]}{ext}"
+    try:
+        built_with = Path(record).read_text()
+    except OSError:
+        built_with = None
+    if built_with == text and os.path.exists(stamp):
+        return stamp
+    Path(stamp).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{stamp}.{os.getpid()}.tmp")  # two invocations may build the DAG at once
     tmp.write_text(text)
-    tmp.replace(path)
-    return True
+    tmp.replace(stamp)
+    return stamp

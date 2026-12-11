@@ -27,13 +27,15 @@ from constants import HOURS_PER_YEAR
 from snakemake.logging import logger
 from snakemake.utils import update_config
 from clustering_resolution import (
+    resolution_text,
     resolve_resolution,
+    stamp_file,
     validate_clustering_resolution,
-    write_if_changed,
 )
 
 # clustering.resolution (replaces the {clusters} suffix letters): every
-# scenario.clusters entry must resolve to a block whose cells are all allowed.
+# scenario.clusters entry must resolve to a block whose cells are all allowed,
+# and a lettered entry must not come with a non-default block.
 # Raises ValueError at parse time; logs the suffix-letter and exclude_carriers
 # deprecations and the per-unit thermal expansion warning.
 validate_clustering_resolution(config)
@@ -178,21 +180,33 @@ def memory(w):
 def clustering_resolution_stamp(wildcards):
     """Input function of cluster_network: the resolved clustering.resolution block as a file.
 
-    Written only when its content changes, so under ``--rerun-triggers mtime``
-    a changed block re-runs cluster_network and everything downstream, and an
-    unchanged one leaves the mtime alone. A dry run writes the stamp too.
+    cluster_network records the block it clustered with next to its network
+    (output ``resolution``). While that record holds the block resolved now,
+    the stamp of the block is left alone and the network is up to date; when it
+    does not (another block, or never built) the stamp is written anew, which
+    re-runs cluster_network and everything downstream even under
+    ``--rerun-triggers mtime``. Every block has its own stamp file, so a dry
+    run with another block cannot make a finished run stale (``stamp_file``).
     """
     block = config_provider("clustering", "resolution", default=None)(wildcards)
     exclude = config_provider(
         "clustering", "cluster_network", "exclude_carriers", default=[]
     )(wildcards)
     res = resolve_resolution(wildcards.clusters, block, exclude)
-    path = NETWORKS + f"clustering_resolution_c{wildcards.clusters}.yaml"
-    write_if_changed(path, yaml.safe_dump(res.to_dict(), sort_keys=True))
-    # Snakemake 7 caches directory listings (IOCache inventory): if the run's
+    network = NETWORKS + (
+        f"{wildcards.interconnect}/elec_s{wildcards.simpl}_c{wildcards.clusters}"
+    )
+    path = stamp_file(
+        network + ".resolution_stamp.yaml",
+        resolution_text(res),
+        record=network + ".resolution.yaml",
+    )
+    # Snakemake 7 caches directory listings and mtimes (IOCache): if the run's
     # resources/ folder was scanned, or found missing, before this function ran,
-    # the file just written would be reported as a missing input. Record it.
+    # the file just written would be reported as a missing input, and a stamp
+    # written anew could keep an older cached mtime. Record it.
     iocache = getattr(workflow, "iocache", None)
     if iocache is not None and iocache.active:
         iocache.exists_local[path] = True
+        iocache.mtime.pop(path, None)
     return path

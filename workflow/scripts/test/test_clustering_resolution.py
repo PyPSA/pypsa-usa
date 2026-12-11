@@ -7,8 +7,9 @@ plain integer (the ``m`` letter) meant before the block existed.
 import copy
 import logging
 import os
+import re
 import sys
-import time
+from pathlib import Path
 
 import pytest
 import yaml
@@ -23,15 +24,17 @@ from clustering_resolution import (
     Resolution,
     carrier_class,
     check_network_resolution,
+    deprecation_messages,
     keeps_resource_regions,
     legacy_suffix_of,
     merge_block,
     parse_clusters,
     resolution_problems,
+    resolution_text,
     resolve_resolution,
+    stamp_file,
     thermal_base_messages,
     validate_clustering_resolution,
-    write_if_changed,
 )
 
 pytestmark = pytest.mark.fast
@@ -193,11 +196,34 @@ def test_letter_with_a_full_default_block_is_accepted():
     assert res.source == "suffix:m"
 
 
-def test_letter_with_a_non_default_block_is_an_error():
-    with pytest.raises(ValueError, match="set either the suffix or"):
-        resolve_resolution("4m", {"existing": {"thermal": "base"}})
+def test_lettered_scenario_entry_with_a_non_default_block_is_an_error():
     with pytest.raises(ValueError, match="set either the suffix or"):
         validate_clustering_resolution(_config(["4m"], {"existing": {"thermal": "base"}}))
+    # also when another entry of the list is a plain integer
+    with pytest.raises(ValueError, match=r"scenario.clusters '4a'.*set either the suffix or"):
+        validate_clustering_resolution(_config(["4", "4a"], {"existing": {"thermal": "base"}}))
+
+
+@pytest.mark.parametrize("letter", sorted(LEGACY_SUFFIX_RESOLUTION))
+def test_lettered_target_outside_the_scenario_takes_the_block_of_its_letter(letter):
+    """``docs_figures`` asks for ``<N>m``, ``<N>c`` and ``<N>a`` while ``scenario.clusters`` holds the
+    plain integer and the config (the tutorial's) carries its own block: the letter decides.
+    """
+    block = {
+        "existing": {"thermal": "cluster", "renewable": "cluster", "hydro": "cluster", "storage": "cluster"},
+        "new_build": {"renewable": "cluster"},
+        "overrides": {"CCGT": {"existing": "base"}},
+    }
+    validate_clustering_resolution(_config(["4"], block))  # the config itself is consistent
+    res = resolve_resolution(f"4{letter}", block)
+    assert res.source == f"suffix:{letter}"
+    assert res == resolve_resolution(f"4{letter}", None)
+    assert res.overrides == {}
+    messages = deprecation_messages(res, f"4{letter}", (), block)
+    assert any("configured clustering.resolution block is not used" in m for m in messages)
+    # no such note when the configured block is the default
+    assert len(deprecation_messages(res, f"4{letter}", (), None)) == 1
+    assert len(deprecation_messages(res, f"4{letter}", (), copy.deepcopy(DEFAULT_RESOLUTION))) == 1
 
 
 def test_legacy_suffix_of_returns_none_for_a_block_no_letter_stands_for():
@@ -285,17 +311,39 @@ def test_renewable_override_must_set_equal_axes():
 
 
 def test_exclude_carriers_become_native_level_overrides(caplog):
-    res = resolve_resolution("4m", None, ["CCGT", "solar", "battery"])
+    res = resolve_resolution("4m", None, ["CCGT", "solar"])
     assert res.overrides == {
         "CCGT": {"existing": "base"},
         "solar": {"existing": "resource_region", "new_build": "resource_region"},
-        "battery": {"existing": "base"},
     }
     assert res.existing_level("CCGT", "thermal") == "base"
     assert res.existing_level("OCGT", "thermal") == "cluster"
     with caplog.at_level(logging.WARNING, logger="clustering_resolution"):
         validate_clustering_resolution(_config(["4m"], exclude=["CCGT"]))
     assert any("exclude_carriers is deprecated" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("carrier", ["battery", "PHS", "4hr_battery_storage", "10hr_PHS"])
+def test_excluded_storage_carrier_stays_merged(carrier, caplog):
+    """``exclude_carriers`` chose which generator carriers were merged; storage units were merged
+    per cluster bus whether listed or not, so a listed storage carrier gets no override.
+    """
+    res = resolve_resolution("4", None, ["CCGT", carrier])
+    assert res.overrides == {"CCGT": {"existing": "base"}}
+    assert res.existing_level(carrier, "storage") == "cluster"
+    assert resolve_resolution("4", None, [carrier]) == resolve_resolution("4", None)
+    # under every letter and under "all" too: the listed carrier follows existing.storage
+    for wc in ("4m", "4s", "4c", "4a", "all"):
+        assert resolve_resolution(wc, None, [carrier]) == resolve_resolution(wc, None)
+
+    messages = deprecation_messages(res, "4", ["CCGT", carrier])
+    assert len(messages) == 2
+    assert "['CCGT'] are translated" in messages[0]
+    assert "does not apply to storage units" in messages[1] and repr(carrier) in messages[1]
+    assert carrier not in messages[0]
+    with caplog.at_level(logging.WARNING, logger="clustering_resolution"):
+        validate_clustering_resolution(_config(["4"], exclude=[carrier]))
+    assert [r.message for r in caplog.records] == [messages[1]]
 
 
 def test_exclude_and_override_of_one_carrier_is_an_error():
@@ -449,12 +497,101 @@ def test_resolution_is_frozen():
 # --------------------------------------------------------------------------- stamp helper
 
 
-def test_write_if_changed(tmp_path):
-    path = tmp_path / "sub" / "clustering_resolution_c4.yaml"
-    assert write_if_changed(path, "a: 1\n") is True
-    mtime = path.stat().st_mtime_ns
-    time.sleep(0.01)
-    assert write_if_changed(path, "a: 1\n") is False
-    assert path.stat().st_mtime_ns == mtime
-    assert write_if_changed(path, "a: 2\n") is True
-    assert path.read_text() == "a: 2\n"
+def _stamp(tmp_path, text, record="elec_s75_c4.resolution.yaml"):
+    return stamp_file(tmp_path / "networks" / "elec_s75_c4.resolution_stamp.yaml", text, tmp_path / "networks" / record)
+
+
+def _state(path):
+    path = Path(path)
+    return path.read_text(), path.stat().st_mtime_ns
+
+
+def _age(path):
+    """Give ``path`` an old mtime, as the stamp of a network built a while ago has."""
+    os.utime(path, ns=(10**18, 10**18))
+
+
+def test_resolution_text_is_the_sorted_block():
+    res = resolve_resolution("4", None)
+    assert yaml.safe_load(resolution_text(res)) == res.to_dict()
+    assert resolution_text(res) == resolution_text(resolve_resolution("4m", None)).replace("suffix:m", "config")
+    assert resolution_text(res) != resolution_text(resolve_resolution("4", {"existing": {"thermal": "base"}}))
+
+
+def test_stamp_file_has_one_file_per_block(tmp_path):
+    a, b = _stamp(tmp_path, "a: 1\n"), _stamp(tmp_path, "a: 2\n")
+    assert a != b and Path(a).read_text() == "a: 1\n" and Path(b).read_text() == "a: 2\n"
+    assert re.fullmatch(r".*/networks/elec_s75_c4\.resolution_stamp\.[0-9a-f]{10}\.yaml", a)
+    assert _stamp(tmp_path, "a: 1\n") == a  # the name depends on the text only
+
+
+def test_stamp_file_is_written_anew_until_the_network_is_built_with_the_block(tmp_path):
+    """No record (the network was never built): every call rewrites the stamp, so it is newer
+    than anything on disk and cluster_network is due.
+    """
+    stamp = _stamp(tmp_path, "a: 1\n")
+    _age(stamp)
+    assert _stamp(tmp_path, "a: 1\n") == stamp
+    assert Path(stamp).stat().st_mtime_ns > 10**18
+
+
+def test_stamp_file_is_left_alone_once_the_network_is_built_with_the_block(tmp_path):
+    record = tmp_path / "networks" / "elec_s75_c4.resolution.yaml"
+    stamp = _stamp(tmp_path, "a: 1\n")
+    record.write_text("a: 1\n")  # what cluster_network writes next to its network
+    _age(stamp)
+    before = _state(stamp)
+    assert _stamp(tmp_path, "a: 1\n") == stamp
+    assert _state(stamp) == before
+
+
+def test_another_block_cannot_make_the_built_network_stale(tmp_path):
+    """A dry run with block B after a run with block A: B's stamp is new (the plan re-runs
+    cluster_network), A's stamp and the record are untouched, and A is up to date afterwards.
+    """
+    record = tmp_path / "networks" / "elec_s75_c4.resolution.yaml"
+    stamp_a = _stamp(tmp_path, "a: 1\n")
+    record.write_text("a: 1\n")
+    _age(stamp_a)
+    _age(record)
+    before = _state(stamp_a), _state(record)
+
+    stamp_b = _stamp(tmp_path, "a: 2\n")
+    assert stamp_b != stamp_a and Path(stamp_b).stat().st_mtime_ns > 10**18
+    _age(stamp_b)
+    assert _stamp(tmp_path, "a: 2\n") == stamp_b
+    assert Path(stamp_b).stat().st_mtime_ns > 10**18  # anew on every call, while A is what is built
+    assert (_state(stamp_a), _state(record)) == before
+
+    assert _stamp(tmp_path, "a: 1\n") == stamp_a
+    assert (_state(stamp_a), _state(record)) == before
+
+
+def test_going_back_to_a_block_after_building_another_is_due(tmp_path):
+    """Run A, run B, then A again: A's stamp exists and is old, but the network holds B."""
+    record = tmp_path / "networks" / "elec_s75_c4.resolution.yaml"
+    stamp_a = _stamp(tmp_path, "a: 1\n")
+    record.write_text("a: 1\n")
+    stamp_b = _stamp(tmp_path, "a: 2\n")
+    record.write_text("a: 2\n")  # cluster_network ran with B
+    _age(stamp_a)
+    _age(stamp_b)
+    assert _stamp(tmp_path, "a: 2\n") == stamp_b and Path(stamp_b).stat().st_mtime_ns == 10**18
+    assert _stamp(tmp_path, "a: 1\n") == stamp_a and Path(stamp_a).stat().st_mtime_ns > 10**18
+
+
+def test_a_missing_stamp_is_written_even_when_the_record_matches(tmp_path):
+    record = tmp_path / "networks" / "elec_s75_c4.resolution.yaml"
+    stamp = _stamp(tmp_path, "a: 1\n")
+    record.write_text("a: 1\n")
+    Path(stamp).unlink()
+    assert _stamp(tmp_path, "a: 1\n") == stamp and Path(stamp).read_text() == "a: 1\n"
+
+
+def test_stamp_file_keeps_a_relative_path_as_written(tmp_path, monkeypatch):
+    """Snakemake matches inputs by string: the path comes back as it was given, plus the hash."""
+    monkeypatch.chdir(tmp_path)
+    given = "resources/run/networks/western/elec_s75_c4a.resolution_stamp.yaml"
+    stamp = stamp_file(given, "x\n", "resources/run/networks/western/elec_s75_c4a.resolution.yaml")
+    assert re.fullmatch(r"resources/run/networks/western/elec_s75_c4a\.resolution_stamp\.[0-9a-f]{10}\.yaml", stamp)
+    assert not list(Path("resources/run/networks/western").glob("*.tmp"))

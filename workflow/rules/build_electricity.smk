@@ -1302,6 +1302,7 @@ rule cluster_network:
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
     output:
         network=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.nc",
+        resolution=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.resolution.yaml",
         regions_onshore=GEOSPATIAL
         + "{interconnect}/regions_onshore_s{simpl}_{clusters}.geojson",
         regions_offshore=GEOSPATIAL
@@ -1340,6 +1341,10 @@ rule add_extra_components:
             if hour.isdigit()
         },
         network=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.nc",
+        # not read: asked for so that a network without the record of its
+        # clustering.resolution block (built before the record existed) is rebuilt
+        resolution_record=NETWORKS
+        + "{interconnect}/elec_s{simpl}_c{clusters}.resolution.yaml",
         tech_costs=lambda wildcards: expand(
             COSTS + "costs_{year}.csv",
             year=config["scenario"]["planning_horizons"],

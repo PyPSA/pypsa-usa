@@ -34,15 +34,21 @@
     cluster bus, renewables per `{simpl}` region, hydro per `{simpl}` bus. `all` still keeps every
     row.
   - **The letters `m`/`s`/`c`/`a` are deprecated** for one release: each is translated into
-    a fixed block, with a warning. A letter together with a non-default block is an error.
-    `clustering: cluster_network: exclude_carriers` is deprecated the same way (each carrier
-    becomes an override at its native level). One edge case changed: `Na` with `N` equal to
-    the number of `{simpl}` buses now merges storage per bus, like every other `a`.
+    a fixed block, with a warning. A lettered `scenario: clusters` entry together with a
+    non-default block is an error; a lettered network outside `scenario: clusters` (as
+    `docs_figures` builds) takes the block of its letter.
+    `clustering: cluster_network: exclude_carriers` is deprecated the same way (each generator
+    carrier becomes an override at its native level; a storage carrier listed there follows
+    `existing.storage`, as storage always did). One edge case changed: with `N` equal to the
+    number of `{simpl}` buses and no generator carrier left to merge (`Na`, for one), storage
+    is now merged per bus, where clustering used to be skipped.
   - New thermal capacity is still a copy of each existing extendable thermal row, so with
     `existing.thermal: base` the copies are per unit; a warning says so.
   - `cluster_network` writes the resolved block into `n.meta["clustering_resolution"]` and
-    reads a stamp file `resources/<run>/clustering_resolution_c{clusters}.yaml`, so a changed
-    block rebuilds the clustered network even under `--rerun-triggers mtime`;
+    records it next to the network (`elec_s{simpl}_c{clusters}.resolution.yaml`); a stamp file
+    per block among its inputs makes a changed block rebuild the clustered network even under
+    `--rerun-triggers mtime`, while a dry run with another block leaves a finished run up to
+    date;
     `add_extra_components` refuses a network clustered under another block. The first run
     after this change rebuilds `cluster_network` once in every existing run directory.
   - Generators and storage units carry three new string columns, `resource_region`,

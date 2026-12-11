@@ -65,11 +65,13 @@ is one generator, coloured by whether its carrier is conventional or renewable/o
 sized by `p_nom`. An aggregated carrier has one generator per cluster bus and is drawn
 there; a carrier that was not aggregated keeps one generator per `{simpl}` resource zone
 (its `land_region`) and is drawn at that zone, even though it is electrically attached to
-the cluster bus. The panels are the plain integer (the default `clustering.resolution`
-block) and the blocks of the deprecated letters `m`, `c` and `a`; the first two are the
-same block. With it the renewables stay spread over their 74 `{simpl}` zones while the
-conventional plants collapse; `c` is the mirror image; `a` keeps every generator below the
-cluster bus. Regenerate with `snakemake docs_figures`.
+the cluster bus. The panels are the plain integer, which takes the
+`clustering.resolution` block of the config (the tutorial's merges every asset class per
+cluster bus), and the blocks of the deprecated letters `m`, `c` and `a`, which
+`docs_figures` builds whatever the configured block is. `m` is the default block: the
+renewables stay spread over their 74 `{simpl}` zones while the conventional plants
+collapse; `c` is the mirror image; `a` keeps every generator below the cluster bus.
+Regenerate with `snakemake docs_figures`.
 :::
 
 :::{figure} _static/generated/simpl_resolutions.png

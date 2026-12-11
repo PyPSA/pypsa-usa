@@ -28,6 +28,7 @@ from clustering_resolution import (
     carrier_class,
     deprecation_messages,
     parse_clusters,
+    resolution_text,
     resolve_resolution,
 )
 from constants import (
@@ -1341,7 +1342,7 @@ if __name__ == "__main__":
     # clustering.resolution block, or the block a deprecated suffix letter stands for.
     cluster_wc = snakemake.wildcards.get("clusters", None) or snakemake.wildcards.get("clusters_hires", None)
     resolution = resolve_resolution(cluster_wc, params.resolution, exclude_carriers)
-    for message in deprecation_messages(resolution, cluster_wc, exclude_carriers):
+    for message in deprecation_messages(resolution, cluster_wc, exclude_carriers, params.resolution):
         logger.warning(message)
     n_clusters, _ = parse_clusters(cluster_wc)
     if n_clusters is None:  # "all"
@@ -1620,6 +1621,9 @@ if __name__ == "__main__":
 
     log_network_schema(clustering.n, stage="exit", baseline=schema_entry)
     clustering.n.export_to_netcdf(snakemake.output.network)
+    # The record the stamp input of this rule is compared with (common.smk).
+    with open(snakemake.output.resolution, "w") as record:
+        record.write(resolution_text(resolution))
 
     for attr in (
         "busmap",

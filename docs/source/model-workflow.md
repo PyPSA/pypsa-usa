@@ -109,10 +109,11 @@ non-netCDF metadata used downstream.
 
 `cluster_network` reduces the network to its final `{clusters}` resolution (kmeans or
 modularity); `clustering.resolution` decides which assets keep their own rows below the
-cluster bus (see {doc}`config-spatial` and {ref}`clustering-resolution`). It reads a stamp
-of the resolved block, `resources/<run>/clustering_resolution_c{clusters}.yaml`, rewritten
-only when the block changes, so a changed block rebuilds the clustered network even under
-`--rerun-triggers mtime`, and stores the block in `n.meta["clustering_resolution"]`;
+cluster bus (see {doc}`config-spatial` and {ref}`clustering-resolution`). It stores the
+block in `n.meta["clustering_resolution"]` and in `elec_s{simpl}_c{clusters}.resolution.yaml`
+next to the network, and reads a stamp file of the resolved block that is written anew
+whenever the two differ, so a changed block rebuilds the clustered network even under
+`--rerun-triggers mtime`;
 `add_extra_components` refuses a network clustered under a different block.
 `add_extra_components` adds extendable storage (battery durations, pumped hydro) and
 other investment options.

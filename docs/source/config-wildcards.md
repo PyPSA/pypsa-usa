@@ -139,18 +139,24 @@ classes per bus.
 `cluster_network` stores the resolved block in the network's `meta["clustering_resolution"]`,
 and `add_extra_components` refuses a network clustered under a different block. A changed
 block re-runs `cluster_network` (and everything downstream) even under
-`--rerun-triggers mtime`: the rule reads
-`resources/<run>/clustering_resolution_c{clusters}.yaml`, which is rewritten only when the
-resolved block changes. A dry run writes it too, and with `run.shared_resources: true` two
-runs with different blocks rebuild each other's clustered networks.
+`--rerun-triggers mtime`. The rule writes the block it clustered with next to its network
+(`elec_s{simpl}_c{clusters}.resolution.yaml`) and reads a stamp file of the resolved block
+(`elec_s{simpl}_c{clusters}.resolution_stamp.<hash>.yaml`, one per block). The stamp is written
+anew, which makes the rule due, whenever the recorded block is not the resolved one. A dry run
+with another block therefore lists the re-run and writes only that block's stamp: the finished
+run stays up to date. With `run.shared_resources: true` two runs with different blocks rebuild
+each other's clustered networks.
 
 (clusters-letters)=
 ### Deprecated: suffix letters
 
 For one release `{clusters}` still accepts `<int>` followed by `m`, `s`, `c` or `a`. The letter
-is translated into the block below and a deprecation warning is logged. A letter together with a
-`clustering.resolution` block that differs from the default is an error ("set either the suffix
-or `clustering.resolution`").
+is translated into the block below and a deprecation warning is logged. A lettered entry of
+`scenario: clusters` together with a `clustering.resolution` block that differs from the default
+is an error ("set either the suffix or `clustering.resolution`"). A lettered network that is not
+in `scenario: clusters` (a target named on the command line, or the `<N>m`, `<N>c` and `<N>a`
+networks that `docs_figures` builds) takes the block of its letter, whatever the configured
+block is; the warning says so.
 
 | letter | existing thermal / renewable / hydro / storage | new_build thermal / renewable / storage |
 |---|---|---|
@@ -160,11 +166,16 @@ or `clustering.resolution`").
 | `a` | base / resource_region / base / cluster | cluster / resource_region / cluster |
 
 Storage is merged per cluster bus under every letter, as it always was. One edge case moved:
-`Na` with `N` equal to the number of `{simpl}` buses used to skip clustering and keep every
-storage unit; it now merges storage per bus like every other `Na`.
+with `N` equal to the number of `{simpl}` buses and no generator carrier left to merge (`Na`, or
+every merged carrier listed in `exclude_carriers`), clustering used to be skipped and every
+storage unit kept; storage is now merged per bus there too.
 
-`clustering: cluster_network: exclude_carriers` is deprecated too: each listed carrier becomes
-an override at its native level (a carrier both listed there and in `overrides` is an error).
+`clustering: cluster_network: exclude_carriers` is deprecated too: each listed generator carrier
+becomes an override at its native level (a carrier both listed there and in `overrides` is an
+error). A listed storage carrier (`battery`, `PHS`, `<n>hr_battery_storage`, `<n>hr_PHS`) gets no
+override: the list chose which generator carriers were merged, and storage units follow
+`existing.storage` whether listed or not. To keep a storage carrier per unit, write
+`overrides: {battery: {existing: base}}`.
 
 (ll)=
 ## The `{ll}` wildcard
