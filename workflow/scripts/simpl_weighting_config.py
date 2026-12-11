@@ -48,6 +48,7 @@ __all__ = [
     "nrel_artifact_name",
     "resource_carriers",
     "resource_cf_year",
+    "resource_input_tag",
     "resource_weighting_enabled",
     "resource_weighting_settings",
     "substation_resource_paths",
@@ -170,6 +171,27 @@ def nrel_artifact_name(kind: str, technology: str, config: Mapping) -> str | Non
     cec = "_cec" if config.get("apply_cec_basescreen") and technology in ("onwind", "solar") else ""
     boem = "_boem" if config.get("apply_boem_osw") and technology.startswith("offwind") else ""
     return f"{kind}_{technology}_{access}{cec}{boem}"
+
+
+def resource_input_tag(config: Mapping) -> str:
+    """Name tag of the ``build_substation_resource_potential`` outputs: every CF input in it.
+
+    ``{scenario}{year}`` of :func:`resource_cf_year`, the GODEEEP wind hub
+    height when a clustering carrier is wind (``_125m``), and the NREL
+    land-access variant of the artifacts (``_reference``, plus ``_cec`` /
+    ``_boem`` when an overlay applies to a clustering carrier), e.g.
+    ``historical2013_125m_reference``. A changed CF input then gives a new file
+    name, so ``--forcerun cluster_resources`` never reuses a stale file under
+    ``--rerun-triggers mtime``.
+    """
+    scenario, year = resource_cf_year(config)
+    carriers = resource_carriers(config)
+    heights = sorted({godeeep_tech_spec(c, config).wind_height for c in carriers} - {""})
+    names = [nrel_artifact_name("avail", c, config) or "" for c in carriers]
+    access = str(config.get("renewable_land_access") or "none")
+    cec = "_cec" if any(n.endswith("_cec") for n in names) else ""
+    boem = "_boem" if any(n.endswith("_boem") for n in names) else ""
+    return f"{scenario}{year}{''.join(heights)}_{access}{cec}{boem}"
 
 
 def substation_resource_paths(config: Mapping, data_dir: str = "data/") -> dict[str, str]:

@@ -1214,11 +1214,11 @@ if "EGS" in config["electricity"]["extendable_carriers"]["Generator"]:
 
 
 # Resource-quality simpl clustering (weighting_strategy: resource). Outputs carry
-# the CF file's scenario and year, the CF resolution and the connectivity in
-# their names (RW_* in common.smk), so a change to any of them never reuses a
-# stale file.
+# the CF inputs (scenario, year, wind hub height, NREL land-access variant), the
+# CF resolution and the connectivity in their names (RW_* in common.smk), so a
+# change to any of them never reuses a stale file.
 SUBRES = GEOSPATIAL + "{interconnect}/substation_resource/"
-SUBRES_TAG = f"{RW_SCENARIO}{RW_YEAR}"
+SUBRES_TAG = RW_TAG
 SUBRES_OUTPUTS = {
     "table": SUBRES + f"{SUBRES_TAG}_table.csv",
     "cf": SUBRES + f"{SUBRES_TAG}_cf_{RW_RESOLUTION}.nc",

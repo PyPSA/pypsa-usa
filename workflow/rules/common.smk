@@ -26,6 +26,7 @@ from snakemake.logging import logger
 from snakemake.utils import update_config
 from simpl_weighting_config import (
     resource_cf_year,
+    resource_input_tag,
     resource_weighting_enabled,
     resource_weighting_settings,
     validate_simpl_resource_weighting,
@@ -35,12 +36,14 @@ from simpl_weighting_config import (
 # resource). A no-op for every other strategy; otherwise raises one ValueError
 # naming each problem (carriers the resource path cannot serve, a pinned base
 # weather year no registry source holds, ...). The RW_* values go into the
-# build_substation_resource_potential output names, so a changed CF file,
-# resolution or connectivity never reuses a stale file under --rerun-triggers mtime.
+# build_substation_resource_potential output names, so a changed CF file (scenario,
+# year, wind hub height, NREL land-access variant), resolution or connectivity never
+# reuses a stale file under --rerun-triggers mtime.
 validate_simpl_resource_weighting(config)
 SIMPL_RESOURCE = resource_weighting_enabled(config)
 _RW = resource_weighting_settings(config)
 RW_SCENARIO, RW_YEAR = resource_cf_year(config) if SIMPL_RESOURCE else ("none", 0)
+RW_TAG = resource_input_tag(config) if SIMPL_RESOURCE else "none"
 RW_RESOLUTION = str(_RW["cf_resolution"])
 RW_CONNECTIVITY = str(_RW["connectivity"])
 

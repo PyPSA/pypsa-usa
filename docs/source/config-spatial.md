@@ -178,8 +178,9 @@ Changing these settings on a run that already has its `elec_s{simpl}.nc`: with S
 default rerun triggers, `weighting_strategy`, every `resource_weighting` key and the
 clustering carriers are rule params, so a change reruns `build_substation_resource_potential`
 or `cluster_resources` as needed. With `--rerun-triggers mtime` nothing is rebuilt
-("Nothing to be done"), even when a new scenario, year, resolution or connectivity gives the
-resource files a new name. Rebuild with `--forcerun cluster_resources` (it writes
+("Nothing to be done"), even when a new capacity-factor input (scenario, year,
+`godeeep_wind_height`, `renewable_land_access`, `apply_cec_basescreen`, `apply_boem_osw`),
+resolution or connectivity gives the resource files a new name. Rebuild with `--forcerun cluster_resources` (it writes
 `elec_s{simpl}.nc`, the `{simpl}` regions and `busmap_s{simpl}.csv`); after changing
 `polygon_buffer_m` or `electricity: renewable_carriers`, use
 `--forcerun build_substation_resource_potential` instead, which also reruns `cluster_resources`.
