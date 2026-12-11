@@ -814,11 +814,23 @@ solver as it is. The shipped blocks, and what a benchmark on a US-wide electrici
 | `gurobi-pdhg` | Gurobi PDHG (first order) on CPU | opt-in; faster than barrier only at mid size (5 M rows), slower or not converging at other sizes |
 | `gurobi-pdhg-gpu` | Gurobi PDHG on one NVIDIA GPU | large LPs when a GPU is available: 48 min against 3 h 45 min for barrier on a 41 M-row LP |
 | `highs-default` | HiGHS HiPO (parallel interior point) with crossover | the default without a commercial licence |
-| `highs-ipx` | HiGHS IPX with crossover, the default before HiPO | environments without `highspy-extras`; single-threaded, and it did not finish a 5 M-row LP in 2 h |
-| `highs-pdlp`, `highs-hipdlp` | HiGHS first-order solvers | experimental; neither finished a model larger than the tutorial |
+| `highs-ipx` | HiGHS IPX with crossover, the default before HiPO | environments without `highspy-extras`; single-threaded (`threads: 1`), and it did not finish a 5 M-row LP in 2 h |
+| `highs-pdlp`, `highs-hipdlp` | HiGHS first-order solvers | experimental; neither converged on any benchmark model, the tutorial included |
 
+- **Change `name` and `options` together.** The block is passed to the solver named in
+  `solving: solver: name`, so switching solver means setting both, for example
+  `solving: {solver: {name: highs, options: highs-default}}`. Setting only `name: highs`
+  leaves `options: gurobi-default` selected: HiGHS does not know Gurobi's option names,
+  skips them with a warning in the solver log and solves with its own defaults. The
+  configuration check refuses a block whose name starts with another solver's name.
 - **HiPO needs `highspy-extras`.** It is installed with the environment
   (`highspy[extras]`). Selecting `highs-default` without it fails in HiGHS; use `highs-ipx`.
+  On Linux systems older than glibc 2.24 (RHEL or CentOS 7, for example) there is no
+  prebuilt `highspy` 1.16 wheel and both packages are built from source; see
+  {ref}`install_highs_source` for what that build needs.
+- **`threads` is capped at the job's cores.** The block's `threads` sets how many cores the
+  solve rule asks Snakemake for. When Snakemake gives the rule fewer (a smaller
+  `--cores`/`-j`), `solve_network` lowers the solver's `threads` to match and logs it.
 - **PDHG gives a looser solution than barrier.** At the shipped tolerances (1e-4) the
   objective was within 2e-4 of the barrier objective and a few hundred MW of capacity moved
   between near-equivalent options. It applies to LPs only (no unit commitment with integer

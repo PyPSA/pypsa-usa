@@ -64,6 +64,12 @@ any work on the cluster.
    python -c "import pypsa, snakemake"
    ```
 
+   On a cluster whose nodes run glibc older than 2.24 (RHEL or CentOS 7; check with
+   `ldd --version`), `uv sync` builds `highspy` and `highspy-extras` from source. That
+   needs a C/C++ compiler, CMake 3.15 or newer, and network access to GitHub from the
+   compute node; put the compiler and CMake modules in `PYPSAUSA_MODULES`
+   ({ref}`install_highs_source`).
+
    The environment is the repository's `.venv` unless you export `PYPSAUSA_VENV`.
    Give each git worktree its own `PYPSAUSA_VENV`, outside the checkout, and
    export it before every `source workflow/slurm_env.sh`.
