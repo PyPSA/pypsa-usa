@@ -312,3 +312,7 @@ slurm-*.err
 !workflow/repo_data/**
 !workflow/geodata_repo/**
 !natura.tiff
+
+# Claude Code: per-user and runtime files (the skills under .claude/skills/ are tracked)
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
