@@ -66,6 +66,10 @@ bash run_slurm.sh --configfile config/config.my_scenario.yaml
 Put a target, if you give one, *before* `--configfile`: `--configfile` takes several values and
 would otherwise read the target as another config file.
 
+This is one of three ways to run on a cluster. {ref}`slurm` describes the other two (an
+interactive allocation, and one job that runs the whole workflow), how to choose between them,
+the site profile that holds your cluster's settings, and how to size and read a job.
+
 ### 1. Tell Slurm about your site, once
 
 The scripts carry no site settings. Set Slurm's own `SBATCH_*` environment variables, which `sbatch`
@@ -86,7 +90,8 @@ for mail, so `workflow/slurm_submit.sh` reads these two and passes them as `--ma
 `--mail-type`. They therefore apply to the rule jobs only, not to an `sbatch` you run yourself.
 
 Load any modules your site needs (a Gurobi license, a newer `git`) before starting the driver: the
-rule jobs inherit its environment.
+rule jobs inherit its environment. `source workflow/slurm_env.sh` does this from your site profile
+({ref}`slurm`).
 
 Paths that belong to the cluster go in `workflow/config/config.site.yaml`, which is not tracked
 and so has to be created in every checkout (clone or git worktree). The one such path today is the
