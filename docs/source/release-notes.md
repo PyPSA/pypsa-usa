@@ -33,6 +33,19 @@
   the constraint and generator names under the index name `name` that PyPSA 1.x uses.
   A carrier without a `tech_colors` entry is drawn in grey instead of failing the chart,
   and `unspecified_imports` and `load` (load shedding) have a colour and a nice name.
+### Correctness fixes
+
+- **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
+  the link index, which is not a string index when the network has no links, so every solve of
+  such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
+  solver.
+- **A myopic run with custom global constraints solves past its first period.**
+  With `assign_all_duals` (the default), pypsa keeps the dual of each custom
+  `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
+  targets, RPS and CES, `ERM` reserve margins) in a global constraint whose bus
+  is None, and the next period's solve stopped on a `ConsistencyError` naming
+  them. `solve_network` now gives those rows an empty bus after each period;
+  their shadow prices are kept.
 
 ## v1.1.0 (2026-12-05)
 
