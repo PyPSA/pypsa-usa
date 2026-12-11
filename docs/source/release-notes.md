@@ -28,6 +28,13 @@
   the link index, which is not a string index when the network has no links, so every solve of
   such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
   solver.
+- **A myopic run with custom global constraints solves past its first period.**
+  With `assign_all_duals` (the default), pypsa keeps the dual of each custom
+  `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
+  targets, RPS and CES, `ERM` reserve margins) in a global constraint whose bus
+  is None, and the next period's solve stopped on a `ConsistencyError` naming
+  them. `solve_network` now gives those rows an empty bus after each period;
+  their shadow prices are kept.
 
 ## v1.1.0 (2026-12-05)
 
