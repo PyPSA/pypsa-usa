@@ -1,4 +1,4 @@
-"""VOM fallback and the thermal marginal-cost assert of build_powerplants (D7, HF-37 item 2).
+"""VOM fallback and the thermal marginal-cost assert of build_powerplants.
 
 Six toy plant rows; no PUDL/ADS input.
 """

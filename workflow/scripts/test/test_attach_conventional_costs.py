@@ -1,4 +1,4 @@
-"""Marginal-cost fallback and reporting columns of the existing fleet (D7, HF-37 items 2-3).
+"""Marginal-cost fallback and reporting columns of the existing fleet.
 
 Two CCGT plants on one bus, plus remote firm contracts; toy cost table.
 """

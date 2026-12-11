@@ -771,11 +771,15 @@ def candidate_operating_parameters(
         "ramp_limit_up": ramp,
         "ramp_limit_down": ramp,
         "committable": bool(unit_commitment),
-        "up_time_before": 0,
         "unit_size_mw": size,
     }
     if unit_commitment:
+        # As for existing units in add_electricity: a committable unit starts with no
+        # prior commitment. A non-committable one keeps PyPSA's default
+        # up_time_before = 1, without which its ramp limit would pin its first
+        # snapshot to zero output.
         params.update(
+            up_time_before=0,
             min_up_time=bounds["up_h"][2],
             min_down_time=bounds["down_h"][2],
             start_up_cost=bounds["start_usd_mw"][2] * size,
@@ -787,14 +791,20 @@ def candidate_operating_parameters(
 
 
 def _fleet_mean_p_max_pu(n: pypsa.Network, carrier: str) -> float:
-    """Mean ``p_max_pu`` over all snapshots of the in-footprint existing units of ``carrier``, else 1."""
+    """Capacity-weighted mean ``p_max_pu`` of the in-footprint existing units of ``carrier``, else 1.
+
+    The time mean of each unit is weighted by its ``p_nom``, so the value does not
+    depend on whether the existing units are kept per unit or merged (clustering
+    averages ``p_max_pu`` with the same weights).
+    """
     gens = n.generators
     level = gens["region_level"] if "region_level" in gens else pd.Series("", index=gens.index)
     existing = gens.index[(gens.carrier == carrier) & (gens.p_nom > 0) & (level != LEVEL_EXTERNAL)]
     if existing.empty:
         return 1.0
-    p_max_pu = n.get_switchable_as_dense("Generator", "p_max_pu", inds=existing)
-    value = float(p_max_pu.mean().mean())
+    p_max_pu = n.get_switchable_as_dense("Generator", "p_max_pu", inds=existing).mean()
+    weights = gens.loc[existing, "p_nom"].astype(float)
+    value = float((p_max_pu * weights).sum() / weights.sum())
     return value if np.isfinite(value) else 1.0
 
 
@@ -846,8 +856,8 @@ def attach_thermal_candidates(
     ``regional_cost.build_bus_multipliers``; ``None`` keeps the uniform value),
     marginal cost, efficiency and technical lifetime, and the reporting columns
     ``vom_cost`` ($/MWh), ``heat_rate`` (MMBtu/MWh) and ``fuel_cost`` ($/MMBtu).
-    ``p_max_pu`` is the fleet mean of the carrier's existing in-footprint units,
-    else 1; the UC parameters come from :func:`candidate_operating_parameters`.
+    ``p_max_pu`` is the capacity-weighted mean of the carrier's existing in-footprint
+    units, else 1; the UC parameters come from :func:`candidate_operating_parameters`.
     Carriers whose ``min_years`` entry is later than ``investment_year`` are skipped.
 
     With ``dynamic_fuel_price`` the candidate's marginal cost becomes the series

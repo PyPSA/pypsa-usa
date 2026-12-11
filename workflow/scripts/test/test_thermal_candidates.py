@@ -291,9 +291,9 @@ def test_uc_on_candidates_take_the_defaults_and_the_reference_unit():
     assert ccgt.min_up_time == bounds["up_h"][2] == 4.0
     assert ccgt.min_down_time == bounds["down_h"][2] == 6.0
     assert ccgt.ramp_limit_up == ccgt.ramp_limit_down == 0.6
-    # fleet mean p_max_pu of U1 (0.9 series) and U2 (0.8): 0.85
-    assert ccgt.p_max_pu == pytest.approx(0.85)
-    assert ccgt.p_min_pu == pytest.approx(min(0.40, 0.85))
+    # capacity-weighted mean p_max_pu of U1 (400 MW, 0.9 series) and U2 (200 MW, 0.8)
+    assert ccgt.p_max_pu == pytest.approx((400 * 0.9 + 200 * 0.8) / 600)
+    assert ccgt.p_min_pu == pytest.approx(0.40)
     assert ccgt.up_time_before == 0
     # no existing nuclear in the footprint: p_max_pu 1, nuclear p_min_pu default
     nuc = n.generators.loc["c2 nuclear_2040"]
@@ -325,6 +325,68 @@ def test_uc_off_candidates_are_not_committable_and_carry_no_must_run():
     assert (cands.min_up_time == 0).all()
     assert (cands.min_down_time == 0).all()
     assert (cands.unit_size_mw > 0).all()
+
+
+def test_uc_off_candidates_keep_ramp_limits_and_may_run_in_the_first_snapshot():
+    """Without unit commitment a candidate keeps its carrier's ramp limit and PyPSA's ``up_time_before = 1``.
+
+    With ``up_time_before = 0`` PyPSA treats a non-committable unit with a ramp limit
+    as off before the horizon, so its output in the first snapshot is capped at zero.
+    """
+    n, _ = build(unit_commitment=False)
+    cands = _candidates(n)
+    probe = pypsa.Network()
+    probe.add("Bus", "b")
+    probe.add("Generator", "g", bus="b")
+    default = probe.generators.at["g", "up_time_before"]
+    assert default == 1
+    assert (cands.up_time_before == default).all()
+    for carrier, uc_carrier in (("CCGT", "CCGT"), ("OCGT", "OCGT"), ("nuclear", "nuclear")):
+        rows = cands[cands.carrier == carrier]
+        ramp = UC_BOUNDS[uc_carrier]["ramp"][2]
+        assert (rows.ramp_limit_up == ramp).all(), carrier
+        assert (rows.ramp_limit_down == ramp).all(), carrier
+
+
+def test_uc_on_candidates_start_with_no_prior_commitment():
+    """Committable candidates start uncommitted, as committable existing units do in add_electricity."""
+    n, _ = build(unit_commitment=True)
+    cands = _candidates(n)
+    assert cands.committable.astype(bool).all()
+    assert (cands.up_time_before == 0).all()
+
+
+@pytest.mark.parametrize("unit_commitment", [False, True])
+def test_operating_parameters_set_up_time_before_only_when_committable(unit_commitment):
+    units = aec.load_candidate_units(UNITS_CSV)
+    params = aec.candidate_operating_parameters("CCGT", COSTS[2030], units, unit_commitment, 0.9)
+    assert ("up_time_before" in params) is unit_commitment
+    if unit_commitment:
+        assert params["up_time_before"] == 0
+
+
+def test_candidate_p_max_pu_does_not_depend_on_how_existing_units_are_merged():
+    """Per-unit rows and their capacity-weighted merge give the candidate the same ``p_max_pu``."""
+    per_unit = toy_network()
+    merged = toy_network()
+    u1 = merged.generators_t.p_max_pu["U1"]
+    weighted = (400.0 * u1 + 200.0 * 0.8) / 600.0
+    merged.remove("Generator", ["U1", "U2"])
+    merged.add(
+        "Generator",
+        "c1 CCGT",
+        bus="c1",
+        carrier="CCGT",
+        p_nom=600.0,
+        p_nom_extendable=True,
+        efficiency=0.5,
+        marginal_cost=31.0,
+        p_max_pu=weighted,
+        region_level=LEVEL_CLUSTER,
+    )
+    values = [aec._fleet_mean_p_max_pu(net, "CCGT") for net in (per_unit, merged)]
+    assert values[0] == pytest.approx(values[1])
+    assert values[0] == pytest.approx((400 * 0.9 + 200 * 0.8) / 600)
 
 
 def test_absent_renewable_carrier_gets_no_candidate(caplog):
@@ -416,6 +478,22 @@ def test_implied_fuel_price_of_one_unit_and_candidate_series():
             vom + price * hr,
             check_names=False,
         )
+
+
+def test_implied_fuel_price_prefers_the_units_on_the_candidate_bus():
+    n = toy_network()
+    n.add("Generator", "U4", bus="c1", carrier="OCGT", p_nom=300.0, efficiency=0.35, marginal_cost=50.0)
+    n.generators.loc["U4", ["vom_cost", "heat_rate"]] = [0.5, 10.0]
+    mc3 = pd.Series(np.linspace(30.0, 50.0, len(n.snapshots)), index=n.snapshots)
+    mc4 = pd.Series(np.linspace(60.0, 80.0, len(n.snapshots)), index=n.snapshots)
+    n.generators_t.marginal_cost["U3"] = mc3
+    n.generators_t.marginal_cost["U4"] = mc4
+    pd.testing.assert_series_equal(aec.implied_fuel_price(n, "OCGT", "c2"), (mc3 - 0.8) / 10.5, check_names=False)
+    pd.testing.assert_series_equal(aec.implied_fuel_price(n, "OCGT", "c1"), (mc4 - 0.5) / 10.0, check_names=False)
+    # a bus without OCGT units takes the capacity-weighted price of all of them
+    n.add("Bus", "c3", v_nom=230.0, carrier="AC")
+    both = ((mc3 - 0.8) / 10.5 * 100.0 + (mc4 - 0.5) / 10.0 * 300.0) / 400.0
+    pd.testing.assert_series_equal(aec.implied_fuel_price(n, "OCGT", "c3"), both, check_names=False)
 
 
 # --------------------------------------------------------------------------- invariants
