@@ -758,6 +758,30 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/26/5f/8f2c112a2b2319f942b2c2c5f03075988fbd8ebb1dd761ab4701d7955c09/highspy-1.16.1-cp311-cp311-win_arm64.whl", hash = "sha256:85e012272986a8ae12c8e62b5b6e94c7b64326a03a5632463e0f15b96fc75232", size = 4658554, upload-time = "2026-12-02T22:39:56.075Z" },
 ]
 
+[package.optional-dependencies]
+extras = [
+    { name = "highspy-extras" },
+]
+
+[[package]]
+name = "highspy-extras"
+version = "1.16.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b3/84/a1446fca89455a75b5bfe503997825dcca37f140619cfd84cad74729709c/highspy_extras-1.16.1.tar.gz", hash = "sha256:5c89b95ba2a3425545e6241bc6a0b8a0ce86105949b7bc1249bae1ae3fb10ba1", size = 358396, upload-time = "2026-12-02T22:41:24.545Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a5/73/9ac6d42e7060c603f54c6925f8e5872f6330488a2d362f18856fa7bf60da/highspy_extras-1.16.1-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:b4a662ed80aee5f56ae5d2707c8190dbc9a2d1195d838c21db4e0b9b69292c70", size = 65035, upload-time = "2026-12-02T22:39:28.684Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/ed/544d95b561d2d3930cdefa5044f3428e5d1735f17801263b6ce317ac0f59/highspy_extras-1.16.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:0f897a9825011780e00dbd48c837183189b2daeee4518a93032029e77a087625", size = 60282, upload-time = "2026-12-02T22:39:29.665Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/78/afdf6ad5352ba16bab8a40f26ef15ca4b96d3fad0ee2ad71f66aff052fda/highspy_extras-1.16.1-cp311-cp311-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:eb1843ee68aa37675bc3b7a884186295f3fa67f509f0a2b58836fdc088a3df1a", size = 4622828, upload-time = "2026-12-02T22:39:30.808Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/1a/9394d009fc8a253d0028adc773029e2c3ae8d09a85baf01a6cb08aeb7b91/highspy_extras-1.16.1-cp311-cp311-manylinux_2_24_i686.manylinux_2_28_i686.whl", hash = "sha256:aa9141d6646cd3667ae9ff012e5201258cab833190145358b40799afef291d50", size = 2878632, upload-time = "2026-12-02T22:39:32.43Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/d3/f53bc62a423b783e9e3c82e194ee5e9ad60b15745e34e7bcf02c1482a22a/highspy_extras-1.16.1-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c03e1f373112f9d4346be0f2b2ebe1b2c08c88d53b9b12c7cb212065ed1737ac", size = 7089322, upload-time = "2026-12-02T22:39:34.18Z" },
+    { url = "https://files.pythonhosted.org/packages/96/89/33be7f13cb2965699048b604f0af14bab8aadc20f6ab584dd527abccd539/highspy_extras-1.16.1-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:ba8eab53aec80c5d6b89b2f417dd8f9f9c7da8ba99e964f8e57174fea1200fae", size = 5613210, upload-time = "2026-12-02T22:39:35.969Z" },
+    { url = "https://files.pythonhosted.org/packages/63/bb/bd1aa5091429109f84ed3a5b9f4f47ba89e795189cc3f9335b2a1927d743/highspy_extras-1.16.1-cp311-cp311-musllinux_1_2_i686.whl", hash = "sha256:46ceb9e19b4ca2d12a61d8faad5988e9f3974d2770d169de71795f2efa79ad4e", size = 4175841, upload-time = "2026-12-02T22:39:38.261Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/6e/0a79ed96116f39d6f49e3a44099ca8043023e1f0820e83903c4178996fbc/highspy_extras-1.16.1-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:4c31390668010eb7bafc1c1af7e17f935148299ca3c48f33637e0bbe496dfece", size = 8130031, upload-time = "2026-12-02T22:39:40.357Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/bb/dd27ce931dd193baeb780ef39d81a96520d07e4a5fba60f4513d52ff1de1/highspy_extras-1.16.1-cp311-cp311-win32.whl", hash = "sha256:fd5736974fd161a9a347129c625af4333c7ba28664f56aa1a048d85d0e128ab8", size = 89544, upload-time = "2026-12-02T22:39:42.326Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/8f/000b50c7b6f994b22b7e2609b45ae239c3b7d4f0dce82ca6d38c3b4287e7/highspy_extras-1.16.1-cp311-cp311-win_amd64.whl", hash = "sha256:45cd283e46f294adf73a62218e69d2766bee12fafab19af398c78240dce4bf39", size = 1883274, upload-time = "2026-12-02T22:39:43.43Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/ae/d8a95b8ea44e68b6c425ae9fd103207632408ade5eec185ce31999cafde3/highspy_extras-1.16.1-cp311-cp311-win_arm64.whl", hash = "sha256:38c583cf35f1ebac098ee6179a6762f68214cb5ea78435e8657b0491ba24c89d", size = 103613, upload-time = "2026-12-02T22:39:44.831Z" },
+]
+
 [[package]]
 name = "hpack"
 version = "4.2.0"
@@ -1842,7 +1866,7 @@ dependencies = [
     { name = "geopy" },
     { name = "graphviz" },
     { name = "gurobipy" },
-    { name = "highspy" },
+    { name = "highspy", extra = ["extras"] },
     { name = "inflate64" },
     { name = "linopy" },
     { name = "matplotlib" },
@@ -1911,7 +1935,7 @@ requires-dist = [
     { name = "geopy", specifier = "==2.4.0" },
     { name = "graphviz", specifier = ">=0.20.3" },
     { name = "gurobipy", specifier = "==13.0.3" },
-    { name = "highspy", specifier = ">=1.16.0" },
+    { name = "highspy", extras = ["extras"], specifier = ">=1.16.0" },
     { name = "inflate64", specifier = ">=1.0.0" },
     { name = "ipython", marker = "extra == 'dev'" },
     { name = "linopy", specifier = "==0.9.1" },

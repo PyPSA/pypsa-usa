@@ -22,6 +22,16 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### New features
+
+- **New solver option blocks, and HiGHS defaults to HiPO** (issue #1014). `highs-default`
+  now uses HiPO, the parallel interior point of HiGHS 1.16, with crossover and 8 threads;
+  the earlier settings (IPX) are kept as `highs-ipx`. New opt-in blocks: `gurobi-pdhg`
+  (Gurobi's first-order PDHG on CPU), `gurobi-pdhg-gpu` (PDHG on an NVIDIA GPU; needs
+  Gurobi's GPU build) and the experimental `highs-pdlp` and `highs-hipdlp`.
+  `gurobi-default` is unchanged. The pins move to `gurobipy==13.0.3` and
+  `highspy[extras]>=1.16.0`. See {ref}`solver_blocks`.
+
 ## v1.1.0 (2026-12-05)
 
 v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional

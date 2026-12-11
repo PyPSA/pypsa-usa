@@ -801,6 +801,40 @@ networks.
    :file: configtables/solving.csv
 ```
 
+(solver_blocks)=
+### Choosing a solver options block
+
+`solving: solver: options` names one block of `solver_options`; the block is passed to the
+solver as it is. The shipped blocks, and what a benchmark on a US-wide electricity model
+(134 zones, one investment period, 8 CPUs; issue #1014) says about them:
+
+| block | solver and method | use it for |
+|---|---|---|
+| `gurobi-default` | Gurobi barrier, no crossover | the default with a Gurobi licence, at any size |
+| `gurobi-pdhg` | Gurobi PDHG (first order) on CPU | opt-in; faster than barrier only at mid size (5 M rows), slower or not converging at other sizes |
+| `gurobi-pdhg-gpu` | Gurobi PDHG on one NVIDIA GPU | large LPs when a GPU is available: 48 min against 3 h 45 min for barrier on a 41 M-row LP |
+| `highs-default` | HiGHS HiPO (parallel interior point) with crossover | the default without a commercial licence |
+| `highs-ipx` | HiGHS IPX with crossover, the default before HiPO | environments without `highspy-extras`; single-threaded, and it did not finish a 5 M-row LP in 2 h |
+| `highs-pdlp`, `highs-hipdlp` | HiGHS first-order solvers | experimental; neither finished a model larger than the tutorial |
+
+- **HiPO needs `highspy-extras`.** It is installed with the environment
+  (`highspy[extras]`). Selecting `highs-default` without it fails in HiGHS; use `highs-ipx`.
+- **PDHG gives a looser solution than barrier.** At the shipped tolerances (1e-4) the
+  objective was within 2e-4 of the barrier objective and a few hundred MW of capacity moved
+  between near-equivalent options. It applies to LPs only (no unit commitment with integer
+  variables) and returns no basic solution. Tighten `PDHGConvTol`, `PDHGRelTol` and
+  `PDHGAbsTol` if capacities must be closer.
+- **`gurobi-pdhg-gpu` needs Gurobi's GPU build.** The PyPI `gurobipy` has no GPU support:
+  download the GPU build of the same major version from the Gurobi download centre
+  ("Gurobi Optimizer for GPUs"; the Python wheel is named `gurobipy-<version>+cu<cuda>`) and
+  install it over the pinned `gurobipy`. It needs an NVIDIA GPU with CUDA compute capability
+  7.0 or higher and a current driver, not a CUDA toolkit. With the PyPI wheel, or without a
+  usable GPU, Gurobi prints `Not a GPU build - running on CPU instead` or
+  `GPU not found - running on CPU instead` and solves on the CPU without failing, so check
+  the solver log for `Start PDHG on GPU`.
+- **Memory.** In the benchmark the peak of a solve job was the model build, not the
+  solver, for Gurobi (5 GB at 5 M rows, 35 GB at 41 M rows); PDHG did not lower it.
+
 (walltime_cf)=
 ## `walltime`
 
