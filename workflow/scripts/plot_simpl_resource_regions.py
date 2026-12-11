@@ -35,8 +35,12 @@ Partitions ("methods") per case:
 - ``kmeans_res`` and ``hac_daily`` (HAC on grid adjacency): computed here at the
   main run's allocation with ``resource_clustering`` and
   ``build_substation_resource_potential.substation_adjacency``. If those modules
-  are not importable, or their API differs, both are skipped with a logged
-  warning (``--strict`` raises instead).
+  (or pypsa) cannot be imported at that point, or their API differs, both are
+  skipped with a logged warning (``--strict`` raises instead).
+
+The CF file reader, the carrier shares and the set of carriers taking part (those
+with potential energy in the footprint) come from ``resource_clustering``, so the
+figures weigh carriers exactly as the pipeline does.
 
 Outputs (PNG + CSV twin each, in ``--out``):
 
@@ -84,6 +88,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from resource_clustering import active_carriers, read_cf_steps  # noqa: E402
+from resource_clustering import carrier_shares as pipeline_carrier_shares  # noqa: E402
 
 SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e1"
 CAT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]  # categorical slots 1-5, fixed order
@@ -251,12 +256,8 @@ def load_case(name: str, spec: Mapping, base: Path) -> Case:
 
 # ---------------------------------------------------------------- weights
 def carrier_shares(carriers: list[str], offshore_share: float) -> dict[str, float]:
-    """a_c: offshore carriers share ``offshore_share`` equally, onshore the rest equally."""
-    off = [c for c in carriers if is_offshore(c)]
-    on = [c for c in carriers if not is_offshore(c)]
-    if not off:
-        return dict.fromkeys(carriers, 1.0 / len(carriers))
-    return {c: offshore_share / len(off) if is_offshore(c) else (1 - offshore_share) / len(on) for c in carriers}
+    """a_c as the pipeline computes it (:func:`resource_clustering.carrier_shares`)."""
+    return pipeline_carrier_shares(carriers, offshore_share).to_dict()
 
 
 def weight_components(table: pd.DataFrame, carriers: list[str], resource_share: float, offshore_share: float):
@@ -516,16 +517,17 @@ def fig_f7(cases: list[Case], scored: dict, out: Path):
         methods = [m for m in MAP_METHODS if any(m in scored[k.name] for k in cases)]
         vals = tab.loc[tab.method.isin(methods), f"cf_{c}"].dropna()
         vmin, vmax = vals.quantile(0.02), vals.quantile(0.98)
+        # one row per case, the methods side by side
         fig, axes = plt.subplots(
-            len(methods),
             len(cases),
-            figsize=(4.6 * len(cases), 4.4 * len(methods)),
+            len(methods),
+            figsize=(4.8 * len(methods), 5.2 * len(cases) + 1.6),
             squeeze=False,
             layout="constrained",
         )
-        for j, case in enumerate(cases):
+        for i, case in enumerate(cases):
             outline = group_outlines(case)
-            for i, m in enumerate(methods):
+            for j, m in enumerate(methods):
                 ax = axes[i, j]
                 ax.set_axis_off()
                 if m not in scored[case.name]:
@@ -567,11 +569,10 @@ def fig_f7(cases: list[Case], scored: dict, out: Path):
                 Patch(facecolor="none", edgecolor=INK2, hatch="////", label="multi-part region (> 1 part > 1 km²)"),
                 Line2D([], [], color=INK, linewidth=0.7, label="zone / county boundary"),
             ],
-            loc="outside upper right",
+            loc="outside lower center",
+            ncol=2,
         )
-        fig.suptitle(
-            f"{tag}: simpl regions coloured by mean {c} CF, by partition method", fontsize=11, x=0.01, ha="left"
-        )
+        fig.suptitle(f"{tag}: simpl regions coloured by mean {c} CF, by partition method", fontsize=11)
         savefig(fig, out, f"{tag}_region_maps_{c}")
 
 
@@ -718,7 +719,7 @@ def fig_f9(metrics: pd.DataFrame, reference: pd.DataFrame | None, out: Path):
         for j, case in enumerate(cases):
             v = [metrics[col].get((case, m), np.nan) for m in methods]
             xs = x + (j - (len(cases) - 1) / 2) * bw
-            ax.bar(xs, v, width=bw * 0.92, color=CAT[j], label=case, edgecolor=SURFACE, linewidth=0.5)
+            ax.bar(xs, v, width=bw * 0.92, color=CAT[j % len(CAT)], label=case, edgecolor=SURFACE, linewidth=0.5)
             if reference is not None and col in reference:
                 r = [reference[col].get((case, REFERENCE_METHOD[m]), np.nan) for m in methods]
                 ax.scatter(

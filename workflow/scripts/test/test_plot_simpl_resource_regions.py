@@ -156,6 +156,10 @@ def test_carrier_shares_offshore_fixed():
     a = psr.carrier_shares(CARRIERS, 0.2)
     assert a == pytest.approx({"onwind": 0.4, "solar": 0.4, "offwind_floating": 0.2})
     assert psr.carrier_shares(["onwind", "solar"], 0.2) == pytest.approx({"onwind": 0.5, "solar": 0.5})
+    # every carrier offshore: equal shares summing to 1, as resource_clustering.carrier_shares
+    assert psr.carrier_shares(["offwind", "offwind_floating"], 0.2) == pytest.approx(
+        {"offwind": 0.5, "offwind_floating": 0.5},
+    )
 
 
 def test_cli_end_to_end(tmp_path):
