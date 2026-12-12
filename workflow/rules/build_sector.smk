@@ -1,6 +1,47 @@
 """Rules for building sector coupling network"""
 
 
+def shared_sector_inputs():
+    return {
+        "pipeline_capacity": DATA + "natural_gas/EIA-StatetoStateCapacity_Feb2024.xlsx",
+    }
+
+
+def gas_sector_inputs():
+    return {
+        **shared_sector_inputs(),
+        "pipeline_shape": DATA + "natural_gas/pipelines.geojson",
+        "eia_757": DATA + "natural_gas/EIA-757.csv",
+        "cop_soil_total": HEATING_COP
+        + "{interconnect}/cop_soil_total_elec_s{simpl}_c{clusters}.nc",
+        "cop_soil_rural": HEATING_COP
+        + "{interconnect}/cop_soil_rural_elec_s{simpl}_c{clusters}.nc",
+        "cop_soil_urban": HEATING_COP
+        + "{interconnect}/cop_soil_urban_elec_s{simpl}_c{clusters}.nc",
+        "cop_air_total": HEATING_COP
+        + "{interconnect}/cop_air_total_elec_s{simpl}_c{clusters}.nc",
+        "cop_air_rural": HEATING_COP
+        + "{interconnect}/cop_air_rural_elec_s{simpl}_c{clusters}.nc",
+        "cop_air_urban": HEATING_COP
+        + "{interconnect}/cop_air_urban_elec_s{simpl}_c{clusters}.nc",
+        "clustered_pop_layout": POPULATION
+        + "{interconnect}/pop_layout_elec_s{simpl}_c{clusters}.csv",
+        "ev_policy": config["sector"]["transport_sector"]["ev_policy"],
+        "residential_stock": "repo_data/sectors/residential_stock",
+        "commercial_stock": "repo_data/sectors/commercial_stock",
+        "industrial_stock": "repo_data/sectors/industrial_stock/Table5_6.xlsx",
+    }
+
+
+def hydrogen_sector_inputs():
+    return {
+        "h2_demand": "repo_data/hydrogen/adp2024_h2_demand.csv",
+        "h2_storage_sites": "repo_data/hydrogen/h2_storage_sites.gpkg",
+        # hydrogen pipelines may follow the natural gas pipelines
+        **shared_sector_inputs(),
+    }
+
+
 def sector_input_files(wildcards):
     input_files = {
         "network": NETWORKS
@@ -16,43 +57,9 @@ def sector_input_files(wildcards):
             year=config["scenario"]["planning_horizons"],
         )
     if gas_sector_on(wildcards.sector):
-        ng_files = {
-            "pipeline_capacity": DATA
-            + "natural_gas/EIA-StatetoStateCapacity_Feb2024.xlsx",
-            "pipeline_shape": DATA + "natural_gas/pipelines.geojson",
-            "eia_757": DATA + "natural_gas/EIA-757.csv",
-            "cop_soil_total": HEATING_COP
-            + "{interconnect}/cop_soil_total_elec_s{simpl}_c{clusters}.nc",
-            "cop_soil_rural": HEATING_COP
-            + "{interconnect}/cop_soil_rural_elec_s{simpl}_c{clusters}.nc",
-            "cop_soil_urban": HEATING_COP
-            + "{interconnect}/cop_soil_urban_elec_s{simpl}_c{clusters}.nc",
-            "cop_air_total": HEATING_COP
-            + "{interconnect}/cop_air_total_elec_s{simpl}_c{clusters}.nc",
-            "cop_air_rural": HEATING_COP
-            + "{interconnect}/cop_air_rural_elec_s{simpl}_c{clusters}.nc",
-            "cop_air_urban": HEATING_COP
-            + "{interconnect}/cop_air_urban_elec_s{simpl}_c{clusters}.nc",
-            "clustered_pop_layout": POPULATION
-            + "{interconnect}/pop_layout_elec_s{simpl}_c{clusters}.csv",
-            "ev_policy": config["sector"]["transport_sector"]["ev_policy"],
-            "residential_stock": "repo_data/sectors/residential_stock",
-            "commercial_stock": "repo_data/sectors/commercial_stock",
-            "industrial_stock": "repo_data/sectors/industrial_stock/Table5_6.xlsx",
-        }
-        input_files.update(ng_files)
-
+        input_files.update(gas_sector_inputs())
     if hydrogen_sector_on(wildcards.sector):
-        input_files.update(
-            {
-                "h2_demand": "repo_data/hydrogen/adp2024_h2_demand.csv",
-                "h2_storage_sites": "repo_data/hydrogen/h2_storage_sites.gpkg",
-                # hydrogen pipelines may follow the natural gas pipelines
-                "pipeline_capacity": DATA
-                + "natural_gas/EIA-StatetoStateCapacity_Feb2024.xlsx",
-            }
-        )
-
+        input_files.update(hydrogen_sector_inputs())
     if config["co2"]["storage"] is True:
         input_files.update(
             {"co2_storage": CO2 + "{interconnect}/co2_storage_s{simpl}_{clusters}.csv"}
