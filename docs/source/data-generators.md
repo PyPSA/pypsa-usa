@@ -102,6 +102,25 @@ GODEEEP capacity factors are re-aggregated to PyPSA-USA bus polygons using a run
 
 The availability rasters and per-bus capacity rollups are published as a separate Zenodo record ([10.5281/zenodo.20316475](https://doi.org/10.5281/zenodo.20316475)) and downloaded on first run.
 
+(godeeep_leap_years)=
+##### Leap weather years
+
+Each raw GODEEEP file holds 8,760 hourly steps of the real calendar. Solar files are
+hour-ending, so a leap-year file runs from Jan 1 01:00 to Dec 31 00:00; wind files are
+hour-beginning and a leap-year file runs from Jan 1 00:00 to Dec 30 23:00. Either way it holds
+all 24 hours of Feb 29 and none of Dec 31 in the model's hour-beginning convention.
+`fix_godeeep_time` (`workflow/scripts/nrel_exclusion/aggregate_godeeep_weighted.py`) shifts
+hour-ending labels back one hour and puts every year on the 365-day calendar the model snapshots
+use.
+
+It does this **by position**, the rule every weather-driven input follows
+(`_helpers.weather_year_hours`; see {ref}`the SERVM calendar caveats <servm-demand>` in the
+demand docs): hour *i* of the model year reads hour *i* of the weather year. Weather-year Feb 29
+takes the 1 March label, every later hour moves one day later, and the Dec 31 label holds
+weather-year Dec 30. Non-leap weather years keep every hour on its own date. Tests:
+`workflow/scripts/test/test_godeeep_leap_alignment.py` (the two 8,760-step file layouts) and
+`workflow/scripts/test/test_leap_weather_year.py` (the same rule across every input).
+
 (godeeep_weather_years)=
 ##### Historical weather-year availability
 

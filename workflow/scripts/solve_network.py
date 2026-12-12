@@ -21,6 +21,16 @@ Additionally, some extra constraints specified in :mod:`solve_network` are added
     The rules ``solve_elec_networks`` and ``solve_sector_networks`` run
     the workflow for all scenarios in the configuration file (``scenario:``)
     based on the rule :mod:`solve_network`.
+
+Outputs
+-------
+
+Under ``foresight: myopic`` the solved network carries, besides the usual
+``*_opt`` columns (end-of-horizon capacity), the capacity solved in each
+planning horizon, clipped at zero: ``p_nom_opt_<year>`` on generators, storage
+units and links, ``s_nom_opt_<year>`` on lines and ``e_nom_opt_<year>`` on
+stores, NaN on rows not active in that horizon. ``plot_statistics`` reads them
+to report per-period capacity and capex.
 """
 
 import logging
@@ -47,6 +57,7 @@ from opts.policy import (
     add_RPS_constraints_sector,
     add_technology_capacity_target_constraints,
     apply_forced_retirements,
+    check_zero_emission_feasibility,
 )
 from opts.reserves import (
     add_ERM_constraints,
@@ -297,6 +308,33 @@ def _restore_original_nominal(n: pypsa.Network) -> None:
             c.static[attr] = c.static[col]
 
 
+PERIOD_CAPACITY_ATTRS = {
+    "Generator": "p_nom",
+    "StorageUnit": "p_nom",
+    "Link": "p_nom",
+    "Line": "s_nom",
+    "Store": "e_nom",
+}
+
+
+def record_period_capacity(n: pypsa.Network, period: int) -> None:
+    """Keep the capacity solved for ``period`` in ``<attr>_opt_<period>`` columns, clipped at zero.
+
+    Under myopic foresight later solves overwrite ``<attr>_opt`` on the same rows
+    (economic and forced retirement), so the final ``<attr>_opt`` is the
+    end-of-horizon capacity. Rows not active in ``period`` (built later, or
+    retired) get NaN: an extendable row built after the period has a variable
+    in the period's model but nothing that prices or uses it, so its solved
+    value means nothing.
+    """
+    for name, attr in PERIOD_CAPACITY_ATTRS.items():
+        c = n.components[name]
+        if c.static.empty or f"{attr}_opt" not in c.static:
+            continue
+        active = c.get_active_assets(investment_period=period).reindex(c.static.index, fill_value=False)
+        c.static[f"{attr}_opt_{period}"] = c.static[f"{attr}_opt"].clip(lower=0.0).where(active.astype(bool))
+
+
 def freeze_prior_periods(n: pypsa.Network, prior_period: int):
     renewable_carriers = set(n.config["electricity"].get("renewable_carriers", []))
     economic = n.config["electricity"].get("retirement", "technical") == "economic"
@@ -323,8 +361,10 @@ def freeze_prior_periods(n: pypsa.Network, prior_period: int):
         # lock in the optimized capacity from the prior period as the starting point
         # for the next period — without this, p_nom still holds the pre-solve value
         # (e.g. 0 for a new-build), so the next period's dispatch constraints would
-        # see the wrong installed capacity
-        c.static.loc[prior, attr] = c.static.loc[prior, attr + "_opt"]
+        # see the wrong installed capacity. Clipped at zero: a barrier solve without
+        # crossover can return a slightly negative value, which would give a
+        # retirable row p_nom_max < 0 = p_nom_min, an infeasible next period
+        c.static.loc[prior, attr] = c.static.loc[prior, attr + "_opt"].clip(lower=0.0)
 
         # freeze all prior-period assets by default; the optimizer cannot add more
         # capacity through assets that have already been built
@@ -336,6 +376,23 @@ def freeze_prior_periods(n: pypsa.Network, prior_period: int):
         # at the locked-in capacity so no new capacity can be added through this asset
         c.static.loc[retirable, attr + "_extendable"] = True
         c.static.loc[retirable, attr + "_max"] = c.static.loc[retirable, attr]
+
+
+def blank_placeholder_constraint_buses(n: pypsa.Network) -> None:
+    """Set an empty ``bus`` on global constraints whose bus is not a string.
+
+    With ``assign_all_duals`` pypsa keeps the shadow price of each custom constraint
+    named ``GlobalConstraint-<x>`` in a new global constraint ``<x>`` whose attributes
+    are all None. ``n.optimize()`` checks buses strictly and accepts a global
+    constraint only with a known bus or ``""``, so the next myopic period would fail.
+    The rows and their ``mu`` are kept. If the table was empty before, the column
+    is float NaN, hence ``where`` rather than an assignment into it.
+    """
+    static = n.components["GlobalConstraint"].static
+    if static.empty:
+        return
+    bus = static["bus"]
+    static["bus"] = bus.where(bus.map(lambda b: isinstance(b, str)), "")
 
 
 def solve_network(n, config, solving, opts="", **kwargs):
@@ -376,6 +433,9 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
     match foresight:
         case "perfect":
+            if "REM" in opts and "sector" not in opts:
+                for period in n.investment_periods:
+                    check_zero_emission_feasibility(n, period, config, snapshots=kwargs.get("snapshots"))
             run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
         case "myopic":
             _stash_original_nominal(n)
@@ -385,11 +445,15 @@ def solve_network(n, config, solving, opts="", **kwargs):
 
                 if "TCT" in opts:
                     apply_forced_retirements(n, planning_horizon, config)
+                if "REM" in opts and "sector" not in opts:
+                    check_zero_emission_feasibility(n, planning_horizon, config, snapshots=sns_horizon)
 
                 run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
+                record_period_capacity(n, planning_horizon)
 
                 logger.info(f"Preparing brownfield from {planning_horizon}")
                 freeze_prior_periods(n, planning_horizon)
+                blank_placeholder_constraint_buses(n)
             # Restore the pre-solve p_nom/e_nom baseline so downstream statistics
             # and plots can compute (p_nom_opt - p_nom) = what was actually built
             # across the myopic horizons. Without this, the inter-period freeze

@@ -2071,6 +2071,7 @@ def clean_bus_data(n: pypsa.Network):
         "load_dissag",
         "LAF",
         "LAF_state",
+        "LAF_ba",
     ]
     n.buses = n.buses.drop(columns=[col for col in col_list if col in n.buses])
 
