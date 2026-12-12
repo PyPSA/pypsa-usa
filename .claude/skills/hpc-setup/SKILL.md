@@ -1,10 +1,10 @@
 ---
-name: setup
-description: First-time setup of a PyPSA-USA checkout on a Slurm cluster or a laptop, covering per-user config files, the site profile, tjob, an optional shared data cache, and the uv environment built on a compute node. Checks each step and does only what is missing. Use when the user types /setup.
+name: hpc-setup
+description: First-time setup of a PyPSA-USA checkout on a Slurm cluster or a laptop, covering per-user config files, the site profile, tjob, an optional shared data cache, and the uv environment built on a compute node. Checks each step and does only what is missing. Use when the user types /hpc-setup.
 disable-model-invocation: true
 ---
 
-# /setup: bring a checkout to a working state
+# /hpc-setup: bring a checkout to a working state
 
 Every step checks first and acts only when something is missing. Report what
 was already in place. Background: `docs/source/about-slurm.md`. This skill
@@ -38,11 +38,12 @@ Skip on a laptop and tell the user to export `PYPSAUSA_SITE_ENV=none`.
 ls workflow/config/site_env.sh "${PYPSAUSA_SITE_ENV:-}" 2>/dev/null
 ```
 
-If there is none, copy the example and ask the user for each value; do not
-invent them:
+If there is none, copy the template and ask the user for each value; do not
+invent them. As copied, every variable is commented out: uncomment only the
+ones the user gives a value for.
 
 ```bash
-cp workflow/repo_data/site/site_env.sherlock.sh workflow/config/site_env.sh
+cp workflow/repo_data/site/site_env.example.sh workflow/config/site_env.sh
 ```
 
 - modules to load and their order (`module spider <name>` shows what exists);
@@ -95,7 +96,7 @@ every `source workflow/slurm_env.sh`. Follow the site's rules on where
 environments may live.
 
 On a cluster, these lines run on a compute node. As an agent, put them in a
-job written with `/submit` (4 CPU / 16 GB / 1 h) unless you are already inside
+job written with `/hpc-submit` (4 CPU / 16 GB / 1 h) unless you are already inside
 an allocation (`SLURM_JOB_ID` is set). Do not run `tjob start` yourself: it
 waits for the job without a time limit and then attaches a terminal, which an
 agent does not have. `tjob start -n setup -c 4 -m 16G -t 1:00:00` is for a

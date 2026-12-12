@@ -4,7 +4,7 @@
 ``set -euo pipefail``, so it must never abort its caller: not without a site
 profile, not on a machine without ``module``, not when sourced twice. The
 tracked layer must also stay generic: cluster values live in the gitignored
-site profile, and the only tracked one is the Sherlock example.
+site profile, and the tracked template sets none.
 
 Each shell runs with a minimal environment (``PATH=/usr/bin:/bin``, ``HOME`` in
 a temporary directory), so no ``module`` function, scheduler or user profile
@@ -31,10 +31,10 @@ REPO = Path(__file__).resolve().parents[2]
 PRELUDE = REPO / "workflow" / "slurm_env.sh"
 TJOB = REPO / "workflow" / "bin" / "tjob"
 TEMPLATE = REPO / "workflow" / "job_template.sbatch"
-EXAMPLE_PROFILE = REPO / "workflow" / "repo_data" / "site" / "site_env.sherlock.sh"
+EXAMPLE_PROFILE = REPO / "workflow" / "repo_data" / "site" / "site_env.example.sh"
 DOC = REPO / "docs" / "source" / "about-slurm.md"
 SKILLS = REPO / ".claude" / "skills"
-NEW_SKILLS = [SKILLS / name / "SKILL.md" for name in ("setup", "submit", "job-status")]
+NEW_SKILLS = [SKILLS / name / "SKILL.md" for name in ("hpc-setup", "hpc-submit", "hpc-status")]
 
 SHELL_SCRIPTS = [PRELUDE, TJOB, TEMPLATE, EXAMPLE_PROFILE]
 # Files that must work on any cluster: no site value may appear in them.
@@ -104,7 +104,19 @@ def test_prelude_with_missing_profile_warns_and_continues(tmp_path):
     assert "no site profile" in result.stderr
 
 
-def test_prelude_with_example_profile_and_no_module_command(tmp_path):
+# A filled-in profile, as a user would write it from the template.
+FILLED_PROFILE = """\
+export SBATCH_PARTITION="${SBATCH_PARTITION:-batch}"
+export PYPSAUSA_SUBMIT_MAX_CPUS="${PYPSAUSA_SUBMIT_MAX_CPUS:-8}"
+export SSL_CERT_FILE="${SSL_CERT_FILE:-/path/to/ca-bundle.crt}"
+export PYPSAUSA_CACHE_ROOT="${PYPSAUSA_CACHE_ROOT:-${SCRATCH:-$HOME}/.cache/pypsa-usa}"
+PYPSAUSA_MODULES=("uv" "git")
+"""
+
+
+def test_prelude_with_filled_profile_and_no_module_command(tmp_path):
+    profile = tmp_path / "site_env.sh"
+    profile.write_text(FILLED_PROFILE)
     script = _source() + (
         'echo "partition=$SBATCH_PARTITION"\n'
         'echo "uv_cache=$UV_CACHE_DIR"\n'
@@ -114,18 +126,31 @@ def test_prelude_with_example_profile_and_no_module_command(tmp_path):
     result = _run(
         script,
         tmp_path,
-        PYPSAUSA_SITE_ENV=str(EXAMPLE_PROFILE),
+        PYPSAUSA_SITE_ENV=str(profile),
         PYPSAUSA_VENV=str(tmp_path / "venv"),
     )
     assert result.returncode == 0, result.stderr
     assert "no 'module' command" in result.stderr
     out = dict(line.split("=", 1) for line in result.stdout.splitlines())
-    assert out["partition"]
-    assert out["ceiling"]
-    assert out["ca"]
-    # Without $SCRATCH the example's cache root falls back to $HOME.
+    assert out["partition"] == "batch"
+    assert out["ceiling"] == "8"
+    assert out["ca"] == "/path/to/ca-bundle.crt"
+    # Without $SCRATCH the profile's cache root falls back to $HOME.
     assert out["uv_cache"].startswith(str(tmp_path / "home"))
     assert Path(out["uv_cache"]).is_dir()
+
+
+def test_template_profile_sets_nothing(tmp_path):
+    """As copied, the template is all comments: no cluster's values are tracked."""
+    active = [
+        f"{n}: {line}"
+        for n, line in enumerate(EXAMPLE_PROFILE.read_text().splitlines(), 1)
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert not active, "the template must set nothing; every value stays commented out:\n" + "\n".join(active)
+    result = _run(f'set -euo pipefail\nsource "{EXAMPLE_PROFILE}"\nenv', tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not re.search(r"^(PYPSAUSA_|SBATCH_|TJOB_)", result.stdout, re.MULTILINE)
 
 
 def test_prelude_sourced_twice_does_not_duplicate_path(tmp_path):
@@ -150,7 +175,11 @@ def test_tjob_help_needs_no_scheduler(tmp_path, site_env):
     assert "usage: tjob" in result.stdout
 
 
-GROUP_STRINGS = re.compile(r"iazevedo|/oak/|ctehran|\bserc\b|INES-Group", re.IGNORECASE)
+# Values of one cluster that once sat in tracked files of this layer.
+SITE_STRINGS = re.compile(
+    r"sherlock|stanford|\bserc\b|/etc/agents|/share/software|/etc/pki|\bsh_dev\b|\bsh_part\b",
+    re.IGNORECASE,
+)
 
 
 @pytest.mark.parametrize(
@@ -158,17 +187,6 @@ GROUP_STRINGS = re.compile(r"iazevedo|/oak/|ctehran|\bserc\b|INES-Group", re.IGN
     [*GENERIC_FILES, EXAMPLE_PROFILE, DOC],
     ids=lambda p: str(p.relative_to(REPO)),
 )
-def test_no_group_specific_strings(path):
-    hits = [
-        f"{n}: {line.strip()}" for n, line in enumerate(path.read_text().splitlines(), 1) if GROUP_STRINGS.search(line)
-    ]
-    assert not hits, "group-specific values belong in workflow/config/site_env.sh:\n" + "\n".join(hits)
-
-
-SITE_STRINGS = re.compile(r"/etc/agents|/share/software|/etc/pki|\bsh_dev\b|\bsh_part\b")
-
-
-@pytest.mark.parametrize("path", GENERIC_FILES, ids=lambda p: str(p.relative_to(REPO)))
 def test_generic_files_carry_no_site_values(path):
     hits = [
         f"{n}: {line.strip()}" for n, line in enumerate(path.read_text().splitlines(), 1) if SITE_STRINGS.search(line)
