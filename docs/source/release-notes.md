@@ -77,6 +77,74 @@ These change results for the runs they affect.
   Under `--rerun-triggers mtime` existing profiles are kept; `add_electricity` then stops
   with an error if a profile's interconnection cost was built with the other reinforcement
   setting, until `build_renewable_profiles` is rerun.
+- **A balancing area cut by the model footprint brings in only its share of EIA demand**
+  (`electricity: demand: profile: eia`). Each balancing area's demand was spread over its
+  buses inside the footprint, so a footprint holding a small part of an area (PACW and WALC
+  in a California run) received all of that area's demand. `build_base_network` now sets a
+  per-bus `LAF_ba`, the bus's share of its balancing area's load weight over the buses of
+  the interconnect before the footprint is cut out, and `build_demand` weights by it. Runs
+  whose footprint holds whole balancing areas of their interconnect, such as a run of a
+  whole interconnect, are unchanged. A base network built before this release has no
+  `LAF_ba` and keeps the old weights, with only a warning in the `build_electrical_demand`
+  log; rebuild `elec_base_network.nc` to pick up the fix.
+### Workflow
+
+- **The plotting rules run under PyPSA 1.3** (#891). `plot_network_maps` passed
+  `color_geomap`, `flow` and `line_norm` to `n.plot()`, which PyPSA 1.x rejects, and
+  the plural names (`bus_sizes`, `line_widths`, ...) it deprecates; they are now
+  `geomap_color`, `line_flow`, `line_cmap_norm` and the singular names, also in
+  `plot_docs_figures`. `export_statistics` no longer fails on the curtailment of a
+  multi-period network (`groupby` given as a list of keys), and `plot_statistics` reads
+  the constraint and generator names under the index name `name` that PyPSA 1.x uses.
+  A carrier without a `tech_colors` entry is drawn in grey instead of failing the chart,
+  and `unspecified_imports` and `load` (load shedding) have a colour and a nice name.
+### Correctness fixes
+
+- **EGS vintages are bound by the land-use limit.** With several investment
+  periods, the EGS rows added per period had no `land_region`, so the land-use
+  constraint skipped them and each vintage could build the full potential of
+  its site again. They now share one land region per site and quality tier
+  (`"<land_region> EGS Q<q>"`). Multi-period runs with EGS can build less EGS.
+  With a single investment period the EGS rows keep the same per-tier land
+  region; before, all quality tiers at a bus shared the bus as land region and
+  were capped together at the largest tier's potential, so single-period runs
+  with several `renewable: EGS: quality` tiers can build more EGS.
+- **The statistics tables of a myopic run report each period's own capacity.** Each myopic solve
+  overwrites `p_nom_opt` of earlier rows (economic and forced retirement), and
+  the per-period network files `plot_statistics` looked for were never
+  written, so Optimal Capacity, Capital Expenditure, Capacity Factor and
+  Curtailment of every period came from the end-of-horizon capacity.
+  `solve_network` now records `p_nom_opt_<year>` (`s_nom_opt_<year>` on lines,
+  `e_nom_opt_<year>` on stores) after each period, and `plot_statistics`
+  recomputes those statistics per period from them. The capacity plots and
+  maps still use the end-of-horizon capacity. The "existing" capacity
+  baseline reads `p_nom_initial`, and the disaggregated curtailment no longer
+  fails on a multi-period network. Rows not active in a horizon carry NaN in
+  its column.
+- **The multi-period curtailment correction reaches the summary statistics
+  table.** The curtailment recomputed over the generators active in each
+  period was indexed by carrier while the table is indexed by the carrier's
+  nice name, so for every carrier with a nice name the summary table kept
+  PyPSA's uncorrected value. The
+  `statistics_summary` Curtailment of multi-period runs changes accordingly.
+- **A zero national CO2 cap that cannot be met fails before the solve.** With
+  `REM`, a horizon whose `all` limit is 0 is checked for active emitting
+  generators that cannot shed capacity and must produce (`p_min_pu > 0` in a
+  solved snapshot, not committable); the solve raises naming them instead of
+  failing as infeasible at that horizon. An active negative-emission
+  generator switches the check off only if it can produce (standing capacity
+  or room to build, and `p_max_pu > 0`).
+- **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
+  the link index, which is not a string index when the network has no links, so every solve of
+  such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
+  solver.
+- **A myopic run with custom global constraints solves past its first period.**
+  With `assign_all_duals` (the default), pypsa keeps the dual of each custom
+  `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
+  targets, RPS and CES, `ERM` reserve margins) in a global constraint whose bus
+  is None, and the next period's solve stopped on a `ConsistencyError` naming
+  them. `solve_network` now gives those rows an empty bus after each period;
+  their shadow prices are kept.
 
 ## v1.1.0 (2026-12-05)
 

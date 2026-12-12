@@ -553,6 +553,38 @@ def attach_multihorizon_existing_generators(
     apply_new_build_parameters(n, gens, gens.index + f" {investment_year}", costs)
 
 
+def egs_land_region(gens: pd.DataFrame) -> pd.Series:
+    """
+    Land-use group of each EGS row: its ``land_region`` (or bus if unset), plus
+    ``" EGS Q<q>"`` for a row named ``"<bus> EGS Q<q>"``.
+
+    Each quality tier is a separate row of the supply curve with its own
+    ``p_nom_max``, so each is its own (carrier, land_region) group in
+    ``opts.land.add_land_use_constraints``. A ``land_region`` that already
+    carries the tier is kept as it is.
+    """
+    base = gens["land_region"] if "land_region" in gens else pd.Series(np.nan, index=gens.index)
+    base = base.where(base.notna() & (base != ""), gens["bus"]).astype(str)
+    quality = gens.index.to_series().str.extract(r"\bEGS Q(\d+)\b", expand=False)
+    site = base.str.replace(r" EGS Q\d+$", "", regex=True)
+    return base.where(quality.isna(), site + " EGS Q" + quality).astype(object)
+
+
+def egs_source_generators(n: pypsa.Network) -> pd.DataFrame:
+    """The extendable EGS rows of ``n``, with their ``land_region`` set by ``egs_land_region``.
+
+    Set on the source rows so that a single investment period, where these rows
+    are kept instead of vintaged copies, has one land-use group per site and
+    quality tier too: otherwise all tiers at a bus share the bus as land region
+    and are capped together at the largest tier's potential.
+    """
+    egs = n.generators[n.generators["p_nom_extendable"] & n.generators["carrier"].str.contains("EGS", na=False)]
+    if egs.empty:
+        return egs
+    n.generators.loc[egs.index, "land_region"] = egs_land_region(egs)
+    return n.generators.loc[egs.index]
+
+
 def attach_multihorizon_egs(
     n: pypsa.Network,
     costs: pd.DataFrame,
@@ -597,6 +629,7 @@ def attach_multihorizon_egs(
         capital_cost=capital_cost,
         build_year=investment_year,
         lifetime=lifetime,
+        land_region=egs_land_region(gens),
     )
 
     # time dependent factors added after
@@ -1522,8 +1555,7 @@ def main(snakemake) -> None:
             [car for car in elec_config["extendable_carriers"]["Generator"] if "EGS" not in car],
         )
     ]
-    egs_gens = n.generators[n.generators["p_nom_extendable"]]
-    egs_gens = egs_gens.loc[egs_gens["carrier"].str.contains("EGS")]
+    egs_gens = egs_source_generators(n)
 
     new_carriers = get_new_carriers(
         elec_config["extendable_carriers"].get("Generator", []),
