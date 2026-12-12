@@ -895,3 +895,171 @@ def test_tct_existing_target_on_a_string_csv(policy_network, tmp_path):
     add_technology_capacity_target_constraints(n, {"electricity": {"technology_capacity_targets": str(fn)}})
 
     assert any("max" in c for c in n.model.constraints)
+
+
+def _zero_cap_config(tmp_path):
+    """A national CO2 limit of 0 in 2040."""
+    fn = tmp_path / "regional_co2_limits.csv"
+    fn.write_text("name,regions,planning_horizon,limit\nall_2040,all,2040,0\n")
+    return {"electricity": {"regional_Co2_limits": str(fn)}}
+
+
+@pytest.mark.parametrize(
+    ("p_min_pu", "build_year", "committable", "raises"),
+    [
+        (0.3, 2025, False, True),  # active in 2040 and must produce
+        (0.0, 2025, False, False),  # active, may stay idle
+        (0.3, 2010, False, False),  # retired: 2010 + 30 <= 2040
+        (0.3, 2025, True, False),  # committable: can stay off
+    ],
+)
+def test_zero_emission_feasibility_check(
+    multi_period_base_network,
+    tmp_path,
+    p_min_pu,
+    build_year,
+    committable,
+    raises,
+):
+    """An emitting unit that must produce in a zero-cap period fails before the solve."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [p_min_pu, build_year]
+    n.generators.loc["gas1", "committable"] = committable
+
+    # 2030 has no zero cap: never raises
+    check_zero_emission_feasibility(n, 2030, config)
+    if raises:
+        with pytest.raises(ValueError, match="gas1"):
+            check_zero_emission_feasibility(n, 2040, config)
+    else:
+        check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_skips_networks_with_co2_stores(multi_period_base_network, tmp_path):
+    """With a co2 carrier the cap also counts the CO2 stores, so the generator-only check stays silent."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year", "p_nom_extendable", "p_nom"]] = [0.3, 2025, False, 100.0]
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    n.add("Carrier", "co2")
+    check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_ignores_what_can_idle(multi_period_base_network, tmp_path):
+    """Only emitting capacity that cannot be shed is flagged, also through a p_min_pu series."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+
+    # a must-run unit that does not emit
+    clean = n.generators.index[n.generators.carrier.map(n.carriers.co2_emissions).fillna(0) == 0][0]
+    n.generators.loc[clean, ["p_min_pu", "build_year"]] = [0.3, 2025]
+    check_zero_emission_feasibility(n, 2040, config)
+
+    # an emitting must-run unit the model may retire
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", ["p_nom_extendable", "p_nom_min"]] = [True, 0.0]
+    check_zero_emission_feasibility(n, 2040, config)
+
+    # fixed capacity with a positive p_min_pu series in 2040 only
+    n.generators.loc["gas1", ["p_min_pu", "p_nom_extendable", "p_nom"]] = [0.0, False, 100.0]
+    series = pd.Series(0.0, index=n.snapshots)
+    series[n.snapshots.get_level_values(0) == 2040] = 0.2
+    n.generators_t.p_min_pu["gas1"] = series
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_skips_what_the_cap_allows(multi_period_base_network, tmp_path):
+    """No raise when the cap is not built, a series lifts the must-run, or an offset exists."""
+    from opts.policy import check_zero_emission_feasibility
+
+    config = _zero_cap_config(tmp_path)
+    n = multi_period_base_network
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    with pytest.raises(ValueError, match="must produce"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    # a p_min_pu series of zero overrides the static must-run
+    n.generators_t.p_min_pu["gas1"] = 0.0
+    check_zero_emission_feasibility(n, 2040, config)
+    n.generators_t.p_min_pu.drop(columns="gas1", inplace=True)
+
+    # an active negative-emission generator can offset the emitter
+    n.add("Carrier", "beccs", co2_emissions=-0.3)
+    n.add("Generator", "offset", bus=n.generators.at["gas1", "bus"], carrier="beccs", p_nom=10.0, build_year=2025)
+    check_zero_emission_feasibility(n, 2040, config)
+    n.remove("Generator", "offset")
+    with pytest.raises(ValueError, match="must produce"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    # nothing extendable: the cap is not added, so nothing to check
+    n.generators["p_nom_extendable"] = False
+    check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_reads_only_the_solved_snapshots(multi_period_base_network, tmp_path):
+    """A must-run hour outside the solved snapshots (solving.options.snapshot_portion) is not checked."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.0, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    sns_2040 = n.snapshots[n.snapshots.get_level_values(0) == 2040]
+    series = pd.Series(0.0, index=n.snapshots)
+    series[sns_2040[0]] = 0.2  # must run in the first hour of 2040 only
+    n.generators_t.p_min_pu["gas1"] = series
+
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config, snapshots=sns_2040)
+    # the must-run hour is not solved
+    check_zero_emission_feasibility(n, 2040, config, snapshots=sns_2040[1:])
+    # no hour of 2040 is solved
+    check_zero_emission_feasibility(n, 2040, config, snapshots=n.snapshots[n.snapshots.get_level_values(0) == 2030])
+
+
+@pytest.mark.parametrize(
+    ("offset", "raises"),
+    [
+        ({"p_nom": 10.0}, False),  # standing and can produce
+        ({"p_nom": 0.0}, True),  # no capacity
+        ({"p_nom": 10.0, "p_max_pu": 0.0}, True),  # cannot produce
+        ({"p_nom": 0.0, "p_nom_extendable": True, "p_nom_max": 50.0}, False),  # can be built
+        ({"p_nom": 0.0, "p_nom_extendable": True, "p_nom_max": 0.0}, True),  # cannot be built
+        ({"p_nom": 10.0, "build_year": 2000}, True),  # retired by 2040
+    ],
+)
+def test_zero_emission_feasibility_check_needs_an_offset_that_can_produce(
+    multi_period_base_network,
+    tmp_path,
+    offset,
+    raises,
+):
+    """A negative-emission generator switches the check off only if it can produce in the horizon."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    n.add("Carrier", "beccs", co2_emissions=-0.3)
+    attrs = {"build_year": 2025, "lifetime": 30, **offset}
+    n.add("Generator", "offset", bus="z1", carrier="beccs", **attrs)
+
+    if raises:
+        with pytest.raises(ValueError, match="gas1"):
+            check_zero_emission_feasibility(n, 2040, config)
+    else:
+        check_zero_emission_feasibility(n, 2040, config)

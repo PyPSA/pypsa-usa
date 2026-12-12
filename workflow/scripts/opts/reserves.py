@@ -11,25 +11,11 @@ import numpy as np
 import pandas as pd
 import pypsa
 from linopy import merge
-from opts._helpers import get_region_buses
+from opts._helpers import get_region_buses, get_zero_emission_periods
 from pypsa.descriptors import nominal_attrs
 from xarray import DataArray
 
 logger = logging.getLogger(__name__)
-
-
-def _get_zero_emission_periods(n, config):
-    """Return the set of planning horizons where the national (all-region) CO2 limit is 0.
-
-    Used to exclude emitting generators from ERM capacity credit in periods
-    where fossil dispatch is completely prohibited.
-    """
-    try:
-        co2_lims = pd.read_csv(config["electricity"]["regional_Co2_limits"])
-    except (KeyError, FileNotFoundError, TypeError):
-        return set()
-    mask = (co2_lims["regions"].str.strip() == "all") & (co2_lims["limit"] == 0)
-    return set(co2_lims.loc[mask, "planning_horizon"])
 
 
 def define_SU_reserve_constraints(n, sns):
@@ -492,7 +478,7 @@ def add_ERM_constraints(n, snapshots, config=None, snakemake=None, regional_erm_
         erm_dict = default_erm
 
     # Identify planning horizons where fossil cannot count toward ERM (CO2 limit = 0)
-    zero_emission_periods = _get_zero_emission_periods(n, config)
+    zero_emission_periods = get_zero_emission_periods(n, config)
     emitting_carriers = set(n.carriers.index[n.carriers.co2_emissions.fillna(0) > 0])
     if zero_emission_periods:
         logger.info(
