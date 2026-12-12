@@ -140,6 +140,65 @@ def test_sector_weather_year_is_checked_at_workflow_start(tmp_path, sector):
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(("setting", "rejected"), [("true", True), ("false", False), ("auto", False)])
+def test_reinforcement_without_interconnection_cost_is_checked_at_workflow_start(tmp_path, setting, rejected):
+    """An explicit ``true`` does nothing while ``renewable_interconnection_costs.enable`` is off (the default)."""
+    configfile = tmp_path / "reinforcement.yaml"
+    configfile.write_text(
+        f"costs:\n  regional:\n    renewable_interconnection_costs:\n      reinforcement_component: {setting}\n",
+    )
+    result = subprocess.run(
+        ["snakemake", "--list", "--configfile", str(configfile)],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = result.stdout + result.stderr
+    assert (result.returncode != 0) == rejected, output
+    assert ("reinforcement_component: true has no effect" in output) == rejected
+
+
+def _list_rules(tmp_path, costs_yaml: str) -> subprocess.CompletedProcess:
+    configfile = tmp_path / "regional.yaml"
+    configfile.write_text(costs_yaml)
+    return subprocess.run(
+        ["snakemake", "--list", "--configfile", str(configfile)],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+@pytest.mark.fast
+def test_removed_regional_multipliers_block_names_the_new_keys(tmp_path):
+    """The old block fails with where each key went, not with the schema's "additional properties"."""
+    result = _list_rules(tmp_path, "costs:\n  regional_multipliers:\n    renewable_interconnection: true\n")
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "costs.regional_multipliers was replaced by costs.regional" in output
+    assert "costs.regional_multipliers.enable -> costs.regional.capex_multipliers.source" in output
+    assert (
+        "costs.regional_multipliers.renewable_interconnection -> costs.regional.renewable_interconnection_costs.enable"
+    ) in output
+    assert "Additional properties" not in output
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("source", ["reeds_county", "eia_state", "none"])
+def test_interconnection_cost_parses_under_every_multiplier_source(tmp_path, source):
+    """The interconnection cost, with an explicit reinforcement ``true``, does not need the county multipliers."""
+    result = _list_rules(
+        tmp_path,
+        "costs:\n  regional:\n"
+        f"    capex_multipliers:\n      source: {source}\n"
+        "    renewable_interconnection_costs:\n      enable: true\n      reinforcement_component: true\n",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.fast
 def test_hydrogen_sector_keeps_the_electricity_demand():
     """E-H adds hydrogen to the electricity only demand, without the end-use sectors of G."""
     result = subprocess.run(

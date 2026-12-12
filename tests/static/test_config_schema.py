@@ -111,7 +111,12 @@ def test_typo_in_closed_subtree_is_rejected(schema):
         (("costs", "atb", "model_case"), "Market"),  # 2024 ATB label, gone from the 2025 ATB
         (("renewable_land_access",), "refrence"),
         (("renewable", "dataset"), "reed"),
-        (("costs", "regional_multipliers", "renewable_interconnection"), "yes"),
+        (("costs", "regional", "capex_multipliers", "source"), "reeds"),
+        (("costs", "regional", "capex_multipliers", "source"), True),
+        (("costs", "regional", "capex_multipliers", "source"), None),
+        (("costs", "regional", "renewable_interconnection_costs", "enable"), "yes"),
+        (("costs", "regional", "renewable_interconnection_costs", "reinforcement_component"), "yes"),
+        (("costs", "regional", "renewable_interconnection_costs", "reinforcement_component"), "Auto"),
     ],
 )
 def test_bad_enum_values_are_rejected(path, bad_value, schema):
@@ -121,6 +126,48 @@ def test_bad_enum_values_are_rejected(path, bad_value, schema):
         node = node[key]
     node[path[-1]] = bad_value
     with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("value", ["auto", True, False])
+def test_interconnection_reinforcement_accepts_auto_and_booleans(value, schema):
+    cfg = copy.deepcopy(_merged("config.default.yaml"))
+    interconnection = cfg["costs"]["regional"]["renewable_interconnection_costs"]
+    assert interconnection["reinforcement_component"] == "auto"
+    interconnection["reinforcement_component"] = value
+    jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("source", ["reeds_county", "eia_state", "none"])
+@pytest.mark.parametrize("interconnection", [True, False])
+def test_capex_multiplier_sources_are_valid_with_and_without_the_interconnection_cost(source, interconnection, schema):
+    cfg = copy.deepcopy(_merged("config.default.yaml"))
+    assert cfg["costs"]["regional"]["capex_multipliers"]["source"] == "reeds_county"
+    cfg["costs"]["regional"]["capex_multipliers"]["source"] = source
+    cfg["costs"]["regional"]["renewable_interconnection_costs"]["enable"] = interconnection
+    jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("costs", "regional_multipliers"),
+        ("costs", "regional", "enable"),
+        ("costs", "regional", "capex_multipliers", "enable"),
+        ("costs", "regional", "renewable_interconnection_costs", "reinforcement"),
+    ],
+)
+def test_removed_and_misplaced_regional_cost_keys_are_rejected(path, schema):
+    """``costs: regional_multipliers`` is gone, and its old key names have no place in ``costs: regional``."""
+    cfg = copy.deepcopy(_merged("config.default.yaml"))
+    node = cfg
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = {"enable": True} if path[-1] == "regional_multipliers" else True
+    with pytest.raises(jsonschema.ValidationError, match="Additional properties"):
         jsonschema.validate(cfg, schema)
 
 

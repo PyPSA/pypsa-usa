@@ -66,7 +66,12 @@ def load_reeds_sites(tech: str, inputs, params, tech_config: dict):
             threshold_m=reeds_vre.floating_depth_threshold(tech, tech_config),
         )
     if inputs.get("reeds_interconnection"):
-        costs = reeds_vre.load_interconnection_costs(inputs.reeds_interconnection, tech, params.dollar_year)
+        costs = reeds_vre.load_interconnection_costs(
+            inputs.reeds_interconnection,
+            tech,
+            params.dollar_year,
+            include_reinforcement=bool(params.get("interconnection_reinforcement", False)),
+        )
         sites = sites.join(costs, on="sc_point_gid")
         missing = sites["interconnection_cost"].isna()
         if missing.any():
@@ -835,7 +840,15 @@ if __name__ == "__main__":
             attrs={
                 "units": "USD/MW (overnight)",
                 "dollar_year": int(snakemake.params.dollar_year),
-                "source": "ReEDS cost_total_trans_usd_per_mw, capacity-weighted per bus",
+                "source": "ReEDS "
+                + " + ".join(
+                    reeds_vre.interconnection_cost_fields(
+                        tech,
+                        bool(snakemake.params.get("interconnection_reinforcement", False)),
+                    ),
+                )
+                + ", capacity-weighted per bus",
+                "network_reinforcement": int(bool(snakemake.params.get("interconnection_reinforcement", False))),
             },
         )
         priced = np.isfinite(ds[RENEWABLE_INTERCONNECTION_COL].values)

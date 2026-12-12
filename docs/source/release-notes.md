@@ -5,6 +5,36 @@
 
 ### Breaking changes
 
+- **`costs: regional_multipliers` is now `costs: regional`.** The block is split by what each
+  setting does, and the multiplier source is named:
+
+  ```yaml
+  costs:
+    regional:
+      capex_multipliers:                 # scale overnight capex by location
+        source: reeds_county             # reeds_county | eia_state | none
+        column_to_tech: {...}            # used by reeds_county
+      renewable_interconnection_costs:   # ReEDS per-site cost for wind and solar
+        enable: false
+        reinforcement_component: auto    # auto | true | false
+  ```
+
+  | Old key under `costs: regional_multipliers` | New key under `costs: regional` |
+  |---|---|
+  | `enable: true` | `capex_multipliers: source: reeds_county` |
+  | `enable: false` | `capex_multipliers: source: eia_state` |
+  | `column_to_tech` | `capex_multipliers: column_to_tech` |
+  | `renewable_interconnection` | `renewable_interconnection_costs: enable` |
+  | `renewable_interconnection_reinforcement` | `renewable_interconnection_costs: reinforcement_component` |
+
+  A config that still has `costs: regional_multipliers` stops when it is read, with this
+  mapping in the error. Translated this way a config gives the same results, with one
+  exception: the interconnection cost no longer needs the county multipliers. With
+  `enable: false` the old `renewable_interconnection: true` was ignored; set
+  `renewable_interconnection_costs: enable: false` to keep it off. Two settings are new:
+  `source: none` applies no regional capex multiplier at all (the EIA state multipliers could
+  not be turned off before), and the interconnection cost can be used with `source: eia_state`
+  or `none`.
 - **`costs: ptc_modifier` is grossed up by the tax rate, as ATB and ReEDS do.**
   A production tax credit set through the override was levelized as
   `credit * CRF(recovery period) / CRF(10 years)`; ATB, the source of the
@@ -26,6 +56,27 @@
 
 These change results for the runs they affect.
 
+- **The ReEDS wind and solar interconnection cost leaves out network reinforcement on
+  county networks** (issue #1015). With
+  `costs: regional: renewable_interconnection_costs: enable: true` the per-site cost was
+  ReEDS's total, which includes network reinforcement: upgrades of the existing grid between
+  the point of interconnection and a load centre. On a network with
+  `model_topology: topological_boundaries: county` the model's own expandable lines already
+  represent those upgrades, so the cost was counted twice; ReEDS drops it at county
+  resolution for the same reason. The new
+  `reinforcement_component: auto | true | false` (default `auto`) decides:
+  `auto` leaves reinforcement out with `county` boundaries (spur line + point of
+  interconnection, plus the radial export cable offshore) and keeps it with `reeds_zone` and
+  `state`, where no model line covers upgrades inside a zone; `true` and `false` override
+  this. Results therefore change only for county runs, or with an explicit `false`: with
+  the default `topological_boundaries: reeds_zone` the cost is the ReEDS total, as before.
+  On land reinforcement is most of the total: without it the median site falls from about
+  453,000 to 63,000 USD/MW (2023 USD). An explicit `true` while the interconnection cost is
+  off is rejected when the config is read. Snakemake's default rerun triggers rebuild every
+  `profile_{tech}_s{simpl}.nc` once (the rule has a new param and its script changed).
+  Under `--rerun-triggers mtime` existing profiles are kept; `add_electricity` then stops
+  with an error if a profile's interconnection cost was built with the other reinforcement
+  setting, until `build_renewable_profiles` is rerun.
 - **A balancing area cut by the model footprint brings in only its share of EIA demand**
   (`electricity: demand: profile: eia`). Each balancing area's demand was spread over its
   buses inside the footprint, so a footprint holding a small part of an area (PACW and WALC

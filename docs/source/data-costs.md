@@ -60,16 +60,67 @@ Carrier names must match the keys in `ATB_TECH_MAPPER` (`workflow/scripts/consta
 
 `build_cost_data` writes one row per `(pypsa-name, parameter, atb_scenario, atb_model_case)` into `resources/costs/costs_{year}.csv`, so every ATB combination is available without rerunning the rule. Scenario-independent rows (EGS supply curves, transmission costs, emissions factors) carry `NA` in the scenario columns and apply universally. The `load_costs` helper in `_helpers.py` reads the config and selects the right row per carrier before pivoting, so changing `costs.atb` only requires re-running the downstream rules — not `build_cost_data`.
 
-To reflect regional differences, capital costs are adjusted using [EIA state-level CapEx multipliers](https://www.eia.gov/analysis/studies/powerplants/capitalcost/pdf/capital_cost_AEO2020.pdf).
+(regional-generator-costs)=
+### Regional generator costs
 
-### Regional capital costs from ReEDS
+The ATB gives one national cost per technology. `costs: regional` adjusts the capital cost of new generators and storage by location, from three sources:
 
-With `costs: regional_multipliers: enable` (on by default), new generators and storage take regional capital costs from NREL ReEDS instead:
+| Source | What it changes | Resolution | Carriers | Setting |
+|---|---|---|---|---|
+| ReEDS county multipliers (`reg_cap_cost_diff_default.csv`) | Overnight capex, scaled by `1 + x` | County | Those in `column_to_tech`: batteries, coal, biomass, gas CC and CT, hydrogen turbines, nuclear, SMR | `capex_multipliers: source: reeds_county` (default) |
+| [EIA state multipliers](https://www.eia.gov/analysis/studies/powerplants/capitalcost/pdf/capital_cost_AEO2020.pdf) | Capital cost, scaled | State | Nuclear, CCGT, OCGT, coal, geothermal, solar, onshore wind, hydro | `capex_multipliers: source: eia_state`, and the fallback under `reeds_county` |
+| ReEDS interconnection costs (`interconnection_{land,offshore}.h5`) | Grid-connection cost, replaced by a per-site value (USD/MW) | Supply-curve site, averaged per bus | Onshore wind, solar, offshore wind | `renewable_interconnection_costs: enable` (off by default) |
 
-- **County overnight-capex multipliers**: `reg_cap_cost_diff_default.csv` gives each county a relative capex difference per ReEDS technology group, applied as `1 + x` to the overnight capex only; FOM, grid connection and construction financing are unchanged. `column_to_tech` maps the groups to carriers, and each bus takes the value of the county it lies in. A generator that clustering merges keeps the capacity-weighted mean of its members' multipliers, in every investment period; storage and carriers first added to the clustered network take the county of the clustered bus. Carriers not mapped keep the EIA state multipliers, and with `column_to_tech: null` no carrier takes a county multiplier.
-- **Wind and solar interconnection cost** (`renewable_interconnection`, off by default): each ReEDS supply-curve site carries its spur-line, point-of-interconnection and network-reinforcement cost (the radial export cable offshore). `build_renewable_profiles` places the sites in the bus regions and takes their capacity-weighted mean per bus, in `costs: dollar_year`. It replaces the ATB's uniform grid-connection cost; buses without a site keep the ATB cost, and these carriers skip the EIA state multiplier. Where clustering merges generators with and without a site, only the share of the capacity that has one swaps the ATB grid connection for the ReEDS cost. The supply curves and site maps come from Zenodo (`rule retrieve_reeds_vre_file`) in the variant `renewable_land_access` selects, and fixed-bottom and floating offshore sites are split at the `renewable: offwind` depth limit with GEBCO. The mean covers every site in a bus region, uneconomic ones included, while builds go to the cheapest sites first; with large bus regions (coarse `simpl`) it therefore overstates the cost, which is why the default is `false`; turn it on for a fine `simpl`. Supply-curve bins that resolve this are left to [#849](https://github.com/PyPSA/pypsa-usa/issues/849).
+```yaml
+costs:
+  regional:
+    capex_multipliers:
+      source: reeds_county             # reeds_county | eia_state | none
+      column_to_tech: {...}            # ReEDS technology group -> carriers
+    renewable_interconnection_costs:
+      enable: false
+      reinforcement_component: auto    # auto | true | false
+```
 
-Both are annualized at the carrier's capital charge rate, and each investment period prices its new builds with that year's costs. The ReEDS tables and their release are listed in `workflow/repo_data/costs/README.md`.
+Each carrier takes one adjustment, the first that applies:
+
+1. The ReEDS interconnection cost, for wind and solar when it is enabled.
+2. The ReEDS county multiplier, for a carrier in `column_to_tech` under `source: reeds_county`.
+3. The EIA state multiplier, for a carrier in the EIA list under `reeds_county` or `eia_state`.
+4. Otherwise the national ATB cost. `source: none` applies no multiplier to any carrier.
+
+With the defaults, gas, coal, nuclear, biomass and batteries take the county multiplier; onshore wind, solar, geothermal and hydro take the state multiplier; and offshore wind is not adjusted. The two blocks are independent: the interconnection cost works with every `source`.
+
+All regional costs are annualized at the carrier's capital charge rate, and each investment period prices its new builds with that year's costs. The ReEDS tables and their release are listed in `workflow/repo_data/costs/README.md`.
+
+#### Capex multipliers
+
+- **`reeds_county`**: each county has a relative capex difference per ReEDS technology group. It scales the overnight capex only; FOM, grid connection and construction financing are unchanged. Each bus takes the value of the county it lies in. Set `column_to_tech: null` to give no carrier a county multiplier.
+- **`eia_state`**: each generator takes the multiplier of its state.
+- **Clustering**: a generator that clustering merges keeps the capacity-weighted mean of its members' county multipliers. Storage and carriers first added to the clustered network take the county of the clustered bus.
+
+#### Wind and solar interconnection costs
+
+With `renewable_interconnection_costs: enable: true`, the ATB's uniform grid-connection cost of wind and solar is replaced by the cost of the ReEDS supply-curve sites in each bus region:
+
+- **What is summed**: the spur line and the point of interconnection, plus the radial export cable offshore, in `costs: dollar_year`.
+- **Per bus**: `build_renewable_profiles` places the sites in the bus regions and takes their capacity-weighted mean. A bus without a site keeps the ATB cost. Where clustering merges generators with and without a site, only the share of capacity that has one takes the ReEDS cost.
+- **Inputs**: the supply curves and site maps come from Zenodo (`rule retrieve_reeds_vre_file`), in the variant `renewable_land_access` selects. Fixed-bottom and floating offshore sites are split at the `renewable: offwind` depth limit.
+
+**Network reinforcement.** ReEDS also prices upgrades of the existing grid between the point of interconnection and a load centre. On land this is about 86% of the median ReEDS total. `reinforcement_component` sets whether it is added:
+
+| `reinforcement_component` | `model_topology: topological_boundaries` | Reinforcement | Why |
+|---|---|---|---|
+| `auto` (default) | `county` | Left out | The model's own expandable lines between buses represent those upgrades, so adding the cost counts it twice. ReEDS drops it at county resolution too. |
+| `auto` (default) | `reeds_zone` (default), `state` | Added | No model line covers upgrades inside a zone, so the cost would otherwise disappear. |
+| `true` | any | Added | |
+| `false` | any | Left out | |
+
+`true` is rejected while `enable` is `false`. Each profile records the choice, and `add_electricity` refuses a profile built with the other one; rerun `build_renewable_profiles` if it does.
+
+:::{note}
+The interconnection cost is off by default. The per-bus mean covers every site in a bus region, uneconomic ones included, while builds go to the cheapest sites first. With large bus regions (a coarse `simpl`) it therefore overstates the cost. Turn it on for a fine `simpl`; supply-curve bins that resolve this are tracked in [#849](https://github.com/PyPSA/pypsa-usa/issues/849).
+:::
 
 ### Regional transmission costs from ReEDS
 
