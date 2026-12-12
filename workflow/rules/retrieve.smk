@@ -360,6 +360,7 @@ rule retrieve_nrel_exclusion_artifact:
 
 
 from godeeep_cf_registry import resolve_cf
+from simpl_weighting_config import cf_request_config
 
 # GODEEEP climate scenarios; the scenario is a directory/record component, never
 # part of the CF file name (see godeeep_cf_registry.cf_filename).
@@ -377,10 +378,13 @@ def godeeep_cf_source(wildcards):
 
     A param, so that a changed source (e.g. ``local_root`` set after a Zenodo
     download) re-runs the rule instead of keeping the other source's file.
+    A pinned ``resource_weighting.base_weather_year`` file resolves as its own
+    year (``simpl_weighting_config.cf_request_config``).
     """
     family, year = re.match(r"(solar|wind)_gen_cf_(\d{4})", wildcards.cf_file).groups()
     technology = "solar" if family == "solar" else "onwind"
-    return resolve_cf(config, technology, planning_horizon=int(year)).location
+    request = cf_request_config(config, wildcards.scenario, int(year))
+    return resolve_cf(request, technology, planning_horizon=int(year)).location
 
 
 rule retrieve_godeeep_cf:
