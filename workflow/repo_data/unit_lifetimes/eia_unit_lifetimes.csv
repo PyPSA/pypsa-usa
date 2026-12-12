@@ -1,0 +1,5 @@
+technology_description,carrier,lifetime_years,basis,us_median_survival_age,us_surviving_share_40,us_surviving_share_55,us_units,us_capacity_mw,ca_median_survival_age,data_source
+Natural Gas Fired Combined Cycle,CCGT,55,US median not reached: 88 % of eligible capacity still operating at 55 y (83 % at 40 y); prior value kept,,0.8255,0.8763,2349,357886.5,37,"PUDL out_eia__yearly_generators, report year 2024 (pudl.sqlite 2025-02-11)"
+Natural Gas Fired Combustion Turbine,OCGT,53,"US capacity-weighted median survival age (29 % operating at 55 y, 89 % at 40 y)",53,0.8938,0.2927,3197,187765.0,49,"PUDL out_eia__yearly_generators, report year 2024 (pudl.sqlite 2025-02-11)"
+Natural Gas Steam Turbine,OCGT,64,"US capacity-weighted median survival age (71 % operating at 55 y, 94 % at 40 y)",64,0.9394,0.7085,1496,177879.7,63,"PUDL out_eia__yearly_generators, report year 2024 (pudl.sqlite 2025-02-11)"
+Natural Gas Internal Combustion Engine,OCGT,55,US median not reached: 81 % of eligible capacity still operating at 55 y (91 % at 40 y); prior value kept,,0.9057,0.8056,2495,7521.6,,"PUDL out_eia__yearly_generators, report year 2024 (pudl.sqlite 2025-02-11)"

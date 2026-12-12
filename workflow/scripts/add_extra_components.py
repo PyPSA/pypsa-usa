@@ -39,6 +39,7 @@ from regional_cost import (
 )
 from shapely.geometry import Point
 from tax_credits import check_tax_credit_years
+from unit_lifetimes import cost_lifetime
 
 idx = pd.IndexSlice
 
@@ -204,7 +205,9 @@ def attach_storageunits(n, costs, elec_opts, investment_year, bus_multipliers=No
             cyclic_state_of_charge=True,
             cyclic_state_of_charge_per_period=True,  # pypsa v1 flipped this default to False
             build_year=investment_year,
-            lifetime=costs.at[carrier, "lifetime"],
+            # technical lifetime; cost_recovery_period_years only enters the
+            # annuity behind annualized_capex_fom
+            lifetime=cost_lifetime(costs, carrier),
         )
 
 
@@ -476,7 +479,7 @@ def split_retirement_gens(
         marginal_cost=expanding.marginal_cost,
         capital_cost=expanding.capital_cost,
         build_year=n.investment_periods[0],
-        lifetime=expanding.carrier.map(costs.lifetime).fillna(np.inf),
+        lifetime=expanding.carrier.map(lambda c: cost_lifetime(costs, c)),
         p_min_pu=expanding.p_min_pu,
         p_max_pu=expanding.p_max_pu,
         land_region=expanding.land_region,
@@ -540,7 +543,9 @@ def attach_multihorizon_existing_generators(
         p_max_pu=gens.p_max_pu,
         capital_cost=capital_cost.to_numpy(),
         build_year=investment_year,
-        lifetime=gens.carrier.map(costs.lifetime),
+        # technical lifetime; cost_recovery_period_years only enters the annuity
+        # behind annualized_capex_fom (capital_cost above)
+        lifetime=gens.carrier.map(lambda c: cost_lifetime(costs, c)),
         land_region=gens.land_region,
     )
     vom = gens.get("vom_cost", pd.Series(np.nan, index=gens.index))
@@ -606,7 +611,9 @@ def attach_multihorizon_egs(
     if gens.empty or len(n.investment_periods) == 1:
         return
 
-    lifetime = 25  # Following EGS supply curves by Aljubran et al. (2024)
+    # Technical lifetime, following EGS supply curves by Aljubran et al. (2024).
+    # It feeds no annuity here: capital_cost is the add_electricity annuity scaled by learning.
+    lifetime = 25
     base_year = n.investment_periods[0]
     learning_ratio = costs.loc["EGS", "capex_per_kw"] / costs_dict[base_year].loc["EGS", "capex_per_kw"]
     capital_cost = learning_ratio * gens["capital_cost"]
@@ -728,7 +735,7 @@ def attach_multihorizon_new_generators(n, costs, carriers, investment_year, bus_
             marginal_cost=costs.at[carrier, "marginal_cost"],
             efficiency=costs.at[carrier, "efficiency"],
             build_year=investment_year,
-            lifetime=costs.at[carrier, "lifetime"],
+            lifetime=cost_lifetime(costs, carrier),
             p_max_pu=p_max_pu_t if p_max_pu_t is not None else 1,
             ramp_limit_up=existing_gens.ramp_limit_up.mean() or 1,
             ramp_limit_down=existing_gens.ramp_limit_down.mean() or 1,
