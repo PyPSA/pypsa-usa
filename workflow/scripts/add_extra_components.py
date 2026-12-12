@@ -18,6 +18,8 @@ from _helpers import (
 from add_electricity import VRE_PROFILE_CARRIERS, add_missing_carriers
 from constants import (
     BECCS_CO2_REMOVAL,
+    EGS_ANNUALIZED_CAPEX_COL,
+    EGS_FOM_COL,
     GENERATOR_CAPEX_STRATEGIES,
     HOURS_PER_YEAR,
     REGIONAL_MULTIPLIER_COL,
@@ -38,7 +40,7 @@ from regional_cost import (
     renewable_interconnection_capital_cost,
 )
 from shapely.geometry import Point
-from tax_credits import check_tax_credit_years
+from tax_credits import carrier_itc, check_tax_credit_years, supply_curve_capital_cost
 
 idx = pd.IndexSlice
 
@@ -609,7 +611,20 @@ def attach_multihorizon_egs(
     lifetime = 25  # Following EGS supply curves by Aljubran et al. (2024)
     base_year = n.investment_periods[0]
     learning_ratio = costs.loc["EGS", "capex_per_kw"] / costs_dict[base_year].loc["EGS", "capex_per_kw"]
-    capital_cost = learning_ratio * gens["capital_cost"]
+    # each vintage takes the ITC of its build year off the annualized supply-curve capex
+    itc = carrier_itc(costs, "EGS")
+    cols = [EGS_ANNUALIZED_CAPEX_COL, EGS_FOM_COL]
+    if all(c in gens.columns for c in cols) and gens[cols].notna().all().all():
+        capital_cost = learning_ratio * supply_curve_capital_cost(gens[cols[0]], gens[cols[1]], itc)
+    elif itc > 0:
+        raise ValueError(
+            f"EGS generators carry no {EGS_ANNUALIZED_CAPEX_COL}/{EGS_FOM_COL} (network built before they "
+            "existed): rebuild add_electricity to apply costs.itc_modifier.EGS.",
+        )
+    else:
+        capital_cost = learning_ratio * gens["capital_cost"]
+    if itc > 0:
+        logger.info(f"EGS {investment_year}: ITC {itc:.3f} on the annualized supply-curve capex, none on fixed O&M.")
     n.add(
         "Generator",
         gens.index,
@@ -1605,7 +1620,8 @@ def main(snakemake) -> None:
     if not snakemake.config["conventional"]["dynamic_fuel_price"].get("enable", False):
         apply_power_fuel_prices(n, costs_dict)
 
-    # The ITC is in the capital costs already (capital charge rate, load_costs)
+    # The ITC is in the capital costs already (capital charge rate, load_costs; EGS per vintage in
+    # attach_multihorizon_egs)
     apply_ptc(n, costs_dict)
     apply_max_annual_growth_rate(n, snakemake.config["costs"]["max_growth"])
     add_nice_carrier_names(n, snakemake.config)

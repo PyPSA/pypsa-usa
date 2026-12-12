@@ -27,6 +27,8 @@ from _helpers import (
     weighted_avg,
 )
 from constants import (
+    EGS_ANNUALIZED_CAPEX_COL,
+    EGS_FOM_COL,
     REGIONAL_MULTIPLIER_COL,
     RENEWABLE_INTERCONNECTION_COL,
     RENEWABLE_INTERCONNECTION_SHARE_COL,
@@ -41,6 +43,7 @@ from regional_cost import (
     renewable_interconnection_enabled,
 )
 from sklearn.neighbors import BallTree
+from tax_credits import carrier_itc, supply_curve_capital_cost
 
 idx = pd.IndexSlice
 
@@ -1094,19 +1097,29 @@ def attach_egs(
 
         # columns must be renamed to refer to the right quantities for pypsa to read it correctly
         logger.info(f"Using {drilling_cost} EGS drilling costs.")
-        df_specs = df_specs.rename(
-            columns={
-                ("advanced_capex_usd_kw" if drilling_cost == "advanced" else "capex_usd_kw"): "capital_cost",
-                "avail_capacity_mw": "p_nom_max",
-                "fixed_om": "fixed_om",
-            },
-        )
+        capex_col = "advanced_capex_usd_kw" if drilling_cost == "advanced" else "capex_usd_kw"
+        df_specs = df_specs.rename(columns={"avail_capacity_mw": "p_nom_max"})
 
         # TODO: come up with proper values for these params
 
-        df_specs["capital_cost"] = 1000 * (
-            df_specs["capital_cost"] * calculate_annuity(capital_recovery_period, discount_rate) + df_specs["fixed_om"]
-        )  # convert and annualize USD/kW to USD/MW-year
+        # annualized capex and fixed O&M are kept apart, so that every vintage takes
+        # the ITC of its build year off the capex alone (add_extra_components)
+        df_specs[EGS_ANNUALIZED_CAPEX_COL] = df_specs[capex_col] * calculate_annuity(
+            capital_recovery_period,
+            discount_rate,
+        )
+        df_specs[EGS_FOM_COL] = df_specs["fixed_om"]
+        itc = carrier_itc(costs, car)
+        df_specs["capital_cost"] = supply_curve_capital_cost(
+            df_specs[EGS_ANNUALIZED_CAPEX_COL],
+            df_specs[EGS_FOM_COL],
+            itc,
+        )  # USD/MW-year
+        if itc > 0:
+            logger.info(
+                f"EGS {n.investment_periods[0]}: ITC {itc:.3f} on the annualized supply-curve capex, "
+                "none on fixed O&M.",
+            )
         df_specs["efficiency"] = 1.0
 
         df_specs = df_specs.loc[~(df_specs.index == "nan")]
@@ -1190,6 +1203,10 @@ def attach_egs(
                 build_year=n.investment_periods[0],
                 lifetime=capital_recovery_period,
                 land_region=bus_list,
+                **{
+                    EGS_ANNUALIZED_CAPEX_COL: df_q[EGS_ANNUALIZED_CAPEX_COL].to_numpy(),
+                    EGS_FOM_COL: df_q[EGS_FOM_COL].to_numpy(),
+                },
             )
 
 

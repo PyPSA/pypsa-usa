@@ -94,6 +94,17 @@ These change results for the runs they affect.
   is None, and the next period's solve stopped on a `ConsistencyError` naming
   them. `solve_network` now gives those rows an empty bus after each period;
   their shadow prices are kept.
+- **`costs: itc_modifier` reaches EGS.** EGS is priced from its supply curve,
+  and `attach_egs` folded the annualized capex and the fixed O&M into one
+  capital cost without reading the cost table, so an ITC set for EGS changed
+  only the table's EGS row, which no network value is built from. `add_electricity`
+  now keeps the annualized supply-curve capex and the fixed O&M of each site
+  in the generator columns `egs_annualized_capex_per_kw` and
+  `egs_opex_fixed_per_kw`, and every EGS vintage takes the ITC of its build
+  year off the capex alone. Fixed O&M gets no credit (see {ref}`data-costs`).
+  Runs without an EGS credit are unchanged. A multi-period network built by `add_electricity`
+  before this change raises in `add_extra_components` when an EGS credit is
+  set; rebuild it.
 
 ## v1.1.0 (2026-12-05)
 
