@@ -22,6 +22,43 @@
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
 
+### New features
+
+- **`clustering.resolution` sets the spatial resolution of each asset class.** A new block
+  sets, per asset class (thermal, renewable, hydro, storage) and per axis (`existing`,
+  `new_build`), whether assets keep their own row (`base`), are merged per `{simpl}` region
+  (`resource_region`) or per cluster bus (`cluster`); see {ref}`clustering-resolution`.
+  Invalid cells are rejected when the workflow starts, each with the reason.
+  - **Results do not move by default.** The default block is what a plain integer
+    `{clusters}` always meant (formerly `m`): existing thermal plants and storage merged per
+    cluster bus, renewables per `{simpl}` region, hydro per `{simpl}` bus. `all` still keeps every
+    row on a network that keeps its lines, and still merges every asset class per zone on a
+    transport model (`transmission_network: reeds`).
+  - **The letters `m`/`s`/`c`/`a` are deprecated** for one release: each is translated into
+    a fixed block, with a warning. A lettered `scenario: clusters` entry together with a
+    non-default block is an error; a lettered network outside `scenario: clusters` (as
+    `docs_figures` builds) takes the block of its letter.
+    `clustering: cluster_network: exclude_carriers` is deprecated the same way (each generator
+    carrier becomes an override at its native level; a storage carrier listed there follows
+    `existing.storage`, as storage always did). One edge case changed: with `N` equal to the
+    number of `{simpl}` buses and no generator carrier left to merge (`Na`, for one), storage
+    is now merged per bus, where clustering used to be skipped.
+  - New thermal capacity is still a copy of each existing extendable thermal row, so with
+    `existing.thermal: base` the copies are per unit; a warning says so.
+  - `cluster_network` writes the resolved block into `n.meta["clustering_resolution"]` and
+    records it next to the network (`elec_s{simpl}_c{clusters}.resolution.yaml`); a stamp file
+    per block among its inputs makes a changed block rebuild the clustered network even under
+    `--rerun-triggers mtime`, while a dry run with another block leaves a finished run up to
+    date;
+    `add_extra_components` refuses a network clustered under another block. The first run
+    after this change rebuilds `cluster_network` once in every existing run directory.
+  - Generators and storage units carry three new string columns, `resource_region`,
+    `region_level` and `cf_source`, naming the `{simpl}` region and the capacity-factor rows
+    of each row ({doc}`model-components`). No value the model reads changes.
+  - The tutorial merges every asset class per cluster bus (an explicit block, the former
+    `4s`), which makes its network smaller than before: renewables are merged per cluster
+    bus instead of being kept per `{simpl}` region.
+
 ### Correctness fixes
 
 These change results for the runs they affect.

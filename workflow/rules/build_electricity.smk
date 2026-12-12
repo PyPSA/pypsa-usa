@@ -1265,6 +1265,7 @@ rule build_servm_load_weights:
 rule cluster_network:
     params:
         cluster_network=config_provider("clustering", "cluster_network"),
+        resolution=config_provider("clustering", "resolution", default=None),
         conventional_carriers=config_provider("electricity", "conventional_carriers"),
         renewable_carriers=config_provider("electricity", "renewable_carriers"),
         aggregation_strategies=config_provider("clustering", "aggregation_strategies"),
@@ -1281,6 +1282,7 @@ rule cluster_network:
         s_max_pu=config_provider("lines", "s_max_pu", default=0.7),
     input:
         network=NETWORKS + "{interconnect}/elec_s{simpl}_l_pp.pkl",
+        resolution_stamp=clustering_resolution_stamp,
         regions_onshore=GEOSPATIAL + "{interconnect}/regions_onshore_s{simpl}.geojson",
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore_s{simpl}.geojson",
         custom_busmap=(
@@ -1300,6 +1302,7 @@ rule cluster_network:
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
     output:
         network=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.nc",
+        resolution=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.resolution.yaml",
         regions_onshore=GEOSPATIAL
         + "{interconnect}/regions_onshore_s{simpl}_{clusters}.geojson",
         regions_offshore=GEOSPATIAL
@@ -1338,6 +1341,10 @@ rule add_extra_components:
             if hour.isdigit()
         },
         network=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.nc",
+        # not read: asked for so that a network without the record of its
+        # clustering.resolution block (built before the record existed) is rebuilt
+        resolution_record=NETWORKS
+        + "{interconnect}/elec_s{simpl}_c{clusters}.resolution.yaml",
         tech_costs=lambda wildcards: expand(
             COSTS + "costs_{year}.csv",
             year=config["scenario"]["planning_horizons"],
@@ -1372,6 +1379,11 @@ rule add_extra_components:
         ),
         transmission_network=config_provider("model_topology", "transmission_network"),
         costs=config_provider("costs"),
+        resolution=config_provider("clustering", "resolution", default=None),
+        exclude_carriers=config_provider(
+            "clustering", "cluster_network", "exclude_carriers", default=[]
+        ),
+        renewable_carriers=config_provider("electricity", "renewable_carriers"),
     output:
         NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}_ec.nc",
     log:

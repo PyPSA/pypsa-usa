@@ -303,9 +303,9 @@ Extendable assets stay on the left-hand side, so no MW is charged to the land tw
 a group whose existing capacity already exceeds its potential gets a right-hand side of
 zero rather than a negative one.
 
-With the `{clusters}` suffixes `m`/`a`/`c`, non-aggregated carriers keep their
-pre-clustering bus as `land_region`, so land limits are enforced at `{simpl}` resolution
-even when the transmission network is coarser.
+Carriers that `clustering.resolution` keeps below the cluster bus (renewables by default)
+keep their pre-clustering bus as `land_region`, so land limits are enforced at `{simpl}`
+resolution even when the transmission network is coarser.
 
 EGS rows have one land region per site and resource quality tier, `"<land_region> EGS Q<q>"`,
 with one investment period or several: each tier is its own row of the supply curve with its

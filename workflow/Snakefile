@@ -73,7 +73,7 @@ localrules:
 wildcard_constraints:
     interconnect="usa|texas|western|eastern",
     simpl="[a-zA-Z0-9]*|all",
-    clusters="[0-9]+[msac]?|all",
+    clusters="[1-9][0-9]*[msac]?|all",
     ll="(v|c)([0-9\.]+|opt|all)|all",
     opts="[-+a-zA-Z0-9\.]*",
     sector="E(-G)?(-H)?",
@@ -375,6 +375,9 @@ rule dag:
 # The cluster-suffix figure needs the SAME {simpl} network clustered with each
 # of the four {clusters} wildcard variants, so strip any carrier-aggregation
 # suffix off the configured value and rebuild all four from the bare count.
+# The lettered ones are not in scenario.clusters, so each takes the block of its
+# letter whatever clustering.resolution the config carries (the tutorial has its
+# own block); the bare count takes the configured block.
 DOCS_CLUSTERS = str(config["scenario"]["clusters"][0])
 DOCS_CLUSTERS_N = (
     DOCS_CLUSTERS[:-1]

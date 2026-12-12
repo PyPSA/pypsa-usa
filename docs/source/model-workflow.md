@@ -108,9 +108,15 @@ non-netCDF metadata used downstream.
 | `add_sectors` | `add_sectors.py` (sector runs) | `..._ec_l{ll}_{opts}_{sector}.nc` |
 
 `cluster_network` reduces the network to its final `{clusters}` resolution (kmeans or
-modularity), with optional suffixes controlling how existing transmission is treated
-(see {doc}`config-spatial`). `add_extra_components` adds extendable storage
-(battery durations, pumped hydro) and other investment options.
+modularity); `clustering.resolution` decides which assets keep their own rows below the
+cluster bus (see {doc}`config-spatial` and {ref}`clustering-resolution`). It stores the
+block in `n.meta["clustering_resolution"]` and in `elec_s{simpl}_c{clusters}.resolution.yaml`
+next to the network, and reads a stamp file of the resolved block that is written anew
+whenever the two differ, so a changed block rebuilds the clustered network even under
+`--rerun-triggers mtime`;
+`add_extra_components` refuses a network clustered under a different block.
+`add_extra_components` adds extendable storage (battery durations, pumped hydro) and
+other investment options.
 `prepare_network` applies the `{ll}` transmission-limit scenario and the `{opts}`
 tokens — temporal resolution (`3h`, segmentation), emissions limits or prices, and
 per-carrier cost/potential adjustments ({doc}`model-constraints`). Power-only runs
