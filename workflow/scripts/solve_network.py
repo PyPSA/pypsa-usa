@@ -404,10 +404,17 @@ def _stash_prior_dispatch(n: pypsa.Network) -> dict:
     period, ten years earlier. A unit whose capacity fell between the periods can
     then not ramp down far enough, and the period is infeasible. With the frame
     empty, pypsa starts the period from ``p_init`` (unset: no ramp limit on the
-    first snapshot), as it does the first period. Bus ``p``, which pypsa rebuilds
-    for all snapshots from these frames, is kept too. The iterative transmission
-    solve (``skip_iterations: false``) refills the frames between its iterations,
-    so its later iterations still ramp the period's first snapshot up from zero.
+    first snapshot), as it does the first period: every period then starts from
+    the static initial state, so a unit with ``up_time_before`` 0 (set under
+    ``electricity.unit_commitment``) starts each period at zero output, and a
+    committable unit does not see its status of the previous period. Bus ``p``
+    and ``v_ang``, which pypsa rebuilds for all snapshots from these frames, are
+    kept too.
+
+    Not handled: the iterative transmission solve (``skip_iterations: false``)
+    refills the frames with zeros between its iterations, so its later
+    iterations ramp the period's first snapshot up from zero, which is infeasible
+    for a unit whose ``p_min_pu`` exceeds its ``ramp_limit_up``.
     """
     stash = {}
     for c in n.components:
@@ -420,7 +427,8 @@ def _stash_prior_dispatch(n: pypsa.Network) -> dict:
         stash[(c.name, attr)] = df
         c.dynamic[attr] = df.iloc[:, :0]
     if stash:
-        stash[("Bus", "p")] = n.components["Bus"].dynamic["p"]
+        for attr in ("p", "v_ang"):
+            stash[("Bus", attr)] = n.components["Bus"].dynamic[attr]
     return stash
 
 

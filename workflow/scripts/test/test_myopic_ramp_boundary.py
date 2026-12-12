@@ -197,6 +197,29 @@ def test_earlier_periods_keep_dispatch_link_flow_and_bus_injection(periods):
             pd.testing.assert_frame_equal(frame.loc[period], kept[period][key], obj=f"{key} {period}")
 
 
+def test_earlier_periods_keep_voltage_angles_on_a_meshed_network():
+    """Pypsa recomputes v_ang of every snapshot from bus p; the earlier rows must survive."""
+    periods = [2030, 2040, 2050]
+    n = _two_bus_network(periods)
+    n.add("Bus", "c")
+    n.add("Load", "load c", bus="c", p_set=40.0)
+    n.add("Line", ["a-c", "b-c", "a-b line"], bus0=["a", "b", "a"], bus1=["c", "c", "b"], x=0.1, s_nom=500.0)
+
+    kept = {}
+    for i, period in enumerate(periods):
+        stash = sn_module._stash_prior_dispatch(n) if i > 0 else {}
+        try:
+            status, _ = _solve(n, period)
+        finally:
+            sn_module._restore_prior_dispatch(n, stash, _period(n, period))
+        assert status == "ok"
+        kept[period] = n.buses_t.v_ang.loc[period].copy()
+        assert kept[period].abs().to_numpy().max() > 0
+
+    for period in periods[:-1]:
+        pd.testing.assert_frame_equal(n.buses_t.v_ang.loc[period], kept[period], obj=f"v_ang {period}")
+
+
 def test_stash_covers_link_p0_and_skips_empty_frames():
     n = _network()
     n.add("Bus", "c")
@@ -205,7 +228,7 @@ def test_stash_covers_link_p0_and_skips_empty_frames():
 
     stash = sn_module._stash_prior_dispatch(n)
 
-    assert set(stash) == {("Link", "p0"), ("Bus", "p")}  # generator dispatch is still unset
+    assert set(stash) == {("Link", "p0"), ("Bus", "p"), ("Bus", "v_ang")}  # generator dispatch is still unset
     assert n.links_t.p0.empty
     sn_module._restore_prior_dispatch(n, stash, _period(n, 2040))
     assert (n.links_t.p0["l"] == 1.0).all()
