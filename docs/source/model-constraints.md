@@ -429,7 +429,7 @@ limits are a **no-op when `electricity: imports` and `electricity: exports` are 
 A `region_2` entry that is itself inside the modeled footprint contributes no trade links, so
 internal AC lines between it and `region_1` escape the cap. In the shipped
 `CAISO_Imports` row this applies to `p8`, which is a California zone: in a California-only run
-the internal `p8`-`p9` corridor (~300 MW in the ReEDS/NARIS balancing-area table) is not
+the internal `p8`-`p9` corridor (~200 MW in the ReEDS/NARIS balancing-area table) is not
 counted against the CAISO import cap, understating simultaneous imports by roughly that
 corridor's rating. This is documented, not corrected.
 ```
