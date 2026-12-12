@@ -71,12 +71,12 @@ def remove_transformers(n):
             if col.startswith("bus"):
                 df[col] = df[col].map(trafo_map)
 
-    # Transfer additive bus statics (Pd, load_weight, LAF_state) from the
+    # Transfer additive bus statics (Pd, load_weight, LAF_state, LAF_ba) from the
     # buses about to be removed onto their surviving mapped bus, so demand
     # weight is conserved. min_count=1 keeps all-NaN groups NaN (the base
     # network carries LAF_state only on weight-bearing buses) instead of
     # coercing them to 0.
-    for col in ("Pd", "load_weight", "LAF_state"):
+    for col in ("Pd", "load_weight", "LAF_state", "LAF_ba"):
         if col in n.buses.columns:
             transferred = n.buses[col].groupby(trafo_map).sum(min_count=1)
             n.buses.loc[transferred.index, col] = transferred
@@ -110,6 +110,7 @@ def aggregate_to_substations(
             "Pd": "sum",
             "load_weight": "sum",
             "LAF_state": "sum",
+            "LAF_ba": "sum",
         },
         generator_strategies=generator_strategies,
     )
