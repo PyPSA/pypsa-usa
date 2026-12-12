@@ -17,7 +17,13 @@ import numpy as np
 import pandas as pd
 import pypsa
 import xarray as xr
-from _helpers import configure_logging, get_multiindex_snapshots, get_snapshots, lay_on_model_calendar
+from _helpers import (
+    EIA_BA_COLLAPSE,
+    configure_logging,
+    get_multiindex_snapshots,
+    get_snapshots,
+    lay_on_model_calendar,
+)
 from build_servm_load_weights import compose_busmaps
 from constants_sector import NAICS, VMT_UNIT_CONVERSION, DemandFuels
 from eia import EnergyDemand, TransportationDemand
@@ -63,15 +69,8 @@ DEMAND_KEY_FOLDS = {
 }
 
 #: Bus balancing areas (GIS shapes) that are published as one area by EIA.
-BA_DEMAND_KEYS = {
-    "^CISO.*": "CISO",
-    "^ERCO.*": "ERCO",
-    "^MISO.*": "MISO",
-    "^SPP.*": "SPP",
-    "^PJM.*": "PJM",
-    "^NYISO.*": "NYIS",
-    "^ISONE.*": "ISNE",
-}
+#: Shared with build_base_network, which groups ``LAF_ba`` by the same key.
+BA_DEMAND_KEYS = EIA_BA_COLLAPSE
 
 #: EIA balancing areas of the western interconnect that have no GIS shape, so no
 #: bus carries them. Their demand is dropped.
@@ -2469,6 +2468,12 @@ class WriteBalancingArea(WritePopulation):
     A cluster bus can span several balancing areas, so the areas are read from
     the base-network buses (``base_buses``, see :func:`load_base_buses`). Each
     cluster bus receives its share of every balancing area it overlaps.
+
+    Where the base buses carry ``LAF_ba`` (set by ``build_base_network`` over the
+    buses of the interconnect, before the model footprint is cut out), the share
+    is that one, so a balancing area only partly inside the footprint brings in
+    only that part of its demand. Without the column the weights are normalised
+    over the buses of the network, which gives a cut area all of its demand.
     """
 
     def __init__(self, n: pypsa.Network, base_buses: pd.DataFrame) -> None:
@@ -2476,23 +2481,35 @@ class WriteBalancingArea(WritePopulation):
         self.weights = self._build_weights(base_buses)
 
     def _build_weights(self, base_buses: pd.DataFrame) -> pd.DataFrame:
-        """Build the (balancing area x cluster bus) matrix; every row sums to one."""
+        """
+        Build the (balancing area x cluster bus) matrix.
+
+        A row sums to the share of the balancing area inside the network: one
+        without ``LAF_ba``, at most one with it.
+        """
+        national = "LAF_ba" in base_buses
+        if not national:
+            logger.warning(
+                "The base network has no LAF_ba column (built before it was added): balancing-area "
+                "weights are normalised over the network, so an area the footprint cuts brings in all "
+                "of its demand. Rebuild elec_base_network.nc to use the areas' shares.",
+            )
+        load_weight = pd.to_numeric(base_buses.load_weight, errors="coerce").fillna(0.0)
         df = pd.DataFrame(
             {
                 "bus": base_buses.bus,
                 "ba": base_buses.balancing_area.fillna("").astype(str).str.strip().replace(BA_DEMAND_KEYS, regex=True),
-                "load_weight": pd.to_numeric(base_buses.load_weight, errors="coerce").fillna(0.0),
+                "weight": pd.to_numeric(base_buses.LAF_ba, errors="coerce").fillna(0.0) if national else load_weight,
             },
         )
-        df = df[df.load_weight > 0]
 
-        blank = df.ba == ""
+        blank = (df.ba == "") & (load_weight > 0)
         if blank.any():
             logger.warning(
                 "%d buses have demand weight but no balancing area; they receive no demand.",
                 int(blank.sum()),
             )
-            df = df[~blank]
+        df = df[(df.ba != "") & (df.weight > 0)]
 
         unknown = ~df.bus.isin(self.n.buses.index)
         if unknown.any():
@@ -2504,11 +2521,24 @@ class WriteBalancingArea(WritePopulation):
         weights = df.pivot_table(
             index="ba",
             columns="bus",
-            values="load_weight",
+            values="weight",
             aggfunc="sum",
             fill_value=0.0,
         )
-        return weights.div(weights.sum(axis=1), axis=0)
+        if not national:
+            return weights.div(weights.sum(axis=1), axis=0)
+
+        inside = weights.sum(axis=1)
+        over = inside[inside > 1.0 + 1e-6]
+        if len(over):
+            raise ValueError(f"LAF_ba sums to more than one for balancing areas {over.to_dict()}")
+        partial = inside[inside < 1.0 - 1e-6]
+        if len(partial):
+            logger.info(
+                "Balancing areas only partly inside the network take that share of their demand: %s",
+                {ba: round(float(share), 4) for ba, share in partial.items()},
+            )
+        return weights
 
     def _drop_unmapped_western_bas(self, demand: pd.DataFrame) -> pd.DataFrame:
         """Drop, with a warning, western balancing areas that no bus carries."""
@@ -2557,7 +2587,10 @@ def load_base_buses(network: str, busmap_b: str, busmap_s: str) -> pd.DataFrame:
     ``elec_base_network.nc`` and the two busmaps are composed to find the
     cluster bus (column ``bus``) each base bus ends up in.
     """
-    buses = pypsa.Network(network).buses[["county", "balancing_area", "load_weight"]].copy()
+    buses = pypsa.Network(network).buses
+    # LAF_ba is absent from base networks built before it was added
+    columns = ["county", "balancing_area", "load_weight"] + [c for c in ["LAF_ba"] if c in buses]
+    buses = buses[columns].copy()
     busmap = compose_busmaps(
         pd.read_csv(busmap_b, index_col=0, dtype=str).iloc[:, 0],
         pd.read_csv(busmap_s, index_col=0, dtype=str).iloc[:, 0],
