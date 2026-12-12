@@ -404,7 +404,10 @@ def _stash_prior_dispatch(n: pypsa.Network) -> dict:
     period, ten years earlier. A unit whose capacity fell between the periods can
     then not ramp down far enough, and the period is infeasible. With the frame
     empty, pypsa starts the period from ``p_init`` (unset: no ramp limit on the
-    first snapshot), as it does the first period.
+    first snapshot), as it does the first period. Bus ``p``, which pypsa rebuilds
+    for all snapshots from these frames, is kept too. The iterative transmission
+    solve (``skip_iterations: false``) refills the frames between its iterations,
+    so its later iterations still ramp the period's first snapshot up from zero.
     """
     stash = {}
     for c in n.components:
@@ -416,6 +419,8 @@ def _stash_prior_dispatch(n: pypsa.Network) -> dict:
             continue
         stash[(c.name, attr)] = df
         c.dynamic[attr] = df.iloc[:, :0]
+    if stash:
+        stash[("Bus", "p")] = n.components["Bus"].dynamic["p"]
     return stash
 
 
@@ -433,7 +438,7 @@ def _restore_prior_dispatch(n: pypsa.Network, stash: dict, sns_horizon: pd.Index
             continue
         outside = ~new.index.isin(sns_horizon)
         merged = new.copy()
-        merged.loc[outside] = old.reindex(index=new.index, columns=new.columns).loc[outside]
+        merged.loc[outside] = old.reindex(index=new.index, columns=new.columns, fill_value=0.0).loc[outside]
         c.dynamic[attr] = merged
 
 

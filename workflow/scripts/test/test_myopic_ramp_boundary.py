@@ -108,31 +108,93 @@ def test_stash_lets_the_next_period_solve_and_keeps_the_first():
     assert p.loc[2040, "backup"].tolist() == pytest.approx([0.0, 50.0, 40.0, 30.0], abs=1e-6)
 
 
-def test_ramp_limits_inside_the_period_still_bind():
-    # without the slow unit's ramp limit it follows the load step at once
-    n = _network(slow_ramp=float("nan"))
+@pytest.mark.parametrize(
+    ("slow_ramp", "expected"),
+    [(0.1, [20.0, 30.0, 40.0, 50.0]), (float("nan"), [20.0, 80.0, 80.0, 80.0])],
+)
+def test_ramp_limits_inside_the_period_still_bind(slow_ramp, expected):
+    # with its ramp limit the slow unit climbs 10 MW an hour; without it, it follows the load step at once
+    n = _network(slow_ramp=slow_ramp)
     _solve_first_then_retire(n)
 
     stash = sn_module._stash_prior_dispatch(n)
     try:
-        _solve(n, 2040)
+        status, _ = _solve(n, 2040)
     finally:
         sn_module._restore_prior_dispatch(n, stash, _period(n, 2040))
 
-    assert n.generators_t.p.loc[2040, "slow"].tolist() == pytest.approx([20.0, 80.0, 80.0, 80.0], abs=1e-6)
+    assert status == "ok"
+    assert n.generators_t.p.loc[2040, "slow"].tolist() == pytest.approx(expected, abs=1e-6)
 
 
-def test_restore_after_a_failed_solve_returns_the_stash():
+def test_restore_after_an_infeasible_solve_returns_the_stash():
     n = _network()
-    first = _solve_first_then_retire(n)
-    before = n.generators_t.p.copy()
+    _solve_first_then_retire(n)
+    before = {"Generator p": n.generators_t.p.copy(), "Bus p": n.buses_t.p.copy()}
+    n.loads_t.p_set.loc[2040] = 1e5  # beyond all capacity
 
     stash = sn_module._stash_prior_dispatch(n)
-    # a solve that raises before pypsa writes a solution leaves the frame empty
-    sn_module._restore_prior_dispatch(n, stash, _period(n, 2040))
+    try:
+        status, condition = _solve(n, 2040)
+    finally:
+        sn_module._restore_prior_dispatch(n, stash, _period(n, 2040))
 
-    pd.testing.assert_frame_equal(n.generators_t.p, before)
-    pd.testing.assert_frame_equal(n.generators_t.p.loc[2030], first)
+    assert status != "ok"
+    assert "infeasible" in condition.lower()
+    pd.testing.assert_frame_equal(n.generators_t.p, before["Generator p"])
+    pd.testing.assert_frame_equal(n.buses_t.p, before["Bus p"])
+
+
+def _two_bus_network(periods):
+    """A ramp-limited generator at bus a, a ramp-limited link a->b, backups and loads at both buses."""
+    n = pypsa.Network()
+    hours = pd.date_range("2030-01-01", periods=4, freq="h")
+    n.snapshots = pd.MultiIndex.from_product([periods, hours], names=["period", "timestep"])
+    n.set_investment_periods(periods=periods)
+    n.add("Bus", ["a", "b"])
+    n.add("Carrier", ["gas", "backup"])
+    load_a = pd.Series([50.0, 60.0, 70.0, 80.0] * len(periods), index=n.snapshots)
+    n.add("Load", "load a", bus="a", p_set=load_a)
+    n.add("Load", "load b", bus="b", p_set=30.0)
+    common = {"build_year": periods[0], "lifetime": 100}
+    ramp = {"ramp_limit_up": 0.5, "ramp_limit_down": 0.5}
+    n.add("Generator", "gen", bus="a", carrier="gas", p_nom=200.0, marginal_cost=10.0, **ramp, **common)
+    n.add(
+        "Generator",
+        ["backup a", "backup b"],
+        bus=["a", "b"],
+        carrier="backup",
+        p_nom=1000.0,
+        marginal_cost=100.0,
+        **common,
+    )
+    n.add("Link", "a-b", bus0="a", bus1="b", p_nom=100.0, **ramp, **common)
+    return n
+
+
+@pytest.mark.parametrize("periods", [[2030, 2040], [2030, 2040, 2050]])
+def test_earlier_periods_keep_dispatch_link_flow_and_bus_injection(periods):
+    n = _two_bus_network(periods)
+
+    def frames():
+        return {"Generator p": n.generators_t.p, "Link p0": n.links_t.p0, "Bus p": n.buses_t.p}
+
+    kept = {}
+    for i, period in enumerate(periods):
+        stash = sn_module._stash_prior_dispatch(n) if i > 0 else {}
+        try:
+            status, _ = _solve(n, period)
+        finally:
+            sn_module._restore_prior_dispatch(n, stash, _period(n, period))
+        assert status == "ok"
+        kept[period] = {key: frame.loc[period].copy() for key, frame in frames().items()}
+
+    # every bus balances, so its net injection is zero in every period
+    assert (n.buses_t.p.abs() < 1e-6).all().all()
+    assert n.links_t.p0["a-b"].tolist() == pytest.approx([30.0] * len(n.snapshots))
+    for period in periods[:-1]:
+        for key, frame in frames().items():
+            pd.testing.assert_frame_equal(frame.loc[period], kept[period][key], obj=f"{key} {period}")
 
 
 def test_stash_covers_link_p0_and_skips_empty_frames():
@@ -143,7 +205,7 @@ def test_stash_covers_link_p0_and_skips_empty_frames():
 
     stash = sn_module._stash_prior_dispatch(n)
 
-    assert set(stash) == {("Link", "p0")}  # generator dispatch is still unset
+    assert set(stash) == {("Link", "p0"), ("Bus", "p")}  # generator dispatch is still unset
     assert n.links_t.p0.empty
     sn_module._restore_prior_dispatch(n, stash, _period(n, 2040))
     assert (n.links_t.p0["l"] == 1.0).all()
@@ -176,3 +238,33 @@ def test_myopic_solve_network_survives_a_retirement():
     p = n.generators_t.p
     pd.testing.assert_frame_equal(p.loc[2030], first["p"])
     assert p.loc[2040, "slow"].tolist() == pytest.approx([20.0, 30.0, 40.0, 50.0], abs=1e-6)
+
+
+def test_myopic_solve_network_restores_the_first_period_when_the_next_fails():
+    n = _network()
+    solving = {
+        "solver": {"name": "highs", "options": None},
+        "solver_options": {},
+        "options": {"skip_iterations": True},
+    }
+    snakemake = MagicMock()
+    snakemake.params.foresight = "myopic"
+    freeze = sn_module.freeze_prior_periods
+    first = {}
+
+    def freeze_then_overload(n, period):
+        freeze(n, period)
+        first.update(p=n.generators_t.p.loc[2030].copy(), bus=n.buses_t.p.loc[2030].copy())
+        n.loads_t.p_set.loc[2040] = 1e5  # beyond all capacity
+
+    with (
+        patch.object(sn_module, "snakemake", snakemake, create=True),
+        patch.object(sn_module, "extra_functionality", lambda n, sns: None),
+        patch.object(sn_module, "freeze_prior_periods", freeze_then_overload),
+        # run_optimize raises on an infeasible period (HiGHS fails earlier, in print_infeasibilities)
+        pytest.raises((RuntimeError, NotImplementedError)),
+    ):
+        sn_module.solve_network(n, {"electricity": {}}, solving, opts=[])
+
+    pd.testing.assert_frame_equal(n.generators_t.p.loc[2030], first["p"])
+    pd.testing.assert_frame_equal(n.buses_t.p.loc[2030], first["bus"])
