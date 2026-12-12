@@ -492,15 +492,18 @@ solving:
 
   solver:
     name: gurobi                           # gurobi | highs | cplex | cbc | glpk
-    options: gurobi-default                # name of options block below
+    options: gurobi-default                # name of options block below; change it with name (e.g. highs-default)
 
   # Solver-native tuning blocks. The selected block above is passed
   # verbatim to the solver. Refer to each solver's docs for the keys.
   solver_options:
     highs-default:
       # https://ergo-code.github.io/HiGHS/options/definitions.html
-      threads: 4
-      solver: "ipm"
+      threads: 8
+      # HiPO, the parallel interior point of HiGHS >= 1.16. It needs the
+      # highspy-extras package (installed with the environment); without it use
+      # the highs-ipx block.
+      solver: "hipo"
       # Barrier without crossover can end with status "unknown" on sector
       # networks and leaves small negative dispatch (issues #635, #639). "off"
       # is faster on large networks if the interior solution is good enough.
@@ -511,6 +514,35 @@ solving:
       dual_feasibility_tolerance:   1e-5
       ipm_optimality_tolerance:     1e-4
       parallel: "on"
+      random_seed: 123
+    highs-ipx:                             # the default block before HiPO: IPX, single-threaded
+      threads: 1                           # IPX runs on one core whatever this says
+      solver: "ipm"
+      run_crossover: "on"
+      small_matrix_value: 1e-6
+      large_matrix_value: 1e9
+      primal_feasibility_tolerance: 1e-5
+      dual_feasibility_tolerance:   1e-5
+      ipm_optimality_tolerance:     1e-4
+      parallel: "on"
+      random_seed: 123
+    # First-order LP solvers of HiGHS (PDLP), experimental: on CPU neither
+    # converged on any model of the benchmark of issue #1014, the tutorial included.
+    # LP only, looser tolerances, no basic solution. The option names below
+    # need HiGHS >= 1.16 (highspy >= 1.16).
+    highs-pdlp:                            # cuPDLP-C
+      threads: 4
+      solver: "pdlp"
+      primal_feasibility_tolerance: 1e-4
+      dual_feasibility_tolerance:   1e-4
+      optimality_tolerance:         1e-4
+      random_seed: 123
+    highs-hipdlp:                          # HiPDLP, the native HiGHS PDLP
+      threads: 4
+      solver: "hipdlp"
+      primal_feasibility_tolerance: 1e-4
+      dual_feasibility_tolerance:   1e-4
+      optimality_tolerance:         1e-4
       random_seed: 123
     gurobi-default:
       threads: 8
@@ -525,6 +557,31 @@ solving:
       AggFill: 0
       PreDual: 0
       GURO_PAR_BARDENSETHRESH: 200
+    # First-order PDHG; needs Gurobi >= 13. LP only, no basic solution, and a
+    # looser solution than barrier (objective within about 2e-4 at these
+    # tolerances). On CPU it beat barrier only at mid size in the benchmark of
+    # issue #1014; on a GPU it was the fastest option for the largest model.
+    gurobi-pdhg:                           # PDHG on CPU
+      threads: 8
+      method: 6                            # 6 = PDHG (primal-dual hybrid gradient)
+      crossover: 0
+      PDHGConvTol: 1.e-4                   # relative primal-dual objective gap
+      PDHGRelTol:  1.e-4                   # relative primal and dual residuals
+      PDHGAbsTol:  1.e-4                   # absolute primal and dual residuals
+      Seed: 123
+    # PDHG on one NVIDIA GPU. Needs Gurobi's GPU build of gurobipy, a separate
+    # download from the PyPI wheel (docs: config-configuration, "solving").
+    # Without it, or without a usable GPU, Gurobi solves on the CPU and says so
+    # in the solver log: look for "Start PDHG on GPU".
+    gurobi-pdhg-gpu:
+      threads: 8
+      method: 6
+      crossover: 0
+      PDHGGPU: 1                           # 1 = run PDHG on the GPU
+      PDHGConvTol: 1.e-4
+      PDHGRelTol:  1.e-4
+      PDHGAbsTol:  1.e-4
+      Seed: 123
     gurobi-numeric-focus:
       name: gurobi
       NumericFocus: 3                      # favor numeric stability over speed

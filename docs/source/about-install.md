@@ -69,6 +69,26 @@ environment in sync automatically.
 If you are migrating from `mamba`/`conda`, you may need to install system level dependencies that conda has previously handled. These include the `HDF5` and `GDAL>=3.1` libraries.
 ```
 
+(install_highs_source)=
+#### Older Linux systems: HiGHS is built from source
+
+The environment pins `highspy[extras]>=1.16.0`, the HiGHS Python package with the
+`highspy-extras` add-on that the default HiGHS block (HiPO) needs. Their Linux wheels
+require glibc 2.24 or newer (`manylinux_2_24`/`manylinux_2_28`). On an older system, such
+as RHEL or CentOS 7 (glibc 2.17; check with `ldd --version`), `uv sync` finds no wheel
+and builds both packages from their source distributions. That build needs:
+
+- a C and C++ compiler (it has been checked with GCC 14),
+- CMake 3.15 or newer (checked with CMake 3.31),
+- `git` and network access to GitHub, because the `highspy-extras` build downloads and
+  compiles OpenBLAS,
+- a few minutes on several cores (about five minutes on eight), so run it on a compute
+  node of a cluster, not a login node.
+
+Without them `uv sync` stops with a build error in `highspy` or `highspy-extras`. On a
+cluster, a compiler and CMake are usually environment modules; load them before
+`uv sync` (see {ref}`slurm` for the site profile that loads modules).
+
 ### Step 3b: `mamba` Installation
 
 Alternatively, PyPSA-USA can manage project dependencies through `conda`/`mamba`. You can download and install `mamba` following the [instructions](https://mamba.readthedocs.io/en/latest/mamba-installation.html). Follow links for mambaforge installation. There are two ways to install `mamba`, the first (recommended) method will start with a fresh install, meaning if you have previously installed `conda` environments, you will need to recreate these `conda` envs. If you already have `conda` installed and do not wish to install `mamba`, you can follow the same set of instructions replacing any `mamba` with `conda`
@@ -101,8 +121,10 @@ and the non-free, commercial software (for some of which free academic licenses 
 `config/config.default.yaml` is set up for Gurobi (`solving: solver: name: gurobi`), and the
 example commands on the [usage page](https://pypsa-usa.readthedocs.io/en/latest/about-usage.html)
 pass `--scheduler-ilp-solver GUROBI_CMD`. If you do not have a Gurobi license, set
-`solving: solver: name: highs` in your configuration — the HiGHS python package (`highspy`)
-is already installed with the environment — and simply drop the
+`solving: solver: name: highs` **and** `solving: solver: options: highs-default` in your
+configuration — the HiGHS python package (`highspy`) is already installed with the
+environment. Setting only the name leaves the Gurobi options block selected, and the
+configuration check then stops the run with a message asking for a `highs-*` block. Then simply drop the
 `--scheduler-ilp-solver GUROBI_CMD` flag from your `snakemake` commands (it only configures
 Snakemake's internal job scheduler, not the optimization solver).
 ```

@@ -21,6 +21,32 @@
   over its lifetime.** It was applied un-levelized for the whole operating
   life. `load_costs` now warns and uses the lifetime, and raises if the cost
   table gives neither.
+- **Gurobi 13 is required** (issue #1014). The pin moves from `gurobipy==11.0.3` to
+  `gurobipy==13.0.3`, which needs a Gurobi 13 licence or a token server that serves
+  Gurobi 13; an 11.x licence file no longer works. Update `GRB_LICENSE_FILE` in a site
+  profile accordingly.
+- **HiGHS 1.16 is required, and is built from source on glibc older than 2.24**
+  (issue #1014). The pin moves to `highspy[extras]>=1.16.0`, whose Linux wheels need
+  glibc 2.24 or newer. On older systems (RHEL or CentOS 7) `uv sync` needs a compiler,
+  CMake and network access; see {ref}`install_highs_source`.
+- **Select the options block together with the solver.** The configuration check now
+  rejects a `solving: solver: options` block named after another solver (for example
+  `name: highs` with `options: gurobi-default`). HiGHS skipped such options with a
+  warning in the solver log and solved with its own defaults.
+
+### New features
+
+- **New solver option blocks, and HiGHS defaults to HiPO** (issue #1014). `highs-default`
+  now uses HiPO, the parallel interior point of HiGHS 1.16, with crossover and 8 threads;
+  the earlier settings (IPX) are kept as `highs-ipx`, with `threads: 1` since IPX runs on
+  one core. New opt-in blocks: `gurobi-pdhg`
+  (Gurobi's first-order PDHG on CPU), `gurobi-pdhg-gpu` (PDHG on an NVIDIA GPU; needs
+  Gurobi's GPU build) and the experimental `highs-pdlp` and `highs-hipdlp`.
+  `gurobi-default` is unchanged. The pins move to `gurobipy==13.0.3` and
+  `highspy[extras]>=1.16.0`. See {ref}`solver_blocks`.
+- **The solver's `threads` follows the cores Snakemake gives the solve rule.** When
+  `--cores`/`-j` is below the block's `threads`, `solve_network` lowers the solver's
+  thread count to the rule's and logs it, instead of starting more threads than cores.
 
 ### Correctness fixes
 

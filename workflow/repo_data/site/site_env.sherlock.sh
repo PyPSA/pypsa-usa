@@ -43,12 +43,17 @@ export PYPSAUSA_LOGIN_HOST_PATTERN="${PYPSAUSA_LOGIN_HOST_PATTERN:-*-ln*}"
 # `ml spider <name>`. On Sherlock the uv and gh modules pull in a newer gcc, and
 # gcc 14 fails the source build of one dependency (datrie), so gcc is loaded
 # LAST. The system git is 1.8, too old for `git -C` and worktrees. gh (the
-# GitHub CLI) is optional; the /pr skill uses it.
+# GitHub CLI) is optional; the /pr skill uses it. Sherlock runs CentOS 7
+# (glibc 2.17), for which highspy 1.16 has no wheel, so `uv sync` builds highspy
+# and highspy-extras from source: that build needs cmake, and git plus network
+# access to GitHub (it fetches OpenBLAS). That build was checked with gcc 14.2
+# and cmake 3.31.4 in a compute-node job, not with the gcc 12.4.0 loaded here.
 if [ -z "${PYPSAUSA_MODULES+set}" ]; then
     PYPSAUSA_MODULES=(
         "devel uv/0.10.8"
         "system git/2.45.1"
         "devel gh/2.88.1"
+        "devel cmake/3.31.4"
         "gcc/12.4.0"
     )
 fi
@@ -69,10 +74,10 @@ export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/pki/tls/certs/ca-bundle.crt}"
 
 # --- Solver licence ------------------------------------------------------------
 # Sherlock's site Gurobi licence. Pick the directory whose major version matches
-# the gurobipy pin in pyproject.toml (11.x when this was written; list them with
+# the gurobipy pin in pyproject.toml (13.x when this was written; list them with
 # ls /share/software/user/restricted/gurobi/). Harmless when the solver is
 # HiGHS. Leave unset on a laptop with its own licence.
-export GRB_LICENSE_FILE="${GRB_LICENSE_FILE:-/share/software/user/restricted/gurobi/11.0.2/licenses/gurobi.lic}"
+export GRB_LICENSE_FILE="${GRB_LICENSE_FILE:-/share/software/user/restricted/gurobi/13.0.1/licenses/gurobi.lic}"
 
 # --- Scheduler -----------------------------------------------------------------
 # sbatch reads these itself when the matching flag is absent (man sbatch, "INPUT

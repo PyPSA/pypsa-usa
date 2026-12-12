@@ -208,3 +208,42 @@ def test_electricity_weather_years_remain_supported(sector, weather_years, schem
     cfg["scenario"]["sector"] = sector
     cfg["renewable_weather_years"] = weather_years
     jsonschema.validate(cfg, schema)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "name,options",
+    [
+        ("highs", "gurobi-default"),  # the mistake the docs used to invite
+        ("gurobi", "highs-default"),
+        ("highs", "cplex-default"),
+        ("cplex", "gurobi-pdhg"),
+        ("cbc", "glpk-default"),
+        ("glpk", "highs-ipx"),
+    ],
+)
+def test_options_block_of_another_solver_is_rejected(name, options, schema):
+    cfg = _merged("config.default.yaml")
+    cfg["solving"]["solver"] = {"name": name, "options": options}
+    with pytest.raises(jsonschema.ValidationError) as exc_info:
+        jsonschema.validate(cfg, schema)
+    assert list(exc_info.value.path) == ["solving", "solver", "options"]
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "name,options",
+    [
+        ("highs", "highs-default"),
+        ("highs", "highs-ipx"),
+        ("gurobi", "gurobi-pdhg-gpu"),
+        ("cbc", "cbc-default"),
+        ("glpk", "glpk-default"),
+        ("highs", "my-tuned-block"),  # a user's own block name is not checked
+    ],
+)
+def test_options_block_of_the_same_solver_is_accepted(name, options, schema):
+    cfg = _merged("config.default.yaml")
+    cfg["solving"]["solver"] = {"name": name, "options": options}
+    cfg["solving"]["solver_options"].setdefault(options, {"threads": 1})
+    jsonschema.validate(cfg, schema)
