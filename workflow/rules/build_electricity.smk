@@ -1383,6 +1383,7 @@ rule add_extra_components:
         exclude_carriers=config_provider(
             "clustering", "cluster_network", "exclude_carriers", default=[]
         ),
+        renewable_carriers=config_provider("electricity", "renewable_carriers"),
     output:
         NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}_ec.nc",
     log:

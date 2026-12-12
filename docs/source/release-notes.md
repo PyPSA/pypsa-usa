@@ -32,7 +32,8 @@
   - **Results do not move by default.** The default block is what a plain integer
     `{clusters}` always meant (formerly `m`): existing thermal plants and storage merged per
     cluster bus, renewables per `{simpl}` region, hydro per `{simpl}` bus. `all` still keeps every
-    row.
+    row on a network that keeps its lines, and still merges every asset class per zone on a
+    transport model (`transmission_network: reeds`).
   - **The letters `m`/`s`/`c`/`a` are deprecated** for one release: each is translated into
     a fixed block, with a warning. A lettered `scenario: clusters` entry together with a
     non-default block is an error; a lettered network outside `scenario: clusters` (as

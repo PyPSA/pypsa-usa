@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(path))
 
 from _helpers import (
     check_extendable_carriers,
+    is_transport_model,
     validate_checksum,
     update_config_from_wildcards,
 )
@@ -136,6 +137,28 @@ def solver_threads(w):
     return threads
 
 
+def resolved_clustering_resolution(wildcards):
+    """The clustering.resolution block of a target, as cluster_network resolves it.
+
+    cluster_network and add_extra_components call resolve_resolution with the
+    same four config values (their params); keep the three in step.
+    """
+    return resolve_resolution(
+        wildcards.clusters,
+        config_provider("clustering", "resolution", default=None)(wildcards),
+        config_provider(
+            "clustering", "cluster_network", "exclude_carriers", default=[]
+        )(wildcards),
+        transport_model=is_transport_model(
+            config_provider("model_topology", "transmission_network")(wildcards)
+        )
+        is True,
+        renewable_carriers=config_provider("electricity", "renewable_carriers")(
+            wildcards
+        ),
+    )
+
+
 def memory(w):
     factor = 4.0
     for o in w.opts.split("-"):
@@ -148,13 +171,7 @@ def memory(w):
         if m is not None:
             factor *= int(m.group(1)) / HOURS_PER_YEAR
             break
-    resolution = resolve_resolution(
-        w.clusters,
-        config_provider("clustering", "resolution", default=None)(w),
-        config_provider(
-            "clustering", "cluster_network", "exclude_carriers", default=[]
-        )(w),
-    )
+    resolution = resolved_clustering_resolution(w)
     merged = all(level == "cluster" for level in resolution.existing.values()) and all(
         axes.get("existing", "cluster") == "cluster"
         for axes in resolution.overrides.values()
@@ -188,11 +205,7 @@ def clustering_resolution_stamp(wildcards):
     ``--rerun-triggers mtime``. Every block has its own stamp file, so a dry
     run with another block cannot make a finished run stale (``stamp_file``).
     """
-    block = config_provider("clustering", "resolution", default=None)(wildcards)
-    exclude = config_provider(
-        "clustering", "cluster_network", "exclude_carriers", default=[]
-    )(wildcards)
-    res = resolve_resolution(wildcards.clusters, block, exclude)
+    res = resolved_clustering_resolution(wildcards)
     network = NETWORKS + (
         f"{wildcards.interconnect}/elec_s{wildcards.simpl}_c{wildcards.clusters}"
     )

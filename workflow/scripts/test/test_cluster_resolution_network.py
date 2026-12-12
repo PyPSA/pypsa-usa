@@ -26,7 +26,7 @@ from cluster_network import (
     aggregate_rows_by_bus_carrier,
     clustering_for_n_clusters,
     plan_aggregation,
-    post_aggregate_cluster_level,
+    post_aggregate_cluster_storage,
     prepare_resolution,
 )
 from clustering_resolution import parse_clusters, resolve_resolution
@@ -107,7 +107,7 @@ def cluster_with(n, wc, block=None, exclude=(), strategies=STRATEGIES):
             aggregate_storage_units=aggregate_storage_units,
         ).n
         if not aggregate_storage_units:
-            post_aggregate_cluster_level(nc, plan, plan.cluster_generators, strategies, generators=False, storage=True)
+            post_aggregate_cluster_storage(nc, plan, strategies)
     nc.generators.land_region = nc.generators.land_region.fillna(nc.generators.bus)
     return nc
 
@@ -388,17 +388,18 @@ def test_all_with_a_cluster_level_block_merges_per_bus(unit_network):
     assert list(nc.buses.index) == SIMPL_BUSES
 
 
-def test_post_aggregate_merges_cluster_level_carriers_on_a_clustered_network(unit_network):
+def test_all_on_a_transport_model_merges_every_class_per_zone(unit_network):
+    """``all`` + default block on a transport model: every carrier merged, as before the block."""
+    resolution = resolve_resolution("all", None, transport_model=True, renewable_carriers=RENEWABLES)
     n = unit_network()
-    resolution = resolve_resolution("all", {"existing": {"thermal": "cluster", "storage": "base"}})
     plan = prepare_resolution(n, resolution, RENEWABLES, STRATEGIES)
-    clustering = pypsa.clustering.spatial.Clustering(n, n.buses.index.to_series(), n.lines.index.to_series())
-    post_aggregate_cluster_level(clustering.n, plan, plan.cluster_generators, STRATEGIES, generators=True, storage=True)
-    ccgt = clustering.n.generators[clustering.n.generators.carrier == "CCGT"]
-    assert set(ccgt.index) == {"z1 CCGT", "z2 CCGT"}
-    assert ccgt.at["z1 CCGT", "p_nom"] == pytest.approx(600.0)
-    assert (ccgt.region_level == LEVEL_CLUSTER).all()
-    assert set(clustering.n.storage_units.index) == {"1001_B1", "1002_B1", "2001"}  # storage base
+    assert plan.cluster_generators == set(n.generators.carrier)
+    assert set(plan.cluster_storage) == set(n.storage_units.carrier)
+    assert not plan.storage_kept_carriers
+    # the same plan as the former `s`, which is what `all` did on a transport model
+    small = prepare_resolution(unit_network(), resolve_resolution("1s", None), RENEWABLES, STRATEGIES)
+    assert plan.cluster_generators == small.cluster_generators
+    assert set(plan.cluster_storage) == set(small.cluster_storage)
 
 
 # --------------------------------------------------------------------------- n.meta check
@@ -410,7 +411,12 @@ def _add_extra_components_snakemake(network_path, clusters, block=None):
     return SimpleNamespace(
         input=SimpleNamespace(network=str(network_path)),
         wildcards=SimpleNamespace(clusters=clusters),
-        params=SimpleNamespace(resolution=block, exclude_carriers=[]),
+        params=SimpleNamespace(
+            resolution=block,
+            exclude_carriers=[],
+            transmission_network="tamu",
+            renewable_carriers=RENEWABLES,
+        ),
     )
 
 

@@ -82,7 +82,7 @@ properties:
         items:
           anyOf:
             - {type: integer, minimum: 1}
-            - {type: string, pattern: "^([0-9]+[msac]?|all)$"}
+            - {type: string, pattern: "^([1-9][0-9]*[msac]?|all)$"}
       simpl: {type: array}
       ll: {type: array}
       opts: {type: array}

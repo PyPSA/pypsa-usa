@@ -120,7 +120,7 @@ EGS gets a parallel `aggregate_egs` rule (gated on `EGS in extendable_carriers.G
 Defined in `workflow/Snakefile`:
 - `interconnect`: `usa | texas | western | eastern`
 - `simpl`: alphanumeric or `all` — pre-clustering granularity
-- `clusters`: integer or `all` — final cluster count. Which asset classes are merged per cluster bus is the `clustering.resolution` block (`workflow/scripts/clustering_resolution.py`); its default (thermal and storage merged, renewables kept per `{simpl}` region, hydro per plant) is what a plain integer always meant. The suffix letters `m`/`s`/`a`/`c` are deprecated (translated into a block with a warning); do not use them in new configs.
+- `clusters`: integer or `all` — final cluster count. Which asset classes are merged per cluster bus is the `clustering.resolution` block (`workflow/scripts/clustering_resolution.py`); its default (thermal and storage merged, renewables kept per `{simpl}` region, hydro per `{simpl}` bus) is what a plain integer always meant. The suffix letters `m`/`s`/`a`/`c` are deprecated (translated into a block with a warning); do not use them in new configs.
 - `ll`: `v|c` + number/`opt`/`all` — line-limit scenario
 - `opts`: dash/plus-separated options string (transmission, horizon discretization, etc.)
 - `sector`: `E`, `E-G`, `E-H` or `E-G-H` (pattern `E(-G)?(-H)?`; a `scenario.sector` without `E` gets it prepended). `G` is natural gas plus the end-use sectors (heating, transport, industry), `H` is hydrogen. Anything but `E` alone is a sector-coupled model. In rules, test it with `sector_on` / `gas_sector_on` / `hydrogen_sector_on` from `rules/common.smk`.

@@ -25,7 +25,9 @@ default is rejected at parse time; a lettered target that is not in
 takes the block of its letter, whatever the configured block is.
 A plain integer means the configured block; the default block is what ``m``
 meant. ``all`` with the default block keeps every asset class at its native
-level (:data:`LEGACY_ALL_RESOLUTION`), as the no-op clustering did.
+level (:data:`LEGACY_ALL_RESOLUTION`), as the no-op clustering did; on a
+transport model (``transmission_network: reeds``), where ``all`` never was a
+no-op, it merges every class per zone (:data:`LEGACY_ALL_TRANSPORT_RESOLUTION`).
 
 New thermal capacity is offered as a copy of each existing extendable thermal
 row, so ``new_build.thermal`` has one allowed value, ``cluster``. With
@@ -54,6 +56,7 @@ __all__ = [
     "DEFAULT_RESOLUTION",
     "EXISTING_CLASSES",
     "LEGACY_ALL_RESOLUTION",
+    "LEGACY_ALL_TRANSPORT_RESOLUTION",
     "LEGACY_SUFFIX_RESOLUTION",
     "LEVELS",
     "NATIVE_LEVEL",
@@ -63,8 +66,6 @@ __all__ = [
     "carrier_class",
     "check_network_resolution",
     "deprecation_messages",
-    "keeps_resource_regions",
-    "legacy_suffix_of",
     "merge_block",
     "parse_clusters",
     "resolution_problems",
@@ -83,6 +84,10 @@ NATIVE_LEVEL = {"thermal": "base", "renewable": "resource_region", "hydro": "bas
 #: Generator carriers with a weather profile and a ``p_nom_max`` per ``{simpl}``
 #: region. Always class ``renewable``, whatever ``electricity.renewable_carriers`` says.
 PROFILE_CARRIERS = frozenset({"onwind", "offwind", "offwind_floating", "solar", "EGS"})
+
+#: Values of ``model_topology.transmission_network`` that build a transport model
+#: (``_helpers.is_transport_model``; a test pins the two equal).
+TRANSPORT_NETWORKS = frozenset({"reeds"})
 
 #: StorageUnit carriers present without being listed as extendable.
 BASE_STORAGE_CARRIERS = frozenset({"battery", "PHS"})
@@ -126,13 +131,20 @@ LEGACY_SUFFIX_RESOLUTION: dict[str, dict] = {
 #: what the plain integer and the ``m`` letter meant before the block existed.
 DEFAULT_RESOLUTION: dict = copy.deepcopy(LEGACY_SUFFIX_RESOLUTION["m"])
 
-#: ``{clusters}: all`` with the default block: every asset class at its native level
-#: (thermal, hydro and storage per unit, renewables per ``{simpl}`` region), as the
-#: former no-op clustering kept them. A non-default block with ``all`` is honoured as written.
+#: ``{clusters}: all`` with the default block on a network that keeps its lines: every
+#: asset class at its native level (thermal, hydro and storage per unit, renewables per
+#: ``{simpl}`` region), as the former no-op clustering kept them. A non-default block
+#: with ``all`` is honoured as written.
 LEGACY_ALL_RESOLUTION: dict = _legacy(
     ("base", "resource_region", "base", "base"),
     ("cluster", "resource_region", "cluster"),
 )
+
+#: ``{clusters}: all`` with the default block on a transport model
+#: (``model_topology.transmission_network: reeds``): every asset class merged per zone.
+#: The buses of a transport model are always merged into zones, so ``all`` never was a
+#: no-op there; the former ``parse_clusters_wildcard`` aggregated every carrier, as ``s`` did.
+LEGACY_ALL_TRANSPORT_RESOLUTION: dict = copy.deepcopy(LEGACY_SUFFIX_RESOLUTION["s"])
 
 # Allowed levels per (axis, class) and the reason a rejected level is rejected.
 _ALLOWED = {
@@ -161,7 +173,7 @@ _REASON_RENEWABLE_AXES = (
 _REASON_HYDRO_NEW_BUILD = "hydro is not extendable; it has no new_build axis"
 _REASON_LOAD = "several loads on one bus are mathematically one load; load is fixed at cluster"
 
-_CLUSTERS_RE = re.compile(r"^(\d+)([msac]?)$")
+_CLUSTERS_RE = re.compile(r"^([1-9][0-9]*)([msac]?)$")
 
 _SUFFIX_DEPRECATION = (
     "The {{clusters}} suffix letter {letter!r} (wildcard {wc!r}) is deprecated and will be removed after "
@@ -255,7 +267,9 @@ def parse_clusters(wc: str | int) -> tuple[int | None, str]:
         return None, ""
     match = _CLUSTERS_RE.fullmatch(text)
     if match is None:
-        raise ValueError(f"unrecognised clusters wildcard {wc!r}; expected <int>, 'all' or <int>[m|s|c|a]")
+        raise ValueError(
+            f"unrecognised clusters wildcard {wc!r}; expected a positive <int>, 'all' or <int>[m|s|c|a]",
+        )
     return int(match.group(1)), match.group(2)
 
 
@@ -326,34 +340,55 @@ def _exclude_split(exclude_carriers: Iterable[str]) -> tuple[list[str], list[str
     return [c for c in exclude if c not in storage], storage
 
 
-def _exclude_overrides(exclude_carriers: Iterable[str]) -> dict[str, dict[str, str]]:
+def _exclude_overrides(
+    exclude_carriers: Iterable[str],
+    renewable_carriers: Iterable[str] = (),
+) -> dict[str, dict[str, str]]:
     """``exclude_carriers`` entries as native-level overrides.
 
-    A renewable carrier gets both axes at ``resource_region`` (its axes must be
-    equal); every other generator carrier gets ``existing: base``. A storage
+    A renewable carrier (:func:`carrier_class`: :data:`PROFILE_CARRIERS` and
+    ``electricity.renewable_carriers``) gets both axes at ``resource_region``
+    (its axes must be equal, and ``base`` is not allowed for it); every other
+    generator carrier gets ``existing: base``. A storage
     carrier gets no override: ``exclude_carriers`` chose which generator
     carriers ``cluster_network`` merged, and storage units were merged per
     cluster bus whether listed or not (except where clustering was skipped
     altogether: the cluster count equal to the bus count and no generator
     carrier left to merge).
     """
+    renewable_carriers = list(renewable_carriers or ())
     overrides: dict[str, dict[str, str]] = {}
     for carrier in _exclude_split(exclude_carriers)[0]:
-        if carrier in PROFILE_CARRIERS:
+        if carrier_class(carrier, "Generator", renewable_carriers) == "renewable":
             overrides[carrier] = {"existing": "resource_region", "new_build": "resource_region"}
         else:
             overrides[carrier] = {"existing": "base"}
     return overrides
 
 
-def resolve_resolution(cluster_wc, block: Mapping | None, exclude_carriers: Iterable[str] = ()) -> Resolution:
+def resolve_resolution(
+    cluster_wc,
+    block: Mapping | None,
+    exclude_carriers: Iterable[str] = (),
+    *,
+    transport_model: bool = False,
+    renewable_carriers: Iterable[str] = (),
+) -> Resolution:
     """Resolve the wildcard, the configured block and ``exclude_carriers`` into a :class:`Resolution`.
 
     A deprecated letter is translated by :data:`LEGACY_SUFFIX_RESOLUTION` and
     replaces the configured block (:func:`validate_clustering_resolution` rejects
     a lettered ``scenario.clusters`` entry next to a non-default block, so this
     only happens for a lettered target outside ``scenario.clusters``); ``all``
-    with the default block becomes :data:`LEGACY_ALL_RESOLUTION` (``source="all"``).
+    with the default block becomes :data:`LEGACY_ALL_RESOLUTION`, or
+    :data:`LEGACY_ALL_TRANSPORT_RESOLUTION` when ``transport_model`` is set
+    (``source="all"`` in both cases).
+
+    ``transport_model`` is ``is_transport_model(model_topology.transmission_network)``
+    and ``renewable_carriers`` is ``electricity.renewable_carriers`` (it decides
+    which ``exclude_carriers`` entries are renewable). Every caller must pass the
+    same two values, or the block recorded with the clustered network will not
+    match the one resolved downstream.
 
     Raises
     ------
@@ -367,7 +402,7 @@ def resolve_resolution(cluster_wc, block: Mapping | None, exclude_carriers: Iter
         merged = copy.deepcopy(LEGACY_SUFFIX_RESOLUTION[letter])
         source = f"suffix:{letter}"
     elif str(cluster_wc) == "all" and merged == DEFAULT_RESOLUTION:
-        merged = copy.deepcopy(LEGACY_ALL_RESOLUTION)
+        merged = copy.deepcopy(LEGACY_ALL_TRANSPORT_RESOLUTION if transport_model else LEGACY_ALL_RESOLUTION)
         source = "all"
     else:
         source = "config"
@@ -379,7 +414,7 @@ def resolve_resolution(cluster_wc, block: Mapping | None, exclude_carriers: Iter
             f"carriers {clash} are both in clustering.cluster_network.exclude_carriers and in "
             "clustering.resolution.overrides; keep only the override.",
         )
-    merged["overrides"].update(_exclude_overrides(exclude))
+    merged["overrides"].update(_exclude_overrides(exclude, renewable_carriers))
 
     return Resolution(
         existing=dict(merged.get("existing", {})),
@@ -569,6 +604,7 @@ def validate_clustering_resolution(config: Mapping) -> None:
     if isinstance(clusters, str | int):
         clusters = [clusters]
     known, renewable, storage = _known_carriers(config)
+    transport_model = _get(config, "model_topology", "transmission_network") in TRANSPORT_NETWORKS
 
     problems: list[str] = []
     warnings: list[str] = []
@@ -581,7 +617,13 @@ def validate_clustering_resolution(config: Mapping) -> None:
                     "clustering.resolution differs from the default block: set either the suffix or "
                     "clustering.resolution, not both.",
                 )
-            resolution = resolve_resolution(entry, block, exclude)
+            resolution = resolve_resolution(
+                entry,
+                block,
+                exclude,
+                transport_model=transport_model,
+                renewable_carriers=renewable,
+            )
         except ValueError as exc:
             problems.append(str(exc))
             continue
@@ -602,28 +644,6 @@ def validate_clustering_resolution(config: Mapping) -> None:
         problems = list(dict.fromkeys(problems))
         bullets = "\n".join(f"  ({i + 1}) {p}" for i, p in enumerate(problems))
         raise ValueError(f"Invalid clustering.resolution — {len(problems)} problem(s):\n{bullets}")
-
-
-def keeps_resource_regions(resolution: Resolution, carriers: Iterable[str]) -> bool:
-    """True when every carrier in ``carriers`` keeps its ``{simpl}`` resource regions on both axes."""
-    for carrier in carriers:
-        cls = carrier_class(carrier, "Generator", ())
-        if resolution.existing_level(carrier, cls) != "resource_region":
-            return False
-        if cls != "hydro" and resolution.new_build_level(carrier, cls) != "resource_region":
-            return False
-    return True
-
-
-def legacy_suffix_of(resolution: Resolution) -> str | None:
-    """The deprecated letter whose block equals ``resolution`` (overrides ignored if empty), else ``None``."""
-    if resolution.overrides:
-        return None
-    current = {k: v for k, v in resolution.to_dict().items() if k != "source"}
-    for letter, block in LEGACY_SUFFIX_RESOLUTION.items():
-        if current == {k: (dict(sorted(v.items())) if isinstance(v, dict) else v) for k, v in block.items()}:
-            return letter
-    return None
 
 
 def check_network_resolution(meta: Mapping | None, expected: Resolution | Mapping, consumer: str) -> dict:

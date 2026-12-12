@@ -136,6 +136,13 @@ storage per unit, renewables per `{simpl}` region): the clustering is the identi
 before. `all` with a non-default block is honoured as written, merging the `cluster`-level
 classes per bus.
 
+On a transport model (`model_topology: transmission_network: reeds`) the buses are always
+merged into zones, so `all` never was the identity there: with the default block it merges
+every asset class per zone, as it did before the block existed (the former `s`). To keep
+units or `{simpl}` regions inside the zones, write a block that differs from the default
+(the default block written out counts as the default), or give `{clusters}` as the number
+of zones.
+
 `cluster_network` stores the resolved block in the network's `meta["clustering_resolution"]`,
 and `add_extra_components` refuses a network clustered under a different block. A changed
 block re-runs `cluster_network` (and everything downstream) even under

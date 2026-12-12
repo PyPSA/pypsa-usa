@@ -12,6 +12,7 @@ from _helpers import (
     ccs_capture_rate,
     ccs_co2_emissions,
     configure_logging,
+    is_transport_model,
     load_costs,
     log_network_schema,
 )
@@ -1523,6 +1524,8 @@ def main(snakemake) -> None:
         snakemake.wildcards.clusters,
         snakemake.params.resolution,
         snakemake.params.exclude_carriers or (),
+        transport_model=is_transport_model(snakemake.params.transmission_network) is True,
+        renewable_carriers=snakemake.params.renewable_carriers,
     )
     clustering_resolution = check_network_resolution(n.meta, resolution, "add_extra_components")
 

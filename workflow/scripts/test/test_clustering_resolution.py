@@ -19,14 +19,14 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from clustering_resolution import (
     DEFAULT_RESOLUTION,
     LEGACY_ALL_RESOLUTION,
+    LEGACY_ALL_TRANSPORT_RESOLUTION,
     LEGACY_SUFFIX_RESOLUTION,
     PROFILE_CARRIERS,
+    TRANSPORT_NETWORKS,
     Resolution,
     carrier_class,
     check_network_resolution,
     deprecation_messages,
-    keeps_resource_regions,
-    legacy_suffix_of,
     merge_block,
     parse_clusters,
     resolution_problems,
@@ -94,7 +94,7 @@ def test_parse_clusters_accepts(wc, expected):
     assert parse_clusters(wc) == expected
 
 
-@pytest.mark.parametrize("wc", ["4x", "a4", "", "4ms", "-4", 0])
+@pytest.mark.parametrize("wc", ["4x", "a4", "", "4ms", "-4", 0, "0", "0m", "00", "04"])
 def test_parse_clusters_rejects(wc):
     with pytest.raises(ValueError):
         parse_clusters(wc)
@@ -107,8 +107,8 @@ def test_default_block_equals_m():
     """The default block is what the plain integer and ``m`` meant: no default value moves."""
     assert DEFAULT_RESOLUTION == LEGACY_SUFFIX_RESOLUTION["m"]
     assert DEFAULT_RESOLUTION is not LEGACY_SUFFIX_RESOLUTION["m"]
-    assert legacy_suffix_of(resolve_resolution("4", None)) == "m"
-    assert legacy_suffix_of(resolve_resolution(4, {})) == "m"
+    for res in (resolve_resolution("4", None), resolve_resolution(4, {})):
+        assert {k: v for k, v in res.to_dict().items() if k != "source"} == LEGACY_SUFFIX_RESOLUTION["m"]
 
 
 def test_config_default_block_equals_the_constant():
@@ -155,7 +155,7 @@ def test_letter_translation_table(letter, existing, new_build):
     assert tuple(res.existing[c] for c in ("thermal", "renewable", "hydro", "storage")) == existing
     assert tuple(res.new_build[c] for c in ("thermal", "renewable", "storage")) == new_build
     assert res.load == "cluster"
-    assert legacy_suffix_of(res) == letter
+    assert {k: v for k, v in res.to_dict().items() if k != "source"} == LEGACY_SUFFIX_RESOLUTION[letter]
     assert resolution_problems(res, known_carriers=KNOWN, renewable_carriers=RENEWABLES) == []
 
 
@@ -175,7 +175,44 @@ def test_all_with_default_block_keeps_every_class_native():
         assert {k: v for k, v in res.to_dict().items() if k != "source"} == LEGACY_ALL_RESOLUTION
         assert res.existing == {"thermal": "base", "renewable": "resource_region", "hydro": "base", "storage": "base"}
         assert resolution_problems(res, known_carriers=KNOWN, renewable_carriers=RENEWABLES) == []
-    assert legacy_suffix_of(resolve_resolution("all", None)) is None
+
+
+def test_all_with_default_block_on_a_transport_model_merges_every_class():
+    """On a transport model ``all`` was never a no-op: every carrier was merged per zone (as ``s``)."""
+    for block in (None, {}, copy.deepcopy(DEFAULT_RESOLUTION)):
+        res = resolve_resolution("all", block, transport_model=True)
+        assert res.source == "all"
+        assert {k: v for k, v in res.to_dict().items() if k != "source"} == LEGACY_ALL_TRANSPORT_RESOLUTION
+        assert set(res.existing.values()) == {"cluster"}
+        assert set(res.new_build.values()) == {"cluster"}
+        assert resolution_problems(res, known_carriers=KNOWN, renewable_carriers=RENEWABLES) == []
+    assert LEGACY_ALL_TRANSPORT_RESOLUTION == LEGACY_SUFFIX_RESOLUTION["s"]
+    assert LEGACY_ALL_TRANSPORT_RESOLUTION is not LEGACY_SUFFIX_RESOLUTION["s"]
+    # exclude_carriers still take the listed carriers out of the merge
+    res = resolve_resolution("all", None, ["CCGT"], transport_model=True)
+    assert res.existing_level("CCGT", "thermal") == "base"
+    assert res.existing_level("OCGT", "thermal") == "cluster"
+
+
+def test_transport_model_changes_only_all_with_the_default_block():
+    block = {"existing": {"thermal": "resource_region"}}
+    assert resolve_resolution("all", block, transport_model=True) == resolve_resolution("all", block)
+    for wc in ("4", "4m", "4s", "4c", "4a"):
+        assert resolve_resolution(wc, None, transport_model=True) == resolve_resolution(wc, None)
+
+
+def test_transport_networks_match_is_transport_model():
+    from _helpers import is_transport_model
+
+    for network in ("reeds", "tamu", "hifld"):
+        assert (is_transport_model(network) is True) == (network in TRANSPORT_NETWORKS)
+
+
+def test_validation_resolves_all_as_the_transport_model_does(caplog):
+    """A transport-model config with ``all`` and a renewable carrier in ``exclude_carriers`` validates."""
+    config = _config(["all"], exclude=["onwind"])
+    config["model_topology"] = {"transmission_network": "reeds"}
+    validate_clustering_resolution(config)
 
 
 def test_all_with_non_default_block_is_honoured_as_written():
@@ -224,13 +261,6 @@ def test_lettered_target_outside_the_scenario_takes_the_block_of_its_letter(lett
     # no such note when the configured block is the default
     assert len(deprecation_messages(res, f"4{letter}", (), None)) == 1
     assert len(deprecation_messages(res, f"4{letter}", (), copy.deepcopy(DEFAULT_RESOLUTION))) == 1
-
-
-def test_legacy_suffix_of_returns_none_for_a_block_no_letter_stands_for():
-    res = resolve_resolution("4", {"existing": {"thermal": "resource_region"}})
-    assert legacy_suffix_of(res) is None
-    res = resolve_resolution("4", {"overrides": {"CCGT": {"existing": "cluster"}}})
-    assert legacy_suffix_of(res) is None
 
 
 # --------------------------------------------------------------------------- D2 rejections
@@ -321,6 +351,26 @@ def test_exclude_carriers_become_native_level_overrides(caplog):
     with caplog.at_level(logging.WARNING, logger="clustering_resolution"):
         validate_clustering_resolution(_config(["4m"], exclude=["CCGT"]))
     assert any("exclude_carriers is deprecated" in r.message for r in caplog.records)
+
+
+def test_excluded_renewable_carrier_outside_the_profile_carriers_validates():
+    """A carrier that is renewable by ``electricity.renewable_carriers`` only (no weather profile
+    of its own) gets the renewable native level, not ``existing: base``, which validation rejects.
+    """
+    renewables = [*RENEWABLES, "geothermal"]
+    res = resolve_resolution("4", None, ["geothermal", "CCGT"], renewable_carriers=renewables)
+    assert res.overrides == {
+        "geothermal": {"existing": "resource_region", "new_build": "resource_region"},
+        "CCGT": {"existing": "base"},
+    }
+    assert resolution_problems(res, known_carriers=KNOWN, renewable_carriers=renewables) == []
+    # hydro is listed as renewable but is its own class: per unit
+    res = resolve_resolution("4", None, ["hydro"], renewable_carriers=renewables)
+    assert res.overrides == {"hydro": {"existing": "base"}}
+    # the parse-time check passes the configured renewable carriers
+    config = _config(["4"], exclude=["geothermal"])
+    config["electricity"]["renewable_carriers"] = renewables
+    validate_clustering_resolution(config)
 
 
 @pytest.mark.parametrize("carrier", ["battery", "PHS", "4hr_battery_storage", "10hr_PHS"])
@@ -450,20 +500,6 @@ def test_carrier_class(carrier, component, expected):
 def test_profile_carriers_are_renewable_whatever_the_config_lists():
     for carrier in PROFILE_CARRIERS:
         assert carrier_class(carrier, "Generator", []) == "renewable"
-
-
-# --------------------------------------------------------------------------- keeps_resource_regions
-
-
-def test_keeps_resource_regions():
-    carriers = ["onwind", "solar"]
-    assert keeps_resource_regions(resolve_resolution("4", None), carriers)
-    assert keeps_resource_regions(resolve_resolution("4m", None), carriers)
-    assert not keeps_resource_regions(resolve_resolution("4s", None), carriers)
-    assert not keeps_resource_regions(resolve_resolution("4c", None), carriers)
-    merged_solar = resolve_resolution("4", {"overrides": {"solar": {"existing": "cluster", "new_build": "cluster"}}})
-    assert not keeps_resource_regions(merged_solar, carriers)
-    assert keeps_resource_regions(merged_solar, ["onwind"])
 
 
 # --------------------------------------------------------------------------- to_dict / network check

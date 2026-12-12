@@ -881,37 +881,21 @@ def prepare_resolution(n, resolution: Resolution, renewable_carriers, aggregatio
     return plan
 
 
-def post_aggregate_cluster_level(
-    n,
-    plan: AggregationPlan,
-    aggregate_carriers,
-    aggregation_strategies,
-    *,
-    generators: bool,
-    storage: bool,
-) -> None:
-    """Merge the ``cluster``-level carriers per (cluster bus, carrier) on an already clustered network.
+def post_aggregate_cluster_storage(n, plan: AggregationPlan, aggregation_strategies) -> None:
+    """Merge the ``cluster``-level storage carriers per (cluster bus, carrier) on a clustered network.
 
-    Used where the PyPSA clustering did not merge them: the fast path (busmap
-    is the identity, so nothing was merged) and, for storage, a block that mixes
-    storage levels (the clustering then keeps every storage row).
-    ``aggregate_carriers`` are the cluster-level generator carriers, with the
-    efficiency-class labels when ``consider_efficiency_classes`` is on.
+    Used when the block mixes storage levels: the PyPSA clustering then keeps
+    every storage row (``aggregate_storage_units=False``) and the carriers at
+    the ``cluster`` level are merged here. Generators never need this: the
+    PyPSA clustering merges the cluster-level generator carriers itself, also
+    when every bus is kept (identity busmap).
     """
-    if generators:
-        aggregate_rows_by_bus_carrier(
-            n,
-            "Generator",
-            set(aggregate_carriers),
-            _strategies(n, aggregation_strategies, "Generator"),
-        )
-    if storage:
-        aggregate_rows_by_bus_carrier(
-            n,
-            "StorageUnit",
-            plan.cluster_storage,
-            _strategies(n, aggregation_strategies, "StorageUnit"),
-        )
+    aggregate_rows_by_bus_carrier(
+        n,
+        "StorageUnit",
+        plan.cluster_storage,
+        _strategies(n, aggregation_strategies, "StorageUnit"),
+    )
 
 
 def cluster_regions(busmaps, input=None, output=None):
@@ -1342,7 +1326,13 @@ if __name__ == "__main__":
     # Spatial resolution of each asset class (clustering_resolution.py): the
     # clustering.resolution block, or the block a deprecated suffix letter stands for.
     cluster_wc = snakemake.wildcards.get("clusters", None) or snakemake.wildcards.get("clusters_hires", None)
-    resolution = resolve_resolution(cluster_wc, params.resolution, exclude_carriers)
+    resolution = resolve_resolution(
+        cluster_wc,
+        params.resolution,
+        exclude_carriers,
+        transport_model=transport_model is True,
+        renewable_carriers=params.renewable_carriers,
+    )
     for message in deprecation_messages(resolution, cluster_wc, exclude_carriers, params.resolution):
         logger.warning(message)
     n_clusters, _ = parse_clusters(cluster_wc)
@@ -1505,14 +1495,7 @@ if __name__ == "__main__":
         )
         if not aggregate_storage_units:
             # mixed storage levels: merge the cluster-level carriers after the fact
-            post_aggregate_cluster_level(
-                clustering.n,
-                plan,
-                aggregate_carriers,
-                params.aggregation_strategies,
-                generators=False,
-                storage=True,
-            )
+            post_aggregate_cluster_storage(clustering.n, plan, params.aggregation_strategies)
 
         # add interconnect information back to clustered network
         if topological_boundaries == "state":
