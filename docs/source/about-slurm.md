@@ -17,11 +17,11 @@ any work on the cluster.
 |---|---|
 | `workflow/slurm_env.sh` | The environment prelude. `source` it at the top of every job script and interactive shell. It reads the site profile, loads its modules, moves caches under its cache root, puts the uv environment's `bin/` and `workflow/bin/` first on `PATH` and selects the non-interactive matplotlib backend. |
 | `workflow/config/site_env.sh` | Your **site profile** (gitignored, you create it). Every value that is specific to one cluster lives here: modules, cache root, TLS bundle, solver licence, default partition, submit ceiling. |
-| `workflow/repo_data/site/site_env.sherlock.sh` | A worked example of a site profile, for Stanford's Sherlock. Copy it and change the values. |
+| `workflow/repo_data/site/site_env.example.sh` | A template for the site profile: every variable, described and commented out. Copy it and fill in your cluster's values. |
 | `workflow/job_template.sbatch` | A job script for one piece of work (a build, a solve, the tests, lint). |
 | `workflow/bin/tjob` | Runs a tmux session inside a Slurm batch job, for interactive work that survives a dropped connection. |
 | `workflow/run_slurm.sh` | Runs Snakemake so that each rule becomes its own Slurm job. |
-| `.claude/skills/{setup,submit,job-status}` | The `/setup`, `/submit` and `/job-status` commands for Claude Code. Other agents can read and follow the same files. |
+| `.claude/skills/{hpc-setup,hpc-submit,hpc-status}` | The `/hpc-setup`, `/hpc-submit` and `/hpc-status` commands for Claude Code. Other agents can read and follow the same files. |
 
 ## Set up once
 
@@ -30,10 +30,12 @@ any work on the cluster.
 2. **Write the site profile.**
 
    ```console
-   cp workflow/repo_data/site/site_env.sherlock.sh workflow/config/site_env.sh
+   cp workflow/repo_data/site/site_env.example.sh workflow/config/site_env.sh
    ```
 
-   Edit the copy. It must contain assignments only, written as
+   As copied, it sets nothing: every variable is commented out. Uncomment the
+   ones your cluster needs and fill in the values from your site's user
+   documentation. The profile must contain assignments only, written as
    `export VAR="${VAR:-value}"`: the environment can override each one, and
    `export` is what lets `sbatch`, Python and the solver see the value. The
    one exception is the `PYPSAUSA_MODULES` array, which bash cannot export.
@@ -252,37 +254,6 @@ you need there.
    Do other work in a separate worktree with its own `PYPSAUSA_VENV`.
 8. Do not run two Snakemake drivers on one working directory unless every
    configuration has its own `run: name:`.
-
-## Example site: Sherlock
-
-Stanford's Sherlock cluster. The values below are what the example profile,
-`workflow/repo_data/site/site_env.sherlock.sh`, encodes; checked on
-2026-12-10.
-
-- **Policy for agents.** `/etc/agents/AGENTS.md`, installed on every node, with
-  topic files next to it. Read it at the start of every session; it wins over
-  this page.
-- **Where you are.** Login nodes have `-ln` in the hostname. `sh_dev` opens a
-  short interactive shell on a compute node.
-- **Partitions and hardware.** `sh_part` lists partitions with their limits and
-  load, `sh_node_feat` the node features for `-C`. Sherlock has no accounts:
-  leave `SBATCH_ACCOUNT` unset. `normal` is the public partition and `dev`
-  allows at most 2 hours; groups may have their own.
-- **Billing.** `scontrol show partition normal` reports
-  `TRESBillingWeights=CPU=1,Mem=0.25G`: each GB of memory held bills a quarter
-  of a CPU, so an idle memory reservation costs fair-share for every job of
-  the group. Size from `sacct`.
-- **Modules.** The example loads uv, a modern git (the system git is 1.8),
-  the GitHub CLI and gcc 12, in that order: the uv and gh modules pull in
-  gcc 14, which fails one dependency's source build.
-- **TLS and Gurobi.** `SSL_CERT_FILE` points the uv-managed Python at the
-  system CA bundle. The site Gurobi licence is under
-  `/share/software/user/restricted/gurobi/<version>/licenses/`; pick the
-  version whose major number matches the `gurobipy` pin in `pyproject.toml`.
-- **Storage and purge.** Files in `$SCRATCH` and `$GROUP_SCRATCH` that are not
-  modified for 90 days are deleted. Never refresh files to avoid that; move
-  what must be kept to `$GROUP_HOME` or long-term storage. Put Python
-  environments in `$GROUP_HOME` or `$HOME`, not in `$SCRATCH`.
-- **Support.** An agent never contacts Research Computing for you. If the
-  cluster looks broken, it stops and drafts a message with the hostname, time
-  and job id, which you may send to `srcc-support@stanford.edu` yourself.
+9. Never contact the cluster's support staff on the user's behalf. If the
+   cluster looks broken, stop and draft a message with the hostname, time and
+   job id for the user to send.
