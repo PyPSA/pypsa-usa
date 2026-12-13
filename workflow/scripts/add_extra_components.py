@@ -605,22 +605,31 @@ def attach_multihorizon_egs(
     carriers: List[str]
         List of carriers to add multiple investment options for.
     """
-    if gens.empty or len(n.investment_periods) == 1:
+    if gens.empty:
+        return
+
+    # each vintage takes the ITC of its build year off the annualized supply-curve capex
+    itc = carrier_itc(costs, "EGS")
+    cols = [EGS_ANNUALIZED_CAPEX_COL, EGS_FOM_COL]
+    # a capex of 0 is a row whose value was lost in a merge (NaN counts as 0 there), not a free well
+    has_supply_curve_costs = (
+        all(c in gens.columns for c in cols) and gens[cols].notna().all().all() and (gens[cols[0]] > 0).all()
+    )
+    if itc > 0 and not has_supply_curve_costs:
+        # also with one investment period: add_electricity applies the credit then,
+        # and a network built before the columns existed carries none
+        raise ValueError(
+            f"EGS generators carry no {EGS_ANNUALIZED_CAPEX_COL}/{EGS_FOM_COL} (network built before they "
+            "existed): rebuild add_electricity to apply costs.itc_modifier.EGS.",
+        )
+    if len(n.investment_periods) == 1:
         return
 
     lifetime = 25  # Following EGS supply curves by Aljubran et al. (2024)
     base_year = n.investment_periods[0]
     learning_ratio = costs.loc["EGS", "capex_per_kw"] / costs_dict[base_year].loc["EGS", "capex_per_kw"]
-    # each vintage takes the ITC of its build year off the annualized supply-curve capex
-    itc = carrier_itc(costs, "EGS")
-    cols = [EGS_ANNUALIZED_CAPEX_COL, EGS_FOM_COL]
-    if all(c in gens.columns for c in cols) and gens[cols].notna().all().all():
+    if has_supply_curve_costs:
         capital_cost = learning_ratio * supply_curve_capital_cost(gens[cols[0]], gens[cols[1]], itc)
-    elif itc > 0:
-        raise ValueError(
-            f"EGS generators carry no {EGS_ANNUALIZED_CAPEX_COL}/{EGS_FOM_COL} (network built before they "
-            "existed): rebuild add_electricity to apply costs.itc_modifier.EGS.",
-        )
     else:
         capital_cost = learning_ratio * gens["capital_cost"]
     if itc > 0:

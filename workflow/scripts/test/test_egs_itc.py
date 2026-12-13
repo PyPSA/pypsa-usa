@@ -173,6 +173,22 @@ def test_vintages_without_the_columns(tmp_path):
         _vintage_costs(n, _cost_tables(tmp_path, {"EGS": 0.3}))
 
 
+def test_single_period_network_without_the_columns_fails_with_an_itc(tmp_path):
+    """One investment period adds no vintage, but a stale build must not pass with a credit set."""
+    for columns, lost in [(False, False), (True, True)]:
+        n = _vintage_network(columns=columns, capital_cost=450_000.0)
+        n.snapshots = n.snapshots[n.snapshots.get_level_values(0) == PERIODS[0]]
+        assert list(n.investment_periods) == PERIODS[:1]
+        if lost:
+            n.generators.loc["z1 EGS Q1", EGS_ANNUALIZED_CAPEX_COL] = 0.0  # as a merge with a NaN member leaves it
+        sources = n.generators.query("carrier == 'EGS'")
+        year = PERIODS[0]
+        with pytest.raises(ValueError, match="add_electricity"):
+            aec.attach_multihorizon_egs(n, _cost_tables(tmp_path, {"EGS": 0.3})[year], {}, sources, year)
+        aec.attach_multihorizon_egs(n, _cost_tables(tmp_path, None)[year], {}, sources, year)
+        assert list(n.generators.index) == ["z1 EGS Q1"]
+
+
 def test_egs_columns_survive_clustering(base_network):
     """Merged EGS generators keep the capacity-weighted columns their ``capital_cost`` is rebuilt from."""
     from pypsa.clustering.spatial import get_clustering_from_busmap
