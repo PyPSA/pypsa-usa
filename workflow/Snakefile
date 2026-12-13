@@ -13,6 +13,7 @@ from os.path import normpath
 from itertools import chain
 from pathlib import Path
 import pandas as pd
+from dotenv import load_dotenv
 
 FIGURES_MAPS = [
     "capacity_map_base.pdf",
@@ -91,7 +92,6 @@ wildcard_constraints:
 #   config.slurm.yaml     per-rule scheduler wall times
 #   config.common.yaml    renewable/atlite plumbing that rarely changes
 #   config.plotting.yaml  figure styling
-#   config.api.yaml       API keys (gitignored)
 #   config.sector.yaml    sector-coupling defaults
 #   config.default.yaml   the canonical scenario base: every user-facing knob
 #
@@ -106,7 +106,6 @@ wildcard_constraints:
 configfile: "repo_data/config/config.slurm.yaml"
 configfile: "repo_data/config/config.common.yaml"
 configfile: "repo_data/config/config.plotting.yaml"
-configfile: "repo_data/config/config.api.yaml"
 configfile: "repo_data/config/config.sector.yaml"
 configfile: "repo_data/config/config.default.yaml"
 
@@ -114,11 +113,6 @@ configfile: "repo_data/config/config.default.yaml"
 # User-owned overlays, seeded by init_pypsa_usa.sh. Optional so a fresh clone
 # resolves without running init first; snakemake errors on a missing
 # configfile, hence the guards.
-if os.path.exists("config/config.api.yaml"):
-
-    configfile: "config/config.api.yaml"
-
-
 if os.path.exists("config/config.slurm.yaml"):
 
     configfile: "config/config.slurm.yaml"
@@ -136,12 +130,13 @@ if os.path.exists("config/config.site.yaml"):
     configfile: "config/config.site.yaml"
 
 
-# EIA API key. The environment wins over the YAML so the key can stay out of
-# the checkout entirely; config/config.api.yaml remains the fallback. Resolved
-# here, once, because a dozen rules dereference config["api"]["eia"] directly
-# at parse time (below, via the include: statements).
-config.setdefault("api", {})
-config["api"]["eia"] = os.environ.get("EIA_API_KEY") or config["api"].get("eia")
+# EIA API key, from the gitignored .env at the repository root (seeded from
+# repo_data/config/.env.example by init_pypsa_usa.sh). A variable already
+# exported in the shell wins over .env. Resolved here, once, because a dozen
+# rules dereference config["api"]["eia"] directly at parse time (below, via
+# the include:s).
+load_dotenv(Path(workflow.basedir).parent / ".env")
+config["api"] = {"eia": os.environ.get("EIA_API_KEY") or None}
 
 
 # costs.regional_multipliers became costs.regional. Say where each key went

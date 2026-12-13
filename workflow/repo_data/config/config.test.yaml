@@ -6,7 +6,7 @@
 #
 # This is a SPARSE OVERLAY. `workflow/Snakefile` already loads the
 # layered base (config.slurm / config.common / config.plotting /
-# config.api / config.sector / config.default) underneath it, so only
+# config.sector / config.default) underneath it, so only
 # keys that DIFFER from that merged base belong here.
 #
 # `scenario.interconnect` is pinned deliberately even though it happens

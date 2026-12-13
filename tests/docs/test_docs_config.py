@@ -244,11 +244,10 @@ def test_init_copies_only_user_owned_files():
 
     # A file init copies must NOT also be one the Snakefile reads from
     # repo_data as an authoritative base layer that users cannot override —
-    # each of these is loaded as an overlay (api, slurm, sector) or passed by hand
+    # each of these is loaded as an overlay (slurm, sector) or passed by hand
     # with --configfile (default).
     assert user_files <= {
         "config.default.yaml",
-        "config.api.yaml",
         "config.slurm.yaml",
         "config.sector.yaml",
     }, f"unexpected per-user file in init_pypsa_usa.sh: {sorted(user_files)}"

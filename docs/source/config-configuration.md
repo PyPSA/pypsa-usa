@@ -11,12 +11,11 @@
 | `config.slurm.yaml` | HPC scheduler settings and the per-rule `walltime:` block |
 | `config.common.yaml` | renewable/atlite plumbing that rarely changes per scenario |
 | `config.plotting.yaml` | figure styling |
-| `config.api.yaml` | API-key placeholders |
 | `config.sector.yaml` | sector-coupling defaults |
 | `config.default.yaml` | the scenario base — every user-facing knob, with defaults |
 
-Three optional per-user overlays follow (`config/config.api.yaml`,
-`config/config.slurm.yaml`, `config/config.sector.yaml`, seeded by `init_pypsa_usa.sh`), then
+Two optional per-user overlays follow (`config/config.slurm.yaml` and
+`config/config.sector.yaml`, seeded by `init_pypsa_usa.sh`), then
 `config/config.site.yaml` if it exists, and whatever you pass with `--configfile` is merged last.
 
 `config/config.site.yaml` holds paths that belong to one machine, not to a scenario, such as
@@ -33,9 +32,9 @@ you change must be restated in full.
 Every top-level key is owned by exactly one file — nothing is defined twice
 across layers.
 
-The one value that does not come from a file at all is the EIA API key: `workflow/Snakefile`
-reads `$EIA_API_KEY` from the environment and it takes precedence over `api: eia:` in
-`config/config.api.yaml`, which keeps the secret out of the checkout entirely. The key is
+The one value that does not come from a config file is the EIA API key: `workflow/Snakefile`
+reads `EIA_API_KEY` from the gitignored `.env` file at the repository root, or from your shell,
+which wins over `.env`. The key is
 optional: a default power-only run never calls the EIA API. It is only required for dynamic
 fuel prices (`conventional: dynamic_fuel_price: enable: true`), sector-coupled/AEO-scaled
 demand, trade cost lookups and the validation plots.

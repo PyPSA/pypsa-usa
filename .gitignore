@@ -1,3 +1,6 @@
+# secrets; template: workflow/repo_data/config/.env.example
+.env
+
 # misc
 .vscode
 dconf

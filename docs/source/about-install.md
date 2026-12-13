@@ -23,13 +23,14 @@ git clone git@github.com:PyPSA/pypsa-usa.git
 From the command line, run the script `init_pypsa_usa.sh` to seed the per-user
 configuration files into the `workflow/config` folder.
 
-Only four files are copied — `config.default.yaml` (a starting point for your own
-scenario config), `config.api.yaml` (API keys), `config.slurm.yaml` (per-rule HPC
-wall times) and `config.sector.yaml` (sector-coupling settings). The last three are loaded
+Only three files are copied — `config.default.yaml` (a starting point for your own
+scenario config), `config.slurm.yaml` (per-rule HPC wall times) and `config.sector.yaml`
+(sector-coupling settings). The last two are loaded
 automatically on top of the defaults. A key left in your copy overrides the template even
 after the template is updated, so delete the keys you do not change. Every other configuration file is read by the workflow directly from the
 tracked `workflow/repo_data/config/` templates, so those cannot fall out of sync with
-your checkout. The script is safe to re-run: existing files are left untouched.
+your checkout. The script also creates the gitignored `.env` file at the repository root,
+which holds API keys. It is safe to re-run: existing files are left untouched.
 
 ```console
 bash init_pypsa_usa.sh
@@ -121,6 +122,6 @@ of the workflow that read the EIA API directly:
 
 If you need any of those, you can quickly get a key by completing this [form](https://www.eia.gov/opendata/register.php).
 
-The API key will be emailed to you. Paste it into `workflow/config/config.api.yaml`, or
-export it as the `EIA_API_KEY` environment variable — the environment variable takes
-precedence over the YAML value, which keeps the key out of your files entirely.
+The API key will be emailed to you. Paste it after `EIA_API_KEY=` in the `.env` file at the
+repository root (created by `init_pypsa_usa.sh`; it is gitignored). A
+variable `EIA_API_KEY` exported in your shell takes precedence over `.env`.
