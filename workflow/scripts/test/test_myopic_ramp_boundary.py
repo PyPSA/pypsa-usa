@@ -199,7 +199,13 @@ def test_earlier_periods_keep_dispatch_link_flow_and_bus_injection(periods):
     assert n.links_t.p0["a-b"].tolist() == pytest.approx([30.0] * len(n.snapshots))
     for period in periods[:-1]:
         for key, frame in frames().items():
-            pd.testing.assert_frame_equal(frame.loc[period], kept[period][key], obj=f"{key} {period}")
+            # check_dtype: pypsa writes v_ang of a network without lines as integer zeros
+            pd.testing.assert_frame_equal(
+                frame.loc[period],
+                kept[period][key],
+                obj=f"{key} {period}",
+                check_dtype=False,
+            )
 
 
 def test_earlier_periods_keep_voltage_angles_on_a_meshed_network():
