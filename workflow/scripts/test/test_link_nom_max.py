@@ -139,6 +139,40 @@ def test_network_without_periods_gets_one_constraint_per_group():
     assert float(n.model.constraints["interface_nom_max_a_b"].rhs) == CAP
 
 
+def test_dc_links_with_a_finite_p_nom_max_get_no_constraint():
+    """prepare_network gives every DC link a finite p_nom_max; the cap is for AC interfaces only."""
+    n = _interface_network(cap=float("inf"))
+    n.add("Carrier", "DC")
+    for i, period in enumerate(PERIODS):
+        n.add(
+            "Link",
+            "dc" + ("" if i == 0 else f"_{period}"),
+            bus0="a",
+            bus1="b",
+            p_nom=100.0,
+            p_nom_max=500.0,
+            p_nom_extendable=True,
+            carrier="DC",
+            build_year=period,
+            lifetime=60,
+        )
+    n.optimize.create_model(multi_investment_periods=True)
+
+    add_interface_nom_max_constraints(n)
+
+    assert _cap_constraints(n) == []
+
+
+def test_group_with_an_uncapped_row_gets_no_constraint():
+    n = _interface_network()
+    n.links.loc["a||b_fwd_2040", "p_nom_max"] = float("inf")
+    n.optimize.create_model(multi_investment_periods=True)
+
+    add_interface_nom_max_constraints(n)
+
+    assert _cap_constraints(n) == [f"interface_nom_max_b_a_{p}" for p in PERIODS]
+
+
 def test_uncapped_network_is_left_alone():
     n = _interface_network(cap=float("inf"))
     n.optimize.create_model(multi_investment_periods=True)
