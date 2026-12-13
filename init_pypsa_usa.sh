@@ -16,12 +16,10 @@ destination="workflow/config"
 
 # Files copied into $destination for the user to edit.
 #   config.default.yaml  starting point for your own scenario config
-#   config.api.yaml      API keys (EIA); can be replaced by $EIA_API_KEY
 #   config.slurm.yaml    per-rule Slurm wall-time overrides
 #   config.sector.yaml   sector-coupling settings
 user_files=(
     "config.default.yaml"
-    "config.api.yaml"
     "config.slurm.yaml"
     "config.sector.yaml"
 )
@@ -38,6 +36,15 @@ for f in "${user_files[@]}"; do
         created=$((created + 1))
     fi
 done
+
+# Secrets (the EIA API key) go in the gitignored .env at the repository root.
+if [ -e .env ]; then
+    echo "keeping existing .env"
+else
+    cp .env.example .env
+    echo "created  .env (add your EIA_API_KEY if you need one)"
+    created=$((created + 1))
+fi
 
 # Arm the tracked git hooks. `.pre-commit-config.yaml` has declared a
 # check-added-large-files guard for a long time, but it never ran: nothing

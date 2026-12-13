@@ -27,8 +27,8 @@ ls workflow/config/
 bash init_pypsa_usa.sh       # seeds the missing files, keeps existing ones, arms the git hooks
 ```
 
-`workflow/config/` is gitignored. `config.api.yaml` holds the EIA key, needed
-only for some data sources; leave the placeholder if the user has none.
+`workflow/config/` and `.env` are gitignored. `.env` holds the EIA key, needed only
+for some data sources. Do not read it; ask the user to fill it in if they need the key.
 
 ## Step 2: The site profile
 

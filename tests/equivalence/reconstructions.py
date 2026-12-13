@@ -888,7 +888,6 @@ BASE_CONFIG_LAYERS: tuple[str, ...] = (
     "config.slurm.yaml",
     "config.common.yaml",
     "config.plotting.yaml",
-    "config.api.yaml",
     "config.sector.yaml",
     "config.default.yaml",
 )
@@ -901,7 +900,7 @@ def exclusion_config(config: Mapping | None = None) -> dict:
     """The EFFECTIVE values of the three NREL-exclusion keys, layers included.
 
     The Snakemake rule resolves its artifact name from the whole layered config
-    — ``repo_data/config/config.{slurm,common,plotting,api,sector,default}.yaml``
+    — ``repo_data/config/config.{slurm,common,plotting,sector,default}.yaml``
     under the scenario file — while ``_harness_config`` reads only
     ``config.equivalence*.yaml``. Today the two agree: nothing sets either flag
     and both harness configs pin ``renewable_land_access: reference``. But if a

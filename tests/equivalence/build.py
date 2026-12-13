@@ -60,6 +60,9 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+from dotenv import dotenv_values
+
 from .paths import BASELINE_CONFIGFILE, BASELINE_REF, CONFIGFILE, baseline_clusters, run_dir
 
 REPO = Path(__file__).resolve().parents[2]
@@ -242,16 +245,21 @@ def provision_baseline_worktree() -> Path:
         shutil.copy2(csv, pc_dst / csv.name)
         shutil.copy2(csv, wf / "config" / "policy_constraints" / csv.name)
 
-    # Per-user API keys live in the develop checkout's untracked config/
-    # overlay (never in the tracked repo_data templates). Mirror them onto the
-    # baseline so both sides run with the same credentials. Infra-only:
+    # The EIA key lives in develop's gitignored .env (or the shell). Hand it to
+    # the baseline both ways: as .env for a baseline that reads it, and as its
+    # config/config.api.yaml overlay for one that predates .env. Infra-only:
     # identical key, cannot move numbers.
-    # The same goes for the site overlay (machine paths such as the GODEEEP
-    # mirror root), read by any baseline whose Snakefile loads it.
-    for name in ("config.api.yaml", "config.site.yaml"):
-        overlay = REPO / "workflow" / "config" / name
-        if overlay.exists():
-            shutil.copy2(overlay, wf / "config" / name)
+    if (REPO / ".env").exists():
+        shutil.copy2(REPO / ".env", wt / ".env")
+    eia_key = os.environ.get("EIA_API_KEY") or dotenv_values(REPO / ".env").get("EIA_API_KEY")
+    if eia_key:
+        (wf / "config" / "config.api.yaml").write_text(yaml.safe_dump({"api": {"eia": eia_key}}))
+
+    # The site overlay (machine paths such as the GODEEEP mirror root), read by
+    # any baseline whose Snakefile loads it.
+    overlay = REPO / "workflow" / "config" / "config.site.yaml"
+    if overlay.exists():
+        shutil.copy2(overlay, wf / "config" / "config.site.yaml")
 
     # Fresh-checkout mtime on the tracked caiso xlsx must not retrigger a
     # re-download into the SHARED data/ tree.

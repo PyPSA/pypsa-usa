@@ -1494,9 +1494,7 @@ def add_industrial_brownfield(
 if __name__ == "__main__":
     # print(get_residential_stock("./../repo_data/sectors/residential_stock", "cooling"))
 
-    # with open("./../config/config.api.yaml") as file:
-    #     yaml_data = yaml.safe_load(file)
-    # api = yaml_data["api"]["eia"]
+    # api = os.environ.get("EIA_API_KEY")
 
     # print(get_transport_stock(api, 2024))
     pass

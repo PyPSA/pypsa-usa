@@ -5,6 +5,10 @@
 
 ### Breaking changes
 
+- **The EIA API key moved to a `.env` file.** `workflow/config/config.api.yaml` is no longer
+  read. `init_pypsa_usa.sh` now creates the gitignored `.env` at the repository root from
+  `.env.example`; put your key after `EIA_API_KEY=` there, or keep exporting `EIA_API_KEY` in
+  your shell, which wins over `.env`. Delete your old `config.api.yaml` once the key is moved.
 - **`costs: regional_multipliers` is now `costs: regional`.** The block is split by what each
   setting does, and the multiplier source is named:
 
