@@ -50,6 +50,16 @@ logger = logging.getLogger(__name__)
 
 TRANSMISSION_LIFETIME = 60  # years; matches HVAC/HVDC cost_recovery_period_years in build_cost_data.py
 
+# The ReEDS ITL tables have no interface for zone p19, which a transport model on
+# ReEDS zones would leave islanded. It is tied to p20 by an interface that is priced
+# from the ReEDS cost table like every other one (add_itls). Its existing capacity and
+# its expansion cap, summed over all vintages and per direction, are modelling choices,
+# not ReEDS data. The cap is written to p_nom_max of every link of the interface as a
+# gross limit and enforced at solve time by opts/link_nom_max.py.
+P19_P20_INTERFACE = "p19||p20"
+P19_P20_EXISTING_MW = 300.0
+P19_P20_MAX_EXPANSION_MW = 1000.0
+
 
 def normed(x):
     return (x / x.sum()).fillna(0.0)
@@ -592,8 +602,7 @@ def convert_to_transport(
     else:
         itls = itls_filt
 
-    # If bus 'p19' is in the network, add a link from it to 'p20'
-    # reeds dataset is missing link to and from this zone
+    # The ReEDS ITLs have no interface for zone p19: tie it to p20 (see P19_P20_INTERFACE)
     if (
         topological_boundaries == "reeds_zone"
         and "p19" in clustering.n.buses.reeds_zone.unique()
@@ -603,36 +612,20 @@ def convert_to_transport(
         buses_p20 = clustering.n.buses[clustering.n.buses.reeds_zone == "p20"]
         existing_links = clustering.n.links[clustering.n.links.bus0.isin(buses_p19.index)]
         if existing_links.empty:
-            sorted_horizons = sorted(int(h) for h in planning_horizons)
-            first_horizon = sorted_horizons[0]
-            future_horizons = sorted_horizons[1:]
-            clustering.n.add(
-                "Link",
-                name=["p19_to_p20"],
-                bus0=buses_p19.iloc[0].name,
-                bus1=buses_p20.iloc[0].name,
-                p_nom=300,
-                length=0,
-                p_min_pu=-1,
-                p_nom_extendable=False,
-                carrier="AC",
-                build_year=first_horizon,
-                lifetime=lifetime,
+            tie = pd.DataFrame(
+                {
+                    "interface": [P19_P20_INTERFACE],
+                    "r": [buses_p19.index[0]],
+                    "rr": [buses_p20.index[0]],
+                    "mw_f0": [P19_P20_EXISTING_MW],
+                    "mw_r0": [P19_P20_EXISTING_MW],
+                },
             )
-            for horizon in future_horizons:
-                clustering.n.add(
-                    "Link",
-                    name=[f"p19_to_p20_{horizon}"],
-                    bus0=buses_p19.iloc[0].name,
-                    bus1=buses_p20.iloc[0].name,
-                    p_nom=0,
-                    length=0,
-                    p_min_pu=-1,
-                    p_nom_extendable=False,
-                    carrier="AC",
-                    build_year=horizon,
-                    lifetime=lifetime,
-                )
+            # a fresh table: add_itls adds a column to the frame it is given
+            add_itls(buses, tie, pd.read_csv(itl_cost_fn), planning_horizons, lifetime)
+            p19_links = clustering.n.links.index[clustering.n.links.index.str.startswith(P19_P20_INTERFACE + "_")]
+            clustering.n.links.loc[p19_links, "p_nom_max"] = P19_P20_EXISTING_MW + P19_P20_MAX_EXPANSION_MW
+            itls = pd.concat([itls, tie])
 
     # Remove any disconnected buses
     unique_buses = buses.loc[itls.r].index.union(buses.loc[itls.rr].index).unique()
