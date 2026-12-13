@@ -84,6 +84,9 @@ rule add_sectors:
     threads: 1
     resources:
         mem_mb=4000,
+        # grouped with add_extra_components and prepare_network: the three must
+        # ask for the same walltime, or Snakemake refuses the group
+        walltime=config_provider("walltime", "add_sectors", default="02:00:00"),
     script:
         "../scripts/add_sectors.py"
 
