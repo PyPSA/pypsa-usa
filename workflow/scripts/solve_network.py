@@ -51,6 +51,7 @@ from opts.bidirectional_link import add_bidirectional_link_constraints
 from opts.interchange import add_interchange_constraints
 from opts.interfaces import add_interface_transmission_limits
 from opts.land import add_land_use_constraints
+from opts.link_nom_max import add_interface_nom_max_constraints
 from opts.policy import (
     add_regional_co2limit,
     add_RPS_constraints,
@@ -199,6 +200,9 @@ def extra_functionality(n, snapshots):
 
     # Always apply bidirectional link constraints
     add_bidirectional_link_constraints(n)
+
+    # Interfaces with a finite p_nom_max are capped over all their vintages
+    add_interface_nom_max_constraints(n)
 
     # Natural gas storage, pipelines and plants share their capacity with what is retrofitted from them;
     # what may not retire keeps it all: gas infrastructure without economic retirement, and gas

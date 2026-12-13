@@ -51,6 +51,7 @@ are compared lower-cased.
 | [Technology capacity targets](#technology-capacity-targets-tct) | Minimum/maximum nominal capacity per carrier group, region, and horizon | `TCT` opts token (skipped when no generator is extendable; under `foresight: myopic` also applies forced retirements before each horizon); `electricity: technology_capacity_targets` | [policy.py](https://github.com/PyPSA/pypsa-usa/blob/master/workflow/scripts/opts/policy.py) |
 | [Land-use limits](#land-use-limits) | Renewable capacity per carrier and land region bounded by developable potential | always active | [land.py](https://github.com/PyPSA/pypsa-usa/blob/master/workflow/scripts/opts/land.py) |
 | [Bidirectional link coupling](#bidirectional-link-coupling) | Equal capacity expansion of paired forward/reverse links | always active | [bidirectional_link.py](https://github.com/PyPSA/pypsa-usa/blob/master/workflow/scripts/opts/bidirectional_link.py) |
+| [Interface capacity caps](#interface-capacity-caps) | Capacity of a directed AC interface, summed over its vintages, bounded by its `p_nom_max` | always active (a no-op unless an AC link has a finite `p_nom_max`; the p19 - p20 interface has one) | [link_nom_max.py](https://github.com/PyPSA/pypsa-usa/blob/develop/workflow/scripts/opts/link_nom_max.py) |
 | [Demand-response capacity](#demand-response-capacity) | Shifted load bounded by a fixed share of nominal load per bus and snapshot | `electricity: demand_response: shift` ≥ 0.001 | [sector.py](https://github.com/PyPSA/pypsa-usa/blob/master/workflow/scripts/opts/sector.py) |
 | [Import/export volume limits](#import-and-export-volume-limits) | Traded energy bounded by a share of demand per balancing period | `electricity: imports/exports: enable: true` and a finite `volume_limit` > 0 | [interchange.py](https://github.com/PyPSA/pypsa-usa/blob/master/workflow/scripts/opts/interchange.py) |
 | [Interface transmission limits](#interface-transmission-limits) | Aggregate MW cap on the total flow across a bundle of transmission paths | `model_topology: interface_transmission_limits`; `electricity: transmission_interface_limits` | [interfaces.py](https://github.com/PyPSA/pypsa-usa/blob/develop/workflow/scripts/opts/interfaces.py) |
@@ -334,6 +335,33 @@ the same asset:
 This constraint is always active (it is a no-op when no paired extendable links exist).
 Note that ReEDS interface transfer limits (ITLs) are not a custom constraint: they enter
 the transport-model topology as link capacity ratings during clustering.
+
+## Interface capacity caps
+
+`add_itls` gives every transport-model interface one link per direction and per planning
+horizon (`<name>_fwd`, `<name>_fwd_2040`, ...). A per-link `p_nom_max` bounds each vintage on
+its own, and under myopic foresight the vintages of earlier periods are fixed before the next
+solve, so the row bound alone would let every period build up to it again. Where the AC
+links of one direction of an interface (same `bus0` and `bus1`) carry a finite `p_nom_max`,
+it is read as a gross limit on their total capacity, as `p_nom_max` is for land use. For
+each such group and each investment period in the model:
+
+\begin{align*}
+    &\ \text{let:} \\
+    &\ \hspace{1cm} E_p, F_p = \text{Extendable and fixed links of the group active in period } p \\
+    &\ \hspace{1cm} \bar{p} = \text{Largest } p^{nom,max} \text{ of the group [MW]} \\
+    &\ s.t. \\
+    &\ \hspace{1cm} \sum_{l \in E_p} P^{nom}_l \;\le\; \max\Big(\bar{p} - \sum_{l \in F_p} p^{nom}_l,\; \sum_{l \in E_p} p^{nom,min}_l\Big)
+    \hspace{0.5cm} \forall \text{ groups}, p
+\end{align*}
+
+The lower bound of the right-hand side keeps a later myopic period feasible when the fixed
+capacity, taken from an earlier solve, exceeds the cap by solver noise. A network without
+investment periods gets one constraint per group. Interfaces with an infinite `p_nom_max`, the
+default, get none; a finite `links: p_nom_max` in the config caps every interface this way. The only interface with a cap by default is p19 - p20, which
+`cluster_network` adds on `topological_boundaries: reeds_zone` networks because the ReEDS
+transfer limits have none for zone p19: 300 MW each way, at most 1,000 MW more per direction
+over all vintages (`p_nom_max = 1300`), both modelling choices.
 
 ## Demand-response capacity
 
