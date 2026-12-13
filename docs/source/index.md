@@ -76,6 +76,7 @@ model-network-schema
 data-transmission
 data-demand
 data-generators
+data-lifetimes
 data-costs
 data-policies
 data-sectors
