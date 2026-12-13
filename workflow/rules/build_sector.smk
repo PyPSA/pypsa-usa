@@ -35,10 +35,10 @@ def gas_sector_inputs():
 
 def hydrogen_sector_inputs():
     return {
-        "h2_demand": "repo_data/hydrogen/adp2024_h2_demand.csv",
-        "h2_storage_sites": "repo_data/hydrogen/h2_storage_sites.gpkg",
         # hydrogen pipelines may follow the natural gas pipelines
         **shared_sector_inputs(),
+        "h2_demand": "repo_data/hydrogen/adp2024_h2_demand.csv",
+        "h2_storage_sites": "repo_data/hydrogen/h2_storage_sites.gpkg",
     }
 
 
