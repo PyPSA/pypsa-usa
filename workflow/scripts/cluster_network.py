@@ -406,6 +406,7 @@ def add_itls(buses, itls, itl_cost, planning_horizons, lifetime):
     capacity in each period.
     """
     if itl_cost is not None:
+        usd2004_per_mw_mile = (itl_cost.USD2004perMW / itl_cost.length_miles).median()
         itl_cost["interface"] = itl_cost.r + "||" + itl_cost.rr
         itl_cost = itl_cost[itl_cost.interface.isin(itls.interface)]
         itl_cost["USD2023perMW"] = itl_cost["USD2004perMW"] * (314.54 / 188.9)
@@ -417,6 +418,22 @@ def add_itls(buses, itls, itl_cost, planning_horizons, lifetime):
             on="interface",
             how="left",
         )
+        no_route = itls.length_miles.isna()
+        if no_route.any():
+            # The route table has no row for these interfaces. Price them at the
+            # table's median cost per mile over the distance between the two buses.
+            logger.warning(
+                f"{no_route.sum()} ITLs have no route in the cost table and are priced by "
+                f"bus-to-bus distance: {list(itls.interface[no_route])[:10]}",
+            )
+            km = pypsa.geo.haversine_pts(
+                buses.loc[itls.r[no_route], ["x", "y"]].values,
+                buses.loc[itls.rr[no_route], ["x", "y"]].values,
+            )
+            itls.loc[no_route, "length_miles"] = km / 1.6093
+            itls.loc[no_route, "USD2023perMWyr"] = (
+                calculate_annuity(60, 0.044) * usd2004_per_mw_mile * (314.54 / 188.9) * itls.length_miles[no_route]
+            )
     else:
         itls["length_miles"] = 0
         itls["USD2023perMWyr"] = 0
@@ -514,6 +531,129 @@ def add_itls(buses, itls, itl_cost, planning_horizons, lifetime):
         )
 
 
+def isolated_zone_ties(
+    capacity: pd.Series,
+    peak_load: pd.Series,
+    adjacency: pd.DataFrame,
+    coords: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Choose a tie for every zone that has demand but no transfer capacity.
+
+    The ReEDS county ITLs leave some counties without an interface, because the
+    nodal network they are calculated from has no node there. Such a zone is
+    tied to the adjacent zone with the largest transfer capacity (the nearest
+    one on a draw), with a limit equal to its peak demand in both directions.
+    A zone whose only neighbours are themselves without capacity is tied once
+    one of them is, and that neighbour's tie is raised to carry both demands.
+
+    Parameters
+    ----------
+    capacity : pd.Series
+        Summed transfer capacity [MW] at every zone of the network.
+    peak_load : pd.Series
+        Peak demand [MW] of the zones.
+    adjacency : pd.DataFrame
+        Adjacent zone pairs, columns ``r`` and ``rr``; one orientation is enough.
+    coords : pd.DataFrame
+        Columns ``x`` and ``y`` of the zones, to break draws by distance.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per tie: ``interface``, ``r`` (the tied zone), ``rr`` (the zone
+        it is tied to), ``mw_f0`` and ``mw_r0``. Zones with no adjacent zone in
+        the network that has capacity stay untied.
+    """
+    capacity = capacity.astype(float).copy()
+    peak_load = peak_load.reindex(capacity.index).fillna(0.0)
+    pairs = adjacency[adjacency.r.isin(capacity.index) & adjacency.rr.isin(capacity.index)]
+    neighbours: dict[str, set] = {zone: set() for zone in capacity.index}
+    for r, rr in zip(pairs.r, pairs.rr):
+        neighbours[r].add(rr)
+        neighbours[rr].add(r)
+
+    pending = [zone for zone in capacity.index if capacity[zone] <= 0 and peak_load[zone] > 0]
+    parent: dict[str, str] = {}
+    while pending:
+        tied = {}
+        for zone in pending:
+            options = [other for other in sorted(neighbours[zone]) if capacity[other] > 0]
+            if not options:
+                continue
+            distance = pypsa.geo.haversine_pts(
+                np.repeat(coords.loc[[zone], ["x", "y"]].values, len(options), axis=0),
+                coords.loc[options, ["x", "y"]].values,
+            )
+            tied[zone] = min(zip(options, distance), key=lambda option: (-capacity[option[0]], option[1]))[0]
+        if not tied:
+            break
+        parent.update(tied)
+        for zone in tied:
+            capacity[zone] = peak_load[zone]
+        pending = [zone for zone in pending if zone not in tied]
+
+    # A tie carries the demand of its zone and of every zone tied through it.
+    carried = {zone: peak_load[zone] for zone in parent}
+    for zone in parent:
+        upstream = parent[zone]
+        while upstream in parent:
+            carried[upstream] += peak_load[zone]
+            upstream = parent[upstream]
+
+    ties = pd.DataFrame({"r": list(parent), "rr": list(parent.values())}, dtype=object)
+    ties["interface"] = ties.r + "||" + ties.rr
+    ties["mw_f0"] = ties.r.map(carried).astype(float)
+    ties["mw_r0"] = ties["mw_f0"]
+    return ties[["interface", "r", "rr", "mw_f0", "mw_r0"]]
+
+
+def tie_isolated_zones(n, buses, adjacency, itl_cost, planning_horizons, lifetime):
+    """
+    Add the ties of :func:`isolated_zone_ties` to a transport network.
+
+    An interface that is already in the network with a zero limit has its limit
+    raised; any other tie is added as a new pair of ITL links.
+    """
+    zones = n.buses.index[n.buses.index.isin(adjacency.r) | n.buses.index.isin(adjacency.rr)]
+    ac = n.links[n.links.carrier == "AC"]
+    capacity = (ac.groupby("bus0").p_nom.sum().add(ac.groupby("bus1").p_nom.sum(), fill_value=0)).reindex(
+        zones,
+        fill_value=0.0,
+    )
+    peak_load = n.loads_t.p_set.T.groupby(n.loads.bus).sum().max(axis=1)
+    ties = isolated_zone_ties(capacity, peak_load, adjacency, n.buses.loc[zones, ["x", "y"]])
+
+    untied = [zone for zone in zones if capacity[zone] <= 0 and zone not in set(ties.r)]
+    if untied:
+        logger.warning(f"{len(untied)} zones have no transfer capacity and were not tied: {untied[:20]}")
+    if ties.empty:
+        return ties
+
+    existing = {}
+    for i, tie in ties.iterrows():
+        for name, fwd, rev in (
+            (f"{tie.r}||{tie.rr}", FWD_SUFFIX, REV_SUFFIX),
+            (f"{tie.rr}||{tie.r}", REV_SUFFIX, FWD_SUFFIX),
+        ):
+            if f"{name}{fwd}" in n.links.index:
+                existing[i] = [f"{name}{fwd}", f"{name}{rev}"]
+    for i, names in existing.items():
+        for name in names:
+            raised = max(n.links.at[name, "p_nom"], ties.at[i, "mw_f0"])
+            n.links.loc[name, ["p_nom", "p_nom_min"]] = raised
+    new = ties.drop(index=list(existing))
+    if not new.empty:
+        add_itls(buses, new, itl_cost, planning_horizons, lifetime)
+
+    logger.warning(
+        f"Tied {len(ties)} zones without transfer capacity to an adjacent zone, "
+        f"{ties.mw_f0.sum():.0f} MW in each direction: "
+        + ", ".join(f"{t.interface} {t.mw_f0:.0f} MW" for t in ties.itertuples()),
+    )
+    return ties
+
+
 def convert_to_transport(
     clustering,
     itl_fn,
@@ -525,10 +665,14 @@ def convert_to_transport(
     planning_horizons,
     lifetime,
     agg_busmap=None,
+    adjacency_fn=None,
 ):
     """
     Replaces all Lines according to Links with the transfer capacity specified
     by the ITLs.
+
+    With ``adjacency_fn``, zones left without transfer capacity are tied to an
+    adjacent zone (see :func:`isolated_zone_ties`).
     """
     clustering.n.remove("Line", clustering.n.lines.index)
     buses = clustering.n.buses.copy()
@@ -633,6 +777,19 @@ def convert_to_transport(
                     build_year=horizon,
                     lifetime=lifetime,
                 )
+
+    if adjacency_fn:
+        adjacency = pd.read_csv(adjacency_fn)
+        adjacency.columns = ["r", "rr"]
+        ties = tie_isolated_zones(
+            clustering.n,
+            buses,
+            adjacency,
+            pd.read_csv(itl_cost_fn),
+            planning_horizons,
+            lifetime,
+        )
+        itls = pd.concat([itls, ties])
 
     # Remove any disconnected buses
     unique_buses = buses.loc[itls.r].index.union(buses.loc[itls.rr].index).unique()
@@ -1308,6 +1465,7 @@ if __name__ == "__main__":
                 snakemake.params.planning_horizons,
                 transmission_lifetime,
                 agg_busmap=agg_busmap,
+                adjacency_fn=snakemake.input.itl_adjacency_county if topological_boundaries == "county" else None,
             )
         else:
             # Re-price on the clustered buses. With lines.regional_costs the
