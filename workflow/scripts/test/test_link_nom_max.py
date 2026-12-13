@@ -18,6 +18,8 @@ from opts.bidirectional_link import add_bidirectional_link_constraints
 from opts.link_nom_max import add_interface_nom_max_constraints
 from solve_network import freeze_prior_periods
 
+pytestmark = pytest.mark.fast
+
 PERIODS = [2030, 2040, 2050]
 CAP = 1300.0
 EXISTING = 300.0
