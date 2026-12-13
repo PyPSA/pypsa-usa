@@ -131,9 +131,10 @@ if os.path.exists("config/config.site.yaml"):
 
 
 # EIA API key, from the gitignored .env at the repository root (seeded from
-# .env.example by init_pypsa_usa.sh). A variable already exported in the shell
-# wins over .env. Resolved here, once, because a dozen rules dereference
-# config["api"]["eia"] directly at parse time (below, via the include:s).
+# repo_data/config/.env.example by init_pypsa_usa.sh). A variable already
+# exported in the shell wins over .env. Resolved here, once, because a dozen
+# rules dereference config["api"]["eia"] directly at parse time (below, via
+# the include:s).
 load_dotenv(Path(workflow.basedir).parent / ".env")
 config["api"] = {"eia": os.environ.get("EIA_API_KEY") or None}
 

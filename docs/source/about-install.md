@@ -123,5 +123,5 @@ of the workflow that read the EIA API directly:
 If you need any of those, you can quickly get a key by completing this [form](https://www.eia.gov/opendata/register.php).
 
 The API key will be emailed to you. Paste it after `EIA_API_KEY=` in the `.env` file at the
-repository root (created by `init_pypsa_usa.sh` from `.env.example`; it is gitignored). A
+repository root (created by `init_pypsa_usa.sh`; it is gitignored). A
 variable `EIA_API_KEY` exported in your shell takes precedence over `.env`.

@@ -41,7 +41,7 @@ done
 if [ -e .env ]; then
     echo "keeping existing .env"
 else
-    cp .env.example .env
+    cp "$templates/.env.example" .env
     echo "created  .env (add your EIA_API_KEY if you need one)"
     created=$((created + 1))
 fi
