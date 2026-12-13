@@ -406,14 +406,15 @@ def _stash_prior_dispatch(n: pypsa.Network) -> dict:
     empty, pypsa starts the period from ``p_init`` (unset: no ramp limit on the
     first snapshot), as it does the first period: every period then starts from
     the static initial state, so a unit with ``up_time_before`` 0 (set under
-    ``electricity.unit_commitment``) starts each period at zero output, and a
-    committable unit does not see its status of the previous period. Bus ``p``
+    ``electricity.unit_commitment``) starts each period at zero output. Bus ``p``
     and ``v_ang``, which pypsa rebuilds for all snapshots from these frames, are
     kept too.
 
-    Not handled: the iterative transmission solve (``skip_iterations: false``)
-    refills the frames with zeros between its iterations, so its later
-    iterations ramp the period's first snapshot up from zero, which is infeasible
+    Not handled: committable units. pypsa's minimum up and down time constraints
+    still read the stored ``status`` of the previous period, while the ramp and
+    start-up constraints now start from the static initial state. Nor the
+    iterative transmission solve (``skip_iterations: false``): pypsa refills the
+    frames with zeros between its iterations, so the later iterations ramp the period's first snapshot up from zero, which is infeasible
     for a unit whose ``p_min_pu`` exceeds its ``ramp_limit_up``.
     """
     stash = {}
@@ -444,6 +445,10 @@ def _restore_prior_dispatch(n: pypsa.Network, stash: dict, sns_horizon: pd.Index
         if new.empty:
             c.dynamic[attr] = old
             continue
+        if not new.index.equals(n.snapshots):
+            # pypsa writes bus v_ang for the solved snapshots only when no
+            # sub-network has more than one bus (a transport model)
+            new = new.reindex(n.snapshots)
         outside = ~new.index.isin(sns_horizon)
         merged = new.copy()
         merged.loc[outside] = old.reindex(index=new.index, columns=new.columns, fill_value=0.0).loc[outside]

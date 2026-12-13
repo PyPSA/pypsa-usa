@@ -177,7 +177,12 @@ def test_earlier_periods_keep_dispatch_link_flow_and_bus_injection(periods):
     n = _two_bus_network(periods)
 
     def frames():
-        return {"Generator p": n.generators_t.p, "Link p0": n.links_t.p0, "Bus p": n.buses_t.p}
+        return {
+            "Generator p": n.generators_t.p,
+            "Link p0": n.links_t.p0,
+            "Bus p": n.buses_t.p,
+            "Bus v_ang": n.buses_t.v_ang,
+        }
 
     kept = {}
     for i, period in enumerate(periods):
