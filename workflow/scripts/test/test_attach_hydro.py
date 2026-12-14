@@ -37,6 +37,7 @@ def breakthrough(tmp_path):
             "bus_id": [101, 102, 103, 104, 105, 999],
             "Pmax": [80.0, 20.0, 500.0, 200.0, 0.0, 70.0],
             "type": ["hydro", "hydro", "hydro", "hydro", "hydro", "hydro"],
+            "interconnect": ["Western"] * 6,
         },
         index=pd.Index([1, 2, 3, 4, 5, 6], name="plant_id"),
     )
@@ -60,10 +61,11 @@ def breakthrough(tmp_path):
         },
         index=HOURS,
     )
-    paths = {name: tmp_path / f"{name}.csv" for name in ["plant", "hydro", "bus2sub"]}
+    paths = {name: tmp_path / f"{name}.csv" for name in ["plant", "hydro", "bus2sub", "ps_list"]}
     plants.to_csv(paths["plant"])
     profiles.to_csv(paths["hydro"])
     bus2sub.to_csv(paths["bus2sub"], index=False)
+    pd.DataFrame({"PlantIDs": []}).to_csv(paths["ps_list"], index=False)
     return paths
 
 
@@ -95,7 +97,7 @@ def network():
 
 
 def attach(n, plants, paths):
-    attach_hydro(n, plants, str(paths["plant"]), str(paths["hydro"]), str(paths["bus2sub"]))
+    attach_hydro(n, plants, str(paths["plant"]), str(paths["hydro"]), str(paths["bus2sub"]), str(paths["ps_list"]))
     return n.generators[n.generators.carrier == "hydro"]
 
 
@@ -128,6 +130,31 @@ def test_sites_at_pumped_storage_give_no_shape(network, plants, breakthrough):
 
     # B is nearest to site 20, which lies at the pumped storage plant P
     np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.25, 0.5, 0.75, 1.0])
+
+
+def make_eastern(paths, eastern, listed=()):
+    """Move Breakthrough plants ``eastern`` to the Eastern interconnection and list ``listed``."""
+    plant = pd.read_csv(paths["plant"], index_col=0)
+    plant.loc[list(eastern), "interconnect"] = "Eastern"
+    plant.to_csv(paths["plant"])
+    pd.DataFrame({"PlantIDs": list(listed)}).to_csv(paths["ps_list"], index=False)
+
+
+def test_listed_eastern_plants_give_no_shape(network, plants, breakthrough):
+    # plant 4 (site 30) sits at the conventional unit C, so the distance rule
+    # would keep it; the list drops it, and A and C both take site 10
+    make_eastern(breakthrough, eastern=[4], listed=[4])
+    attach(network, plants, breakthrough)
+
+    np.testing.assert_allclose(network.generators_t.p_max_pu["1 hydro"], [0.5, 1.0, 0.0, 1.0])
+
+
+def test_unlisted_eastern_sites_at_pumped_storage_still_give_a_shape(network, plants, breakthrough):
+    # site 20 lies at the pumped storage unit P but is Eastern and not listed,
+    # so the distance rule does not drop it and B takes its shape (75 / 500)
+    make_eastern(breakthrough, eastern=[3])
+    attach(network, plants, breakthrough)
+    np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], 0.15)
 
 
 def test_without_pumped_storage_every_site_gives_a_shape(network, plants, breakthrough):

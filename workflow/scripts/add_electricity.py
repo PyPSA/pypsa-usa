@@ -2156,7 +2156,7 @@ def _breakthrough_hydro_plants(fn_plants: str, fn_profiles: str, bus2sub_fn: str
     plants = plants[plants.index.isin(pd.read_csv(fn_profiles, index_col=0, nrows=0).columns)]
     bus2sub = pd.read_csv(bus2sub_fn, dtype={"Bus": str, "sub_id": str}).set_index("Bus")
     bus2sub["sub_id"] = _sub_id_strings(bus2sub["sub_id"])
-    return plants[["bus_id", "Pmax"]].join(bus2sub[["sub_id", "x", "y"]], on="bus_id", how="inner")
+    return plants[["bus_id", "Pmax", "interconnect"]].join(bus2sub[["sub_id", "x", "y"]], on="bus_id", how="inner")
 
 
 def attach_hydro(
@@ -2165,6 +2165,7 @@ def attach_hydro(
     fn_plants_breakthrough: str,
     fn_profiles_breakthrough: str,
     bus2sub_fn: str,
+    fn_breakthrough_pumped_storage: str,
 ):
     """Attach the existing conventional hydro fleet: EIA-860 units with Breakthrough hourly shapes.
 
@@ -2178,9 +2179,10 @@ def attach_hydro(
     2016. Breakthrough plants on the same substation form a site, whose shape is
     its profile divided by its ``Pmax``, clipped at 1. Each EIA unit takes the
     shape of the nearest site and a bus the capacity-weighted mean of its units'
-    shapes. Breakthrough lists pumped storage as hydro, with a generic profile,
-    so sites closer to an EIA pumped storage plant than to any conventional hydro
-    plant give no shape.
+    shapes. Breakthrough lists pumped storage as hydro, with a generic profile. In the
+    Eastern interconnection these plants are the 96 on PreREISE's
+    ``hps_plants_eastern`` list, which give no shape. Elsewhere, sites closer to
+    an EIA pumped storage plant than to any conventional hydro plant give no shape.
     """
     add_missing_carriers(n, ["hydro"])
 
@@ -2193,11 +2195,24 @@ def attach_hydro(
         return
 
     be_plants = _breakthrough_hydro_plants(fn_plants_breakthrough, fn_profiles_breakthrough, bus2sub_fn)
-    sites = be_plants.groupby("sub_id").agg(x=("x", "first"), y=("y", "first"), Pmax=("Pmax", "sum"))
+    listed = pd.read_csv(fn_breakthrough_pumped_storage, dtype=str)["PlantIDs"]
+    is_listed = be_plants.index.isin(listed)
+    logger.info(
+        f"Not using {is_listed.sum()} Breakthrough plants ({be_plants.Pmax[is_listed].sum() / 1e3:.2f} GW) "
+        "for the hydro shapes: they are on PreREISE's Eastern pumped storage list.",
+    )
+    be_plants = be_plants[~is_listed]
+    sites = be_plants.groupby("sub_id").agg(
+        x=("x", "first"),
+        y=("y", "first"),
+        Pmax=("Pmax", "sum"),
+        interconnect=("interconnect", "first"),
+    )
+
     if not sites.empty and not pumped_storage.empty:
         to_pumped, _ = _nearest_km(sites, pumped_storage)
         to_conventional, _ = _nearest_km(sites, units)
-        at_pumped = to_pumped < to_conventional
+        at_pumped = (to_pumped < to_conventional) & sites["interconnect"].ne("Eastern")
         logger.info(
             f"Not using {at_pumped.sum()} Breakthrough hydro sites ({sites.Pmax[at_pumped].sum() / 1e3:.2f} GW) "
             "for the hydro shapes: they lie at pumped storage plants.",
@@ -2449,6 +2464,7 @@ def main(snakemake):
         snakemake.input["plants_breakthrough"],
         snakemake.input["hydro_breakthrough"],
         snakemake.input.bus2sub,
+        snakemake.input["breakthrough_pumped_storage"],
     )
 
     # Runs last among the attach_* steps: remote VRE contracts copy the

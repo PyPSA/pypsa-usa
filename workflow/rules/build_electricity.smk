@@ -1140,6 +1140,7 @@ rule add_electricity:
         # build re-keys BE's plants onto HIFLD buses by coordinate)
         plants_breakthrough=base_grid_file("plant"),
         hydro_breakthrough=DATA + "breakthrough_network/base_grid/hydro.csv",
+        breakthrough_pumped_storage="repo_data/plants/hps_plants_eastern.csv",
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         busmap_s=BUSMAPS + "{interconnect}/busmap_s{simpl}.csv",
         reg_cap_cost_diff=reg_cap_cost_diff_input(),
