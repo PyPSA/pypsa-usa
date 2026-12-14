@@ -34,10 +34,12 @@ from tax_credits import (
     ATB_TAX_RATE,
     PTC_YEARS,
     base_model_case,
+    carrier_itc,
     check_tax_credit_years,
     credit_for_year,
     levelize_ptc,
     resolve_tax_credits,
+    supply_curve_capital_cost,
 )
 
 pytestmark = pytest.mark.fast
@@ -172,6 +174,7 @@ def tech_costs(tmp_path):
     rows += [
         ("EGS", "annualized_capex_per_mw", 400000.0, None, None),
         ("EGS", "annualized_capex_fom", 500000.0, None, None),
+        ("EGS", "capex_per_kw", 4725.0, None, None),
     ]
     path = tmp_path / "costs_2030.csv"
     pd.DataFrame(rows, columns=["pypsa-name", "parameter", "value", "atb_scenario", "atb_model_case"]).to_csv(
@@ -264,6 +267,47 @@ def test_an_annualized_cost_given_directly_is_scaled(tech_costs):
     assert costs.at["EGS", "annualized_capex_per_mw"] == pytest.approx(0.7 * 400000.0)
     assert costs.at["EGS", "annualized_capex_fom"] == pytest.approx(500000.0 - 0.3 * 400000.0)
     assert costs.at["EGS", "capital_charge_rate"] == 0.0  # it has none, and gets none
+
+
+def test_carrier_itc_reads_the_resolved_credit(tech_costs):
+    cfg = _cfg(itc_modifier={"EGS": {2030: 0.3, 2040: 0.1}})
+    for year, itc in [(2030, 0.3), (2040, 0.1), (2050, 0.0)]:
+        assert carrier_itc(load_costs(tech_costs, cfg, year=year), "EGS") == itc
+    costs = load_costs(tech_costs, _cfg())
+    assert carrier_itc(costs, "EGS") == 0.0  # no override: EGS has no ATB credit
+    assert carrier_itc(costs, "8hr_PHS") == 0.0  # carrier missing
+    assert carrier_itc(costs.drop(columns="itc_effective"), "EGS") == 0.0  # column missing
+    assert carrier_itc(None, "EGS") == 0.0
+    nan = costs.copy()
+    nan.at["EGS", "itc_effective"] = np.nan
+    assert carrier_itc(nan, "EGS") == 0.0
+
+
+def test_the_itc_leaves_egs_capex_per_kw_alone(tech_costs):
+    """The EGS learning ratio is read off ``capex_per_kw``, so it must stay free of the credit."""
+    costs = load_costs(tech_costs, _cfg(itc_modifier={"EGS": 0.3}))
+    assert costs.at["EGS", "capex_per_kw"] == 4725.0
+    assert costs.at["EGS", "capex_per_kw"] == load_costs(tech_costs, _cfg()).at["EGS", "capex_per_kw"]
+
+
+def test_supply_curve_capital_cost_takes_the_itc_off_capex_only():
+    a = calculate_annuity(25, 0.07)
+    assert a == pytest.approx(0.0858, abs=1e-4)
+    annualized, fom = 4725.0 * a, 46.0
+    with_itc = supply_curve_capital_cost(annualized, fom, 0.3)
+    assert with_itc == pytest.approx(1e3 * (0.7 * annualized + fom))
+    # Henry's factor 0.73 on the whole annual cost of the mean site
+    assert with_itc / supply_curve_capital_cost(annualized, fom, 0.0) == pytest.approx(0.7306, abs=5e-4)
+
+
+def test_zero_itc_is_bit_identical():
+    rng = np.random.default_rng(0)
+    capex = rng.uniform(1000.0, 30000.0, 50)
+    fom = rng.uniform(10.0, 300.0, 50)
+    a = calculate_annuity(25, 0.07)
+    old = 1000 * (capex * a + fom)  # the expression attach_egs used before the ITC
+    assert np.array_equal(supply_curve_capital_cost(capex * a, fom, 0.0), old)
+    assert np.array_equal(0.93 * supply_curve_capital_cost(capex * a, fom, 0.0), 0.93 * old)
 
 
 def test_unknown_carriers_are_ignored_with_a_warning(tech_costs, caplog):

@@ -237,3 +237,23 @@ def check_tax_credit_years(costs_config: dict | None, investment_periods) -> Non
                     logger.warning(
                         f"costs.{key}.{carrier} sets {unused}, which are no investment period {sorted(periods)}.",
                     )
+
+
+def carrier_itc(costs: pd.DataFrame | None, carrier: str) -> float:
+    """Effective ITC ``load_costs`` resolved for ``carrier`` and the build year of ``costs``: ``itc_effective``.
+
+    0.0 where ``costs`` is None, the carrier or the column is missing, or the value
+    is NaN. Only for carriers priced outside the cost table (EGS).
+    """
+    if costs is None or carrier not in costs.index or "itc_effective" not in costs.columns:
+        return 0.0
+    itc = float(costs.at[carrier, "itc_effective"])
+    return 0.0 if np.isnan(itc) else itc
+
+
+def supply_curve_capital_cost(annualized_capex_per_kw, opex_fixed_per_kw, itc: float):
+    """USD/MW-yr: the ITC pays back the share ``itc`` of the annualized capex; FOM gets none.
+
+    With ``itc == 0.0`` this is ``1000 * (capex * annuity + fom)``, bit for bit.
+    """
+    return 1e3 * (annualized_capex_per_kw * (1 - itc) + opex_fixed_per_kw)
