@@ -87,6 +87,19 @@ These change results for the runs they affect.
   whole interconnect, are unchanged. A base network built before this release has no
   `LAF_ba` and keeps the old weights, with only a warning in the `build_electrical_demand`
   log; rebuild `elec_base_network.nc` to pick up the fix.
+- **The p19 - p20 interface is priced and capped like a real one.** The ReEDS transfer limits
+  have no interface for zone p19, so `cluster_network` added a stub link to p20 on
+  `topological_boundaries: reeds_zone` networks: 300 MW, no length, no losses and no capital
+  cost. Once `prepare_network` made it extendable it could expand for free and without
+  limit. It is now an ordinary pair of ITL links (`p19||p20_fwd` / `_rev`, with a vintage per
+  later horizon), 300 MW each way, priced from the ReEDS cost table like every other
+  interface (239.5 miles: 14,539 USD/MW-yr per direction, efficiency 0.976). Its expansion
+  is capped at 1,000 MW per direction over all vintages, a modelling choice: every link of
+  the interface carries
+  `p_nom_max = 1300` as a gross limit, and a new solve-time constraint
+  (`opts/link_nom_max.py`) holds the sum over the vintages of each direction of an AC
+  interface to its `p_nom_max`, also after a myopic hand-over. Interfaces without a finite
+  `p_nom_max` are unchanged. Rebuild from `cluster_network`.
 ### Workflow
 
 - **The plotting rules run under PyPSA 1.3** (#891). `plot_network_maps` passed
