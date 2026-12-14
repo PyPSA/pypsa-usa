@@ -32,6 +32,7 @@ from external_regions import (
     load_remote_unit_bundle,
     resolve_trade_costs,
 )
+from opts._helpers import REGION_COLUMNS
 from regional_cost import (
     build_bus_multipliers,
     regional_capital_cost,
@@ -1283,6 +1284,10 @@ def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs:
                 marginal_cost=0,
                 carrier=n.generators.loc[indexes].carrier,
             )
+
+            # Several plants can share a node. Align each source row with its new plant bus.
+            columns = n.buses.columns.intersection([*REGION_COLUMNS, "interconnect", "x", "y"])
+            n.buses.loc[indexes, columns] = n.buses.loc[nodes, columns].set_axis(indexes)
 
             # (re-)attach generators to new buses (that represent node level CC generator)
             n.generators.loc[indexes, "bus"] = indexes
