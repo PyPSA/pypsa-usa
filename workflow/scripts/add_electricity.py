@@ -2142,13 +2142,17 @@ def _nearest_km(points: pd.DataFrame, targets: pd.DataFrame) -> tuple[np.ndarray
     return pypsa.geo.haversine_pts(points_xy, targets_xy[position]), position
 
 
-def _breakthrough_hydro_plants(fn_plants: str, fn_profiles: str, bus2sub_fn: str) -> pd.DataFrame:
+def _breakthrough_hydro_plants(
+    fn_plants: str, fn_profiles: str, bus2sub_fn: str, fn_be_plants: str, fn_be_buses: str, fn_be_zones: str
+) -> pd.DataFrame:
     """Breakthrough hydro plants on this network, with their substation (``sub_id``) and coordinates.
 
     ``plant.csv`` references raw base-network bus ids, which ``bus2sub`` maps
     to substations. ``bus2sub`` holds only this network's raw buses, so plants
     of other interconnects drop out. Plants without capacity or without a
     column in the profile file are left out.
+    Each plant's ``state`` comes from Breakthrough's own plant, bus and zone tables,
+    by plant id, so it is the same on every transmission grid.
     """
     plants = pd.read_csv(fn_plants, index_col=0, dtype={"bus_id": str})
     plants = plants[(plants["type"] == "hydro") & (plants["Pmax"] > 0)]
@@ -2156,7 +2160,13 @@ def _breakthrough_hydro_plants(fn_plants: str, fn_profiles: str, bus2sub_fn: str
     plants = plants[plants.index.isin(pd.read_csv(fn_profiles, index_col=0, nrows=0).columns)]
     bus2sub = pd.read_csv(bus2sub_fn, dtype={"Bus": str, "sub_id": str}).set_index("Bus")
     bus2sub["sub_id"] = _sub_id_strings(bus2sub["sub_id"])
-    return plants[["bus_id", "Pmax", "interconnect"]].join(bus2sub[["sub_id", "x", "y"]], on="bus_id", how="inner")
+    be_bus = pd.read_csv(fn_be_plants, index_col="plant_id", usecols=["plant_id", "bus_id"], dtype=str)["bus_id"]
+    zone = pd.read_csv(fn_be_buses, index_col="bus_id", usecols=["bus_id", "zone_id"], dtype={"bus_id": str})["zone_id"]
+    state = pd.read_csv(fn_be_zones, index_col="zone_id")["state"]
+    plants["state"] = plants.index.map(be_bus.map(zone).map(state))
+    return plants[["bus_id", "Pmax", "interconnect", "state"]].join(
+        bus2sub[["sub_id", "x", "y"]], on="bus_id", how="inner"
+    )
 
 
 def attach_hydro(
@@ -2166,6 +2176,10 @@ def attach_hydro(
     fn_profiles_breakthrough: str,
     bus2sub_fn: str,
     fn_breakthrough_pumped_storage: str,
+    fn_be_plants: str,
+    fn_be_buses: str,
+    fn_be_zones: str,
+    fn_eia_pumped_storage_2016: str,
 ):
     """Attach the existing conventional hydro fleet: EIA-860 units with Breakthrough hourly shapes.
 
@@ -2183,6 +2197,10 @@ def attach_hydro(
     Eastern interconnection these plants are the 96 on PreREISE's
     ``hps_plants_eastern`` list, which give no shape. Elsewhere, sites closer to
     an EIA pumped storage plant than to any conventional hydro plant give no shape.
+    Breakthrough spread each Western state's hydro energy over all of the state's
+    hydro Pmax, pumped storage included, so the shapes of a Western state are scaled
+    up by the state's Breakthrough Pmax over that Pmax less the state's EIA-860 2016
+    pumped storage capacity.
     """
     add_missing_carriers(n, ["hydro"])
 
@@ -2194,7 +2212,9 @@ def attach_hydro(
         logger.info("No conventional hydro units on this network.")
         return
 
-    be_plants = _breakthrough_hydro_plants(fn_plants_breakthrough, fn_profiles_breakthrough, bus2sub_fn)
+    be_plants = _breakthrough_hydro_plants(
+        fn_plants_breakthrough, fn_profiles_breakthrough, bus2sub_fn, fn_be_plants, fn_be_buses, fn_be_zones
+    )
     listed = pd.read_csv(fn_breakthrough_pumped_storage, dtype=str)["PlantIDs"]
     is_listed = be_plants.index.isin(listed)
     logger.info(
@@ -2207,8 +2227,18 @@ def attach_hydro(
         y=("y", "first"),
         Pmax=("Pmax", "sum"),
         interconnect=("interconnect", "first"),
+        state=("state", "first"),
     )
-
+    # Breakthrough spread each Western state's hydro energy over all of the state's
+    # hydro Pmax, pumped storage included; take that pumped storage (EIA-860 2016,
+    # the year of Breakthrough's Pmax) back out
+    total = sites[sites["interconnect"].ne("Eastern")].groupby("state")["Pmax"].sum()
+    ps_2016 = pd.read_csv(fn_eia_pumped_storage_2016, index_col="state")["ps_mw_2016"]
+    pumped_mw = ps_2016.reindex(total.index, fill_value=0.0)
+    undiluted = (total / (total - pumped_mw))[total > pumped_mw]
+    logger.info(
+        f"Hydro shapes scaled up for pumped storage in the template Pmax: {undiluted[undiluted > 1].round(3).to_dict()}"
+    )
     if not sites.empty and not pumped_storage.empty:
         to_pumped, _ = _nearest_km(sites, pumped_storage)
         to_conventional, _ = _nearest_km(sites, units)
@@ -2229,7 +2259,7 @@ def attach_hydro(
     time_col = pd.read_csv(fn_profiles_breakthrough, nrows=0).columns[0]
     profiles = pd.read_csv(fn_profiles_breakthrough, index_col=0, usecols=[time_col, *be_plants.index])
     profiles = profiles.T.groupby(be_plants["sub_id"]).sum().T
-    shapes = profiles.div(sites["Pmax"]).clip(upper=1.0)
+    shapes = profiles.div(sites["Pmax"]).mul(sites["state"].map(undiluted).astype(float).fillna(1.0)).clip(upper=1.0)
 
     distance, position = _nearest_km(units, sites)
     units["site"] = sites.index[position]
@@ -2465,6 +2495,10 @@ def main(snakemake):
         snakemake.input["hydro_breakthrough"],
         snakemake.input.bus2sub,
         snakemake.input["breakthrough_pumped_storage"],
+        snakemake.input["be_plants_for_state"],
+        snakemake.input["be_buses_for_state"],
+        snakemake.input["be_zones_for_state"],
+        snakemake.input["eia_pumped_storage_2016"],
     )
 
     # Runs last among the attach_* steps: remote VRE contracts copy the

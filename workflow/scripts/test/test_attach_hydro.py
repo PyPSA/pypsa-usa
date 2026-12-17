@@ -61,11 +61,19 @@ def breakthrough(tmp_path):
         },
         index=HOURS,
     )
-    paths = {name: tmp_path / f"{name}.csv" for name in ["plant", "hydro", "bus2sub", "ps_list"]}
+    # Breakthrough's own bus -> zone -> state tables: site 20 is in California, the rest in Oregon
+    buses = pd.DataFrame({"zone_id": [1, 1, 2, 1, 1, 1]}, index=pd.Index([101, 102, 103, 104, 105, 999], name="bus_id"))
+    zones = pd.DataFrame({"state": ["Oregon", "California"]}, index=pd.Index([1, 2], name="zone_id"))
+    paths = {
+        name: tmp_path / f"{name}.csv" for name in ["plant", "hydro", "bus2sub", "ps_list", "bus", "zone", "ps_2016"]
+    }
     plants.to_csv(paths["plant"])
     profiles.to_csv(paths["hydro"])
     bus2sub.to_csv(paths["bus2sub"], index=False)
     pd.DataFrame({"PlantIDs": []}).to_csv(paths["ps_list"], index=False)
+    buses.to_csv(paths["bus"])
+    zones.to_csv(paths["zone"])
+    pd.DataFrame({"state": [], "ps_mw_2016": []}).to_csv(paths["ps_2016"], index=False)
     return paths
 
 
@@ -97,7 +105,18 @@ def network():
 
 
 def attach(n, plants, paths):
-    attach_hydro(n, plants, str(paths["plant"]), str(paths["hydro"]), str(paths["bus2sub"]), str(paths["ps_list"]))
+    attach_hydro(
+        n,
+        plants,
+        str(paths["plant"]),
+        str(paths["hydro"]),
+        str(paths["bus2sub"]),
+        str(paths["ps_list"]),
+        str(paths["plant"]),
+        str(paths["bus"]),
+        str(paths["zone"]),
+        str(paths["ps_2016"]),
+    )
     return n.generators[n.generators.carrier == "hydro"]
 
 
@@ -129,6 +148,25 @@ def test_sites_at_pumped_storage_give_no_shape(network, plants, breakthrough):
     attach(network, plants, breakthrough)
 
     # B is nearest to site 20, which lies at the pumped storage plant P
+    np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.25, 0.5, 0.75, 1.0])
+
+
+def test_shapes_are_scaled_up_for_pumped_storage_in_the_state_pmax(network, plants, breakthrough):
+    # Oregon's Breakthrough Pmax is sites 10 and 30, 300 MW; with 100 MW of 2016
+    # pumped storage in it, the shapes are scaled by 300 / 200 = 1.5, then clipped at 1
+    pd.DataFrame({"state": ["Oregon"], "ps_mw_2016": [100.0]}).to_csv(breakthrough["ps_2016"], index=False)
+    attach(network, plants, breakthrough)
+
+    # B takes site 30: 0.25, 0.5, 0.75, 1.0 times 1.5
+    np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.375, 0.75, 1.0, 1.0])
+
+
+def test_eastern_shapes_are_not_scaled(network, plants, breakthrough):
+    # Eastern pumped storage has its own template, so Eastern conventional shapes stay as they are
+    make_eastern(breakthrough, eastern=[1, 2, 4])
+    pd.DataFrame({"state": ["Oregon"], "ps_mw_2016": [100.0]}).to_csv(breakthrough["ps_2016"], index=False)
+    attach(network, plants, breakthrough)
+
     np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.25, 0.5, 0.75, 1.0])
 
 
