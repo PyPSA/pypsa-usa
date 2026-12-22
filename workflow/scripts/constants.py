@@ -80,15 +80,25 @@ REEDS_SOLAR_INVERTER_LOADING_RATIO = 1.34
 #: when the technology config sets no depth bound.
 REEDS_DEFAULT_FLOATING_DEPTH_M = 60.0
 
-#: Interconnection cost column of the ReEDS interconnection tables per
-#: technology (spur line + point of interconnection + network reinforcement).
-#: Offshore takes the radial export option, which assumes no meshed offshore grid.
-REEDS_INTERCONNECTION_COST_FIELD = {
-    "onwind": "cost_total_trans_usd_per_mw",
-    "solar": "cost_total_trans_usd_per_mw",
-    "offwind": "cost_total_trans_usd_per_mw|radial",
-    "offwind_floating": "cost_total_trans_usd_per_mw|radial",
+#: Columns of the ReEDS interconnection tables summed into the per-site
+#: interconnection cost of each technology: spur line and point of
+#: interconnection, plus the export cable offshore. Offshore takes the radial
+#: export option, which assumes no meshed offshore grid.
+REEDS_INTERCONNECTION_COST_FIELDS = {
+    "onwind": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw"],
+    "solar": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw"],
+    "offwind": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw", "cost_export_usd_per_mw|radial"],
+    "offwind_floating": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw", "cost_export_usd_per_mw|radial"],
 }
+
+#: Network-reinforcement column of the ReEDS interconnection tables: reV's
+#: estimate of upgrading the existing network between the point of
+#: interconnection and a load centre. It stands in for transmission a zonal
+#: model cannot see; ReEDS drops it at county resolution, where that
+#: transmission is an explicit investment. Added to the fields above where
+#: ``costs: regional: renewable_interconnection_costs: reinforcement_component``
+#: resolves to true (``regional_cost.resolve_interconnection_reinforcement``).
+REEDS_INTERCONNECTION_REINFORCEMENT_FIELD = "cost_reinforcement_usd_per_mw"
 
 #: Profile variable and Generator column holding the ReEDS interconnection cost of
 #: wind/solar: overnight USD per MW in ``costs: dollar_year``, capacity-weighted

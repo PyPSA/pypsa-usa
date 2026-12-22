@@ -16,11 +16,17 @@ import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
+import add_electricity
 from _helpers import calculate_annuity
-from add_electricity import apply_regional_multipliers, update_transmission_costs
+from add_electricity import (
+    apply_capex_multipliers,
+    apply_regional_multipliers,
+    clean_locational_multiplier,
+    update_transmission_costs,
+)
 from add_extra_components import attach_storageunits, regional_capital_costs
 from cluster_network import clustering_for_n_clusters
-from constants import REGIONAL_MULTIPLIER_COL
+from constants import CAPEX_LOCATIONAL_MULTIPLIER, REGIONAL_MULTIPLIER_COL
 from money import conversion_factor
 from regional_cost import (
     BRANCH_CAPEX_COL,
@@ -42,7 +48,9 @@ from regional_cost import (
     overnight_delta_capital_cost,
     pair_unit_costs,
     regional_capital_cost,
+    regional_cost_config,
     renewable_interconnection_enabled,
+    resolve_interconnection_reinforcement,
     transmission_unit_costs,
     voltage_cost_anchors,
     voltage_cost_exponent,
@@ -54,6 +62,7 @@ TRANSMISSION = REPO_DATA / "transmission"
 BASECOST = TRANSMISSION / "rev_transmission_basecost.csv"
 DISTANCE_COST = TRANSMISSION / "transmission_distance_cost_500kVac_county.csv"
 REG_CAP_COST_DIFF = Path(__file__).parents[2] / "repo_data" / "costs" / "reg_cap_cost_diff_default.csv"
+EIA_TABLES = Path(__file__).parents[2] / "repo_data" / "locational_multipliers"
 DOLLAR_YEAR = 2023
 
 
@@ -273,6 +282,16 @@ def test_update_transmission_costs_without_stored_column_is_national():
 # --------------------------------------------------------------------------
 
 
+def _regional(source="reeds_county", column_to_tech=None, interconnection=False, reinforcement="auto") -> dict:
+    """A ``costs:`` config holding the ``regional`` block."""
+    return {
+        "regional": {
+            "capex_multipliers": {"source": source, "column_to_tech": column_to_tech},
+            "renewable_interconnection_costs": {"enable": interconnection, "reinforcement_component": reinforcement},
+        },
+    }
+
+
 def _gas_costs(overnight: float = 1000.0) -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -304,7 +323,7 @@ def test_empty_column_to_tech_means_no_multipliers(base_network, column_to_tech)
     table = county_multiplier_table(raw, column_to_tech)
     assert table.empty and table.index.equals(raw.index)
 
-    cfg = {"enable": True, "renewable_interconnection": True, "column_to_tech": column_to_tech}
+    cfg = _regional("reeds_county", column_to_tech, interconnection=True)
     assert build_bus_multipliers(base_network, cfg, str(REG_CAP_COST_DIFF), "county_shapes.shp") is None
     assert renewable_interconnection_enabled(cfg)
     # every carrier then keeps its uniform cost
@@ -313,10 +332,186 @@ def test_empty_column_to_tech_means_no_multipliers(base_network, column_to_tech)
 
 
 @pytest.mark.fast
-def test_enabled_multipliers_still_need_their_inputs(base_network):
-    cfg = {"enable": True, "column_to_tech": {"NUCLEAR": ["nuclear"]}}
+def test_county_multipliers_still_need_their_inputs(base_network):
+    cfg = _regional("reeds_county", {"NUCLEAR": ["nuclear"]})
     with pytest.raises(ValueError, match="input is missing"):
         build_bus_multipliers(base_network, cfg, None, None)
+    # the other sources never read the county table
+    for source in ("eia_state", "none"):
+        assert build_bus_multipliers(base_network, _regional(source, {"NUCLEAR": ["nuclear"]}), None, None) is None
+
+
+# --------------------------------------------------------------------------
+# costs: regional config and the capex multiplier sources
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("costs_cfg", [None, {}, {"regional": None}, {"regional": {"capex_multipliers": {}}}])
+def test_missing_regional_keys_change_nothing(costs_cfg):
+    cfg = regional_cost_config(costs_cfg)
+    assert cfg.capex_source == "eia_state"
+    assert cfg.column_to_tech is None
+    assert cfg.interconnection is False
+    assert cfg.reinforcement == "auto"
+
+
+@pytest.mark.fast
+def test_regional_cost_config_reads_the_block():
+    cfg = regional_cost_config(_regional("none", {"NUCLEAR": ["nuclear"]}, interconnection=True, reinforcement=False))
+    assert cfg.capex_source == "none"
+    assert cfg.column_to_tech == {"NUCLEAR": ["nuclear"]}
+    assert cfg.interconnection is True
+    assert cfg.reinforcement is False
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("source", ["reeds", True, None, "EIA_STATE"])
+def test_unknown_multiplier_source_is_rejected(source):
+    with pytest.raises(ValueError, match=r"capex_multipliers\.source must be one of"):
+        regional_cost_config(_regional(source))
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("old", [{"enable": False}, {"renewable_interconnection": True}, None])
+def test_removed_regional_multipliers_block_names_the_new_keys(old):
+    """Every reader of the block raises the migration message, whatever the old block held."""
+    costs_cfg = {"regional_multipliers": old, **_regional("reeds_county")}
+    for read in (
+        regional_cost_config,
+        renewable_interconnection_enabled,
+        lambda c: resolve_interconnection_reinforcement(c, "county"),
+    ):
+        with pytest.raises(ValueError, match=r"replaced by costs\.regional") as err:
+            read(costs_cfg)
+        message = str(err.value)
+        assert "regional_multipliers.enable -> costs.regional.capex_multipliers.source" in message
+        assert "true -> reeds_county, false -> eia_state" in message
+        assert "regional_multipliers.column_to_tech -> costs.regional.capex_multipliers.column_to_tech" in message
+        assert (
+            "regional_multipliers.renewable_interconnection -> costs.regional.renewable_interconnection_costs.enable"
+        ) in message
+        assert (
+            "regional_multipliers.renewable_interconnection_reinforcement -> "
+            "costs.regional.renewable_interconnection_costs.reinforcement_component"
+        ) in message
+
+
+def _capex_costs() -> pd.DataFrame:
+    """Cost rows with the columns the EIA state and ReEDS county multipliers read."""
+    rows = {"solar": (60_000.0, 15.0), "onwind": (90_000.0, 25.0), "OCGT": (70_000.0, 20.0)}
+    return pd.DataFrame(
+        {
+            carrier: {
+                "annualized_capex_per_mw": capex,
+                "opex_fixed_per_kw": fom,
+                "annualized_capex_fom": capex + fom * 1e3,
+                "capex_overnight_per_kw": 1000.0,
+                "cost_recovery_period_years": 30.0,
+                "wacc_real": 0.05,
+            }
+            for carrier, (capex, fom) in rows.items()
+        },
+    ).T
+
+
+def _uniformly_priced(n, costs):
+    """The fixture as the attach_* steps leave it: gas as OCGT, every generator at its uniform ATB cost."""
+    n.generators.loc[["gas1", "gas2"], "carrier"] = "OCGT"
+    n.generators["capital_cost"] = n.generators.carrier.map(costs["annualized_capex_fom"])
+    return n.generators["capital_cost"].copy()
+
+
+def _eia_inputs() -> dict:
+    return {f"gen_cost_mult_{path.stem}": str(path) for path in EIA_TABLES.glob("*.csv")}
+
+
+def _eia_capital_cost(costs, carrier, state):
+    table = clean_locational_multiplier(pd.read_csv(EIA_TABLES / f"{CAPEX_LOCATIONAL_MULTIPLIER[carrier]}.csv"))
+    return (
+        costs.at[carrier, "annualized_capex_per_mw"] * table.at[state, "Location Variation"]
+        + costs.at[carrier, "opex_fixed_per_kw"] * 1e3
+    )
+
+
+#: generator -> (carrier, state of its bus) in the ``base_network`` fixture
+FIXTURE_GENERATORS = {
+    "solar1": ("solar", "California"),
+    "solar2": ("solar", "Texas"),
+    "wind1": ("onwind", "California"),
+    "wind2": ("onwind", "Texas"),
+    "gas1": ("OCGT", "California"),
+    "gas2": ("OCGT", "Texas"),
+}
+
+
+@pytest.mark.fast
+def test_eia_state_source_applies_only_the_state_multipliers(base_network):
+    """What ``regional_multipliers: enable: false`` did: no county table is read, mapped carrier or not."""
+    costs = _capex_costs()
+    _uniformly_priced(base_network, costs)
+    cfg = _regional("eia_state", {"COMBUSTION_TURBINE": ["OCGT"]})
+
+    apply_capex_multipliers(base_network, costs, cfg, _eia_inputs())
+
+    for gen, (carrier, state) in FIXTURE_GENERATORS.items():
+        expected = _eia_capital_cost(costs, carrier, state)
+        assert base_network.generators.at[gen, "capital_cost"] == pytest.approx(expected)
+    assert _eia_capital_cost(costs, "OCGT", "California") != pytest.approx(costs.at["OCGT", "annualized_capex_fom"])
+    assert REGIONAL_MULTIPLIER_COL not in base_network.generators
+
+
+@pytest.mark.fast
+def test_none_source_applies_no_multiplier(base_network):
+    costs = _capex_costs()
+    uniform = _uniformly_priced(base_network, costs)
+    cfg = _regional("none", {"COMBUSTION_TURBINE": ["OCGT"]})
+
+    # no input at all: neither the county table nor an EIA table is read
+    apply_capex_multipliers(base_network, costs, cfg, {})
+
+    pd.testing.assert_series_equal(base_network.generators["capital_cost"], uniform)
+    assert REGIONAL_MULTIPLIER_COL not in base_network.generators
+
+
+@pytest.mark.fast
+def test_reeds_county_source_falls_back_to_the_state_multiplier(base_network, monkeypatch):
+    """What ``enable: true`` did: mapped carriers take the county multiplier, the rest the EIA state one."""
+    costs = _capex_costs()
+    _uniformly_priced(base_network, costs)
+    county = pd.DataFrame({"OCGT": {"z1": 1.2, "z2": 1.0, "z3": 0.9}})
+    monkeypatch.setattr(add_electricity, "build_bus_multipliers", lambda *args: county)
+
+    apply_capex_multipliers(base_network, costs, _regional("reeds_county"), _eia_inputs())
+
+    gens = base_network.generators
+    expected_gas = regional_capital_cost(costs, "OCGT", ["z1", "z3"], county)
+    assert gens.loc[["gas1", "gas2"], "capital_cost"].to_numpy() == pytest.approx(expected_gas)
+    assert gens.loc[["gas1", "gas2"], REGIONAL_MULTIPLIER_COL].tolist() == [1.2, 0.9]
+    for gen in ("solar1", "solar2", "wind1", "wind2"):
+        carrier, state = FIXTURE_GENERATORS[gen]
+        assert gens.at[gen, "capital_cost"] == pytest.approx(_eia_capital_cost(costs, carrier, state))
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("source", ["reeds_county", "eia_state", "none"])
+def test_interconnection_carriers_skip_the_state_multiplier_under_every_source(base_network, source):
+    """Wind/solar priced per site keep that price; the other carriers follow ``source``."""
+    costs = _capex_costs()
+    uniform = _uniformly_priced(base_network, costs)
+    priced = ["solar1", "solar2", "wind1", "wind2"]
+    base_network.generators.loc[priced, "capital_cost"] += [1000.0, 2000.0, 3000.0, 4000.0]
+    per_site = base_network.generators.loc[priced, "capital_cost"].copy()
+    cfg = _regional(source, None, interconnection=True)
+    assert renewable_interconnection_enabled(cfg)
+
+    apply_capex_multipliers(base_network, costs, cfg, _eia_inputs(), interconnection_carriers={"solar", "onwind"})
+
+    pd.testing.assert_series_equal(base_network.generators.loc[priced, "capital_cost"], per_site)
+    for gen in ("gas1", "gas2"):
+        carrier, state = FIXTURE_GENERATORS[gen]
+        expected = uniform[gen] if source == "none" else _eia_capital_cost(costs, carrier, state)
+        assert base_network.generators.at[gen, "capital_cost"] == pytest.approx(expected)
 
 
 @pytest.mark.fast
