@@ -358,7 +358,10 @@ def is_transport_model(transmission_network):
     match transmission_network:
         case "reeds":
             return True
-        case "tamu":
+        # 'tamu' and 'hifld' are both line-preserving power-flow models and
+        # differ only in where the base grid comes from (BE's synthetic grid
+        # vs. one rebuilt from HIFLD in build_hifld_grid)
+        case "tamu" | "hifld":
             return False
         case _:
             return ValueError(
@@ -1026,6 +1029,25 @@ def get_multiindex_snapshots(
             get_snapshots(sns_config).map(lambda x: x.replace(year=year)),
         )
     return pd.MultiIndex.from_arrays([sns.year, sns], names=["period", "timestep"])
+
+
+#: Sub-BA labels on the base-network buses (CISO-PGAE, CISO-SCE, ...) collapsed
+#: onto the EIA-930 balancing-authority codes that head the GridEmissions demand
+#: columns. Used wherever buses are grouped by the BA that EIA reports demand for.
+EIA_BA_COLLAPSE = {
+    "^CISO.*": "CISO",
+    "^ERCO.*": "ERCO",
+    "^MISO.*": "MISO",
+    "^SPP.*": "SPP",
+    "^PJM.*": "PJM",
+    "^NYISO.*": "NYIS",
+    "^ISONE.*": "ISNE",
+}
+
+
+def collapse_eia_balancing_areas(balancing_area: pd.Series) -> pd.Series:
+    """Map bus balancing-area labels onto EIA-930 demand column names."""
+    return balancing_area.replace(EIA_BA_COLLAPSE, regex=True)
 
 
 # carriers of the existing natural gas production, pipelines and storage

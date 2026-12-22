@@ -91,7 +91,7 @@ properties:
     additionalProperties: false
     required: [transmission_network, topological_boundaries]
     properties:
-      transmission_network: {enum: [reeds, tamu]}
+      transmission_network: {enum: [reeds, tamu, hifld]}
       topological_boundaries: {enum: [county, reeds_zone, state]}
       interface_transmission_limits: {type: boolean}
       include:
@@ -187,6 +187,7 @@ properties:
     additionalProperties: true
     properties:
       copy_local: {type: boolean}
+      local_root: {type: [string, "null"]}
       sources:
         type: array
         items:
@@ -431,17 +432,26 @@ properties:
     required: [atb, aeo, dollar_year]
     properties:
       dollar_year: {type: integer}
-      regional_multipliers:
+      regional:
         type: object
         additionalProperties: false
         properties:
-          enable: {type: boolean}
-          renewable_interconnection: {type: boolean}
-          column_to_tech:
-            type: [object, "null"]
-            additionalProperties:
-              type: array
-              items: {type: string}
+          capex_multipliers:
+            type: object
+            additionalProperties: false
+            properties:
+              source: {enum: [reeds_county, eia_state, none]}
+              column_to_tech:
+                type: [object, "null"]
+                additionalProperties:
+                  type: array
+                  items: {type: string}
+          renewable_interconnection_costs:
+            type: object
+            additionalProperties: false
+            properties:
+              enable: {type: boolean}
+              reinforcement_component: {enum: [auto, true, false]}
       atb:
         type: object
         additionalProperties: false
@@ -473,6 +483,8 @@ properties:
           type: [number, object, "null"]
           minimum: 0
           additionalProperties: {type: [number, "null"], minimum: 0}
+      # tax rate of the PTC gross-up 1 / (1 - rate), for every carrier in ptc_modifier
+      ptc_tax_rate: {type: number, minimum: 0, exclusiveMaximum: 1}
       itc_modifier:
         type: [object, "null"]
         additionalProperties:

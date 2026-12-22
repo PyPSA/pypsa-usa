@@ -233,5 +233,6 @@ Two conventions to know when touching documentation:
   and are re-rendered with `snakemake docs_figures` (needs built networks),
   `snakemake docs_simpl_resolutions` (needs the `""` and `<N>a` variants, plus an optional `<run>County` sibling run),
   `snakemake docs_rec_trading_zones` and `snakemake docs_tct_targets` (repo data only);
+  `snakemake docs_figures_demand` (downloads the EFS and EER demand files);
   the DAG images are re-rendered
   with `snakemake dag`. Don't hand-edit these.

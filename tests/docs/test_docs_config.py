@@ -260,7 +260,8 @@ def test_seeded_files_are_loaded_as_overlays():
     _templates, _destination, user_files = _init_script()
     snakefile = (REPO_ROOT / "workflow" / "Snakefile").read_text(encoding="utf-8")
     overlays = set(re.findall(r'^\s+configfile:\s*"config/([^"]+)"', snakefile, re.MULTILINE))
-    assert overlays == user_files - {"config.default.yaml"}
+    # config.site.yaml is an overlay too, but holds machine paths and is not seeded.
+    assert overlays - {"config.site.yaml"} == user_files - {"config.default.yaml"}
 
 
 @pytest.mark.fast

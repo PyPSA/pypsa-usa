@@ -7,9 +7,9 @@
 # Site settings come from Slurm's own input environment variables, which
 # sbatch reads whenever the matching flag is absent from the command line:
 #
-#   SBATCH_ACCOUNT     e.g. def-<pi> on Alliance clusters (Fir, Nibi, ...);
-#                      leave unset on Sherlock, which has no accounts
-#   SBATCH_PARTITION   e.g. serc on Sherlock; leave unset where the scheduler
+#   SBATCH_ACCOUNT     the allocation to charge; leave unset where the site
+#                      has no accounts
+#   SBATCH_PARTITION   the partition / queue; leave unset where the scheduler
 #                      routes jobs by size (Alliance clusters)
 #   SBATCH_QOS, SBATCH_CONSTRAINT, ...   anything else `man sbatch` lists
 #

@@ -17,16 +17,21 @@
 # The build target comes from config/weather_years/manifest.tsv and is the
 # add_extra_components output, so ll/opts/sector never enter the DAG.
 #
-# Site settings are Slurm's SBATCH_* variables (see slurm_submit.sh). For
-# backwards compatibility PARTITION and EMAIL are still accepted, and the
-# partition defaults to serc because this campaign runs on Sherlock. Like
-# run_slurm.sh, this script must run inside a job or an sh_dev shell, never on
-# the login node.
+# The weather years are read from a local GODEEEP capacity-factor mirror. Give
+# its root once per checkout as godeeep_cf_registry.local_root in
+# config/config.site.yaml (template: repo_data/config/config.site.example.yaml)
+# or export GODEEEP_LOCAL_ROOT; without it every overlay fails at parse time.
+#
+# Site settings are Slurm's SBATCH_* variables (see slurm_submit.sh), usually
+# set in the site profile (workflow/config/site_env.sh). For backwards
+# compatibility PARTITION and EMAIL are still accepted. Like run_slurm.sh, this
+# script must run inside a job or an interactive allocation, never on the
+# login node.
 set -uo pipefail
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-export SBATCH_PARTITION="${SBATCH_PARTITION:-${PARTITION:-serc}}"
+[ -z "${PARTITION:-}" ] || export SBATCH_PARTITION="${SBATCH_PARTITION:-$PARTITION}"
 [ -z "${EMAIL:-}" ] || export SBATCH_MAIL_USER="${SBATCH_MAIL_USER:-$EMAIL}"
 CONCURRENCY="${CONCURRENCY:-4}"    # concurrent snakemake drivers
 # 0 while benchmarking: a retry re-runs with attempt*mem and would pollute

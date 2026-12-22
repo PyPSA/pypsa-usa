@@ -1,0 +1,195 @@
+#!/bin/bash
+# tjob — a tmux session inside a Slurm batch job, so it survives closing your laptop.
+#
+# Lives in the PyPSA-USA repository at workflow/bin/tjob; workflow/slurm_env.sh puts
+# that directory on PATH, and a ~/.local/bin symlink makes it work before the prelude
+# is sourced. The recommended way to run a coding agent, snakemake or pytest
+# interactively on a Slurm cluster:  tjob start -c 16 -m 64G -t 8:00:00   then, inside
+# it, `source workflow/slurm_env.sh`. See docs/source/about-slurm.md.
+# Written by Kamran Tehranchi.
+#
+# sbatch holds the compute allocation and keeps a detached tmux session alive on the
+# node; `tjob attach` opens your terminal inside that job with
+# `srun --jobid=<id> --overlap --pty tmux attach`. Disconnecting kills only the attach,
+# never the job. The job ends when you exit the last shell in the session (the
+# allocation is released within a minute) or at its time limit.
+#
+# Site settings come from the site profile (workflow/config/site_env.sh, or
+# $PYPSAUSA_SITE_ENV) and the environment: TJOB_PARTITION, else SBATCH_PARTITION,
+# else the cluster's default partition; logs in TJOB_LOGDIR, else $SCRATCH/tjob,
+# else ~/tjob.
+set -euo pipefail
+
+_tjob_repo="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+_tjob_site="${PYPSAUSA_SITE_ENV:-$_tjob_repo/workflow/config/site_env.sh}"
+if [[ $_tjob_site != none && -f $_tjob_site ]]; then
+    # shellcheck source=/dev/null
+    . "$_tjob_site"
+fi
+
+PARTITION=${TJOB_PARTITION:-${SBATCH_PARTITION:-}}
+CPUS=${TJOB_CPUS:-2}
+MEM=${TJOB_MEM:-8G}
+TIME=${TJOB_TIME:-8:00:00}
+LOGDIR=${TJOB_LOGDIR:-${SCRATCH:-$HOME}/tjob}
+NAME=work
+
+usage() {
+    cat <<EOF
+usage: tjob <command> [options]
+
+commands
+  start   submit a tmux job (or reuse the one already queued under that name), wait
+          until it runs, then attach
+  attach  attach to a running tmux job (waits while it is pending)
+  status  list your tmux jobs with elapsed and remaining time
+  stop    cancel a tmux job (everything running in its session is killed)
+
+options
+  -n NAME   session name, letters/digits/_/- (default: work); one job per name
+  -c CPUS   CPUs                 (start; default $CPUS,      env TJOB_CPUS)
+  -m MEM    memory, e.g. 32G     (start; default $MEM,      env TJOB_MEM)
+  -t TIME   time limit, H:MM:SS  (start; default $TIME, env TJOB_TIME)
+  -p PART   partition            (start; default ${PARTITION:-the cluster default}, env TJOB_PARTITION or SBATCH_PARTITION)
+  -d DIR    starting directory   (start; default: current directory)
+  -N        submit only, do not wait or attach (start)
+
+inside tmux: detach with Ctrl-b d (the job keeps running); the status bar shows when
+the job hits its time limit. Logs: $LOGDIR/tjob-<name>-<jobid>.out.
+Manual attach without this script: ssh <node>, then tmux -L tjob-<jobid> attach -t <name>.
+EOF
+}
+
+die() { echo "tjob: $*" >&2; exit 1; }
+
+# Prints "<jobid> <state>" for the live job of this name, or nothing. Jobs that
+# are on their way out (COMPLETING or CANCELLED just after `tjob stop`) are not
+# listed, so `tjob start` submits a new one instead of waiting on a dead one.
+find_job() {
+    squeue --me -h -n "tjob-$1" -t PENDING,CONFIGURING,RUNNING,SUSPENDED -o "%i %T" | head -1
+}
+
+parse() {
+    NO_ATTACH=0
+    DIR=$PWD
+    local opt
+    OPTIND=1
+    while getopts ":n:c:m:t:p:d:Nh" opt; do
+        case $opt in
+            n) NAME=$OPTARG ;;
+            c) CPUS=$OPTARG ;;
+            m) MEM=$OPTARG ;;
+            t) TIME=$OPTARG ;;
+            p) PARTITION=$OPTARG ;;
+            d) DIR=$OPTARG ;;
+            N) NO_ATTACH=1 ;;
+            h) usage; exit 0 ;;
+            :) die "-$OPTARG needs a value" ;;
+            *) die "unknown option -$OPTARG (tjob -h for help)" ;;
+        esac
+    done
+    [[ $NAME =~ ^[A-Za-z0-9_-]+$ ]] || die "session name '$NAME': use letters, digits, _ or -"
+}
+
+submit() {
+    [[ -d $DIR ]] || die "no such directory: $DIR"
+    mkdir -p "$LOGDIR" || die "cannot create $LOGDIR"
+    local out
+    local part_args=()
+    [[ -n $PARTITION ]] && part_args=(-p "$PARTITION")
+    # The batch script runs on the compute node. Each job gets its own tmux socket
+    # (-L tjob-<jobid>), so two tmux jobs on one node never collide.
+    # ${arr[@]+...}: an empty array is "unbound" under `set -u` before bash 4.4.
+    out=$(sbatch --parsable -J "tjob-$NAME" ${part_args[@]+"${part_args[@]}"} -c "$CPUS" \
+        --mem="$MEM" -t "$TIME" --chdir="$DIR" -o "$LOGDIR/%x-%j.out" <<EOF
+#!/bin/bash
+sock="tjob-\$SLURM_JOB_ID"
+tmux -L "\$sock" new-session -d -s "$NAME"
+end=\$(squeue -h -j "\$SLURM_JOB_ID" -o %e)
+tmux -L "\$sock" set -g status-right "job \$SLURM_JOB_ID ends \${end/T/ }" >/dev/null
+tmux -L "\$sock" set -g status-right-length 50 >/dev/null
+echo "tmux session '$NAME' started on \$(hostname) at \$(date); job ends \$end"
+while tmux -L "\$sock" has-session -t "$NAME" 2>/dev/null; do sleep 60; done
+echo "tmux session '$NAME' closed at \$(date); releasing the allocation"
+EOF
+    ) || die "sbatch failed"
+    [[ ${out%%;*} =~ ^[0-9]+$ ]] || die "sbatch returned '$out', not a job id"
+    echo "${out%%;*}"
+}
+
+# Waits until the job runs (checking the queue once a minute) and prints its id.
+wait_running() {
+    local id state reason start
+    while :; do
+        read -r id state < <(find_job "$NAME") ||
+            die "no tmux job named '$NAME' in the queue; start one with: tjob start -n $NAME"
+        case $state in
+            RUNNING)
+                echo "$id"
+                return
+                ;;
+            PENDING | CONFIGURING)
+                read -r reason start < <(squeue -h -j "$id" -o "%r %S")
+                echo "job $id $state ($reason, est. start $start); checking again in 60 s." \
+                    "Ctrl-C stops waiting, the job stays queued." >&2
+                sleep 60
+                ;;
+            *) die "job $id is $state" ;;
+        esac
+    done
+}
+
+cmd_attach() {
+    local id i
+    id=$(wait_running) || exit 1
+    # The batch script needs a moment after the job starts to create the session.
+    for i in 1 2 3 4 5 6; do
+        srun --jobid="$id" --overlap tmux -L "tjob-$id" has-session -t "$NAME" 2>/dev/null && break
+        [[ $i == 6 ]] && die "job $id runs but has no tmux session '$NAME'; see $LOGDIR/tjob-$NAME-$id.out"
+        sleep 5
+    done
+    # Without TMUX: srun passes the environment on, and tmux refuses to attach
+    # when it sees TMUX set, as it is when you run this from inside a tmux.
+    exec env -u TMUX srun --jobid="$id" --overlap --pty tmux -L "tjob-$id" attach -t "$NAME"
+}
+
+cmd_start() {
+    local id state
+    if read -r id state < <(find_job "$NAME"); then
+        echo "tmux job '$NAME' already queued as $id ($state); not submitting another." >&2
+    else
+        id=$(submit) || exit 1
+        echo "submitted job $id: $CPUS CPUs, $MEM, $TIME on ${PARTITION:-the default partition}," \
+            "starting in $DIR" >&2
+    fi
+    if [[ $NO_ATTACH == 1 ]]; then
+        echo "attach later with: tjob attach -n $NAME" >&2
+    else
+        cmd_attach
+    fi
+}
+
+cmd_status() {
+    squeue --me -o "%.10i %.20j %.10T %.11M %.11L %.5C %.7m %N" |
+        awk 'NR == 1 || $2 ~ /^tjob-/'
+}
+
+cmd_stop() {
+    local id state
+    read -r id state < <(find_job "$NAME") || die "no tmux job named '$NAME' in the queue"
+    scancel "$id"
+    echo "cancelled job $id ('$NAME', was $state)" >&2
+}
+
+cmd=${1:-}
+[[ -n $cmd ]] || { usage; exit 1; }
+shift
+parse "$@"
+case $cmd in
+    start) cmd_start ;;
+    attach) cmd_attach ;;
+    status) cmd_status ;;
+    stop) cmd_stop ;;
+    -h | --help | help) usage ;;
+    *) die "unknown command '$cmd' (tjob -h for help)" ;;
+esac

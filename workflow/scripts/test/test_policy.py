@@ -11,6 +11,7 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pypsa
 import pytest
@@ -314,14 +315,23 @@ def test_add_rps_constraints(policy_network, rps_config):
             continue
 
         # Calculate total generation from eligible sources
-        eligible_generation = n.generators_t.p[region_gens_eligible.index].sum().sum()
+        # energy over the standard's planning horizon, each snapshot weighted by its hours
+        weights = n.snapshot_weightings.generators.loc[row.planning_horizon]
+        eligible_generation = (
+            n.generators_t.p.loc[row.planning_horizon, region_gens_eligible.index].mul(weights, axis=0).sum().sum()
+        )
 
         # Calculate total demand in the region
-        region_demand = n.loads_t.p_set.loc[:, n.loads.bus.isin(region_buses.index)].sum().sum()
+        region_demand = (
+            n.loads_t.p_set.loc[row.planning_horizon, n.loads.bus.isin(region_buses.index)]
+            .mul(weights, axis=0)
+            .sum()
+            .sum()
+        )
         logger.info(
             f"RPS Check: Region: {row.region}, Carriers: {carriers}, "
-            f"Eligible Generation: {eligible_generation:.2f} MW, "
-            f"Total Demand: {region_demand:.2f} MW, "
+            f"Eligible Generation: {eligible_generation:.2f} MWh, "
+            f"Total Demand: {region_demand:.2f} MWh, "
             f"Required %: {row.pct * 100:.1f}%, "
             f"Actual %: {(eligible_generation / region_demand) * 100:.1f}%",
         )
@@ -330,6 +340,67 @@ def test_add_rps_constraints(policy_network, rps_config):
         assert eligible_generation >= (row.pct * region_demand) - epsilon, (
             f"RPS requirement of {row.pct * 100}% not met for region {row.region}"
         )
+
+
+def test_rps_weights_snapshots_by_their_hours(policy_network, rps_config):
+    """The RPS counts energy: generation and demand are weighted by the snapshot hours."""
+    from opts.policy import add_RPS_constraints
+
+    n = policy_network
+    config, snakemake = rps_config
+    weights = pd.Series(np.linspace(1.0, 7.0, len(n.snapshots)), index=n.snapshots)
+    n.snapshot_weightings["generators"] = weights
+    n.snapshot_weightings["objective"] = weights
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints(n, config, snakemake=snakemake)
+
+    names = [c for c in n.model.constraints if "rps_limit" in c]
+    assert names
+    for name in names:
+        con = n.model.constraints[name]
+        coeffs = con.coeffs.values[con.vars.values != -1]
+        # each generator's output enters with the hours of its snapshot
+        assert np.isin(np.round(coeffs, 9), np.round(weights.to_numpy(), 9)).all()
+        assert len(np.unique(np.round(coeffs, 9))) > 1
+
+
+def test_sector_rps_weights_snapshots_by_their_hours(policy_network, rps_config):
+    """The sector RPS weights both the eligible and the total generation by the snapshot hours."""
+    from opts.policy import add_RPS_constraints_sector
+
+    n = policy_network
+    config, snakemake = rps_config
+    config = {
+        "electricity": {
+            **config["electricity"],
+            "conventional_carriers": ["gas", "nuclear"],
+            "renewable_carriers": ["solar", "onwind"],
+            "extendable_carriers": {"Generator": []},
+        },
+    }
+    weights = pd.Series(np.linspace(1.0, 7.0, len(n.snapshots)), index=n.snapshots)
+    n.snapshot_weightings["generators"] = weights
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints_sector(n, config, snakemake=snakemake)
+
+    # model label of Generator-p -> (generator, snapshot weight)
+    labels = n.model["Generator-p"].labels.to_pandas()
+    stacked = labels.stack()
+    owner = pd.Series(stacked.index.get_level_values("name"), index=stacked.to_numpy())
+    hours = pd.Series(weights.reindex(stacked.index.droplevel("name")).to_numpy(), index=stacked.to_numpy())
+
+    names = [c for c in n.model.constraints if c.endswith("_limit") and c.startswith("GlobalConstraint-")]
+    assert names
+    for name in names:
+        con = n.model.constraints[name]
+        valid = con.vars.values != -1
+        terms = pd.DataFrame({"var": con.vars.values[valid], "coeff": con.coeffs.values[valid]})
+        # a generator can enter twice (eligible and total generation): add its terms up
+        coeff = terms[terms["var"].isin(owner.index)].groupby("var")["coeff"].sum()
+        # each generator's coefficient is its share (1 - pct or -pct) times the snapshot hours
+        per_hour = (coeff / coeff.index.map(hours)).groupby(coeff.index.map(owner))
+        assert (per_hour.max() - per_hour.min()).abs().max() < 1e-9
+        assert coeff.abs().round(9).nunique() > 1
 
 
 def test_add_rps_constraints_clustered(clustered_policy_network, rps_config):
@@ -367,14 +438,23 @@ def test_add_rps_constraints_clustered(clustered_policy_network, rps_config):
             continue
 
         # Calculate total generation from eligible sources
-        eligible_generation = n.generators_t.p[region_gens_eligible.index].sum().sum()
+        # energy over the standard's planning horizon, each snapshot weighted by its hours
+        weights = n.snapshot_weightings.generators.loc[row.planning_horizon]
+        eligible_generation = (
+            n.generators_t.p.loc[row.planning_horizon, region_gens_eligible.index].mul(weights, axis=0).sum().sum()
+        )
 
         # Calculate total demand in the region
-        region_demand = n.loads_t.p_set.loc[:, n.loads.bus.isin(region_buses.index)].sum().sum()
+        region_demand = (
+            n.loads_t.p_set.loc[row.planning_horizon, n.loads.bus.isin(region_buses.index)]
+            .mul(weights, axis=0)
+            .sum()
+            .sum()
+        )
         logger.info(
             f"RPS Check (Clustered): Region: {row.region}, Carriers: {carriers}, "
-            f"Eligible Generation: {eligible_generation:.2f} MW, "
-            f"Total Demand: {region_demand:.2f} MW, "
+            f"Eligible Generation: {eligible_generation:.2f} MWh, "
+            f"Total Demand: {region_demand:.2f} MWh, "
             f"Required %: {row.pct * 100:.1f}%, "
             f"Actual %: {(eligible_generation / region_demand) * 100:.1f}%",
         )
@@ -780,6 +860,29 @@ def test_rps_and_ces_in_one_zone_and_year_get_one_constraint_each(policy_network
     assert sorted(names) == ["GlobalConstraint-CA_2030_ces_limit", "GlobalConstraint-CA_2030_rps_limit"]
 
 
+def test_rps_requirement_is_not_overwritten_by_a_ces_row_with_the_same_label(policy_network, tmp_path):
+    """The RPS and CES tables both start at label 0; each standard keeps its own requirement (#996)."""
+    from opts.policy import add_RPS_constraints
+
+    (tmp_path / "rps.csv").write_text("t,st,rps_all,rps_solar,rps_wind\n2030,CA,0.5,0,0\n")
+    (tmp_path / "ces.csv").write_text("*t,st,Value\n2030,TX,0.2\n")
+    (tmp_path / "custom.csv").write_text("planning_horizon,region,carrier,pct\n")
+    config = {"electricity": {"portfolio_standards": str(tmp_path / "custom.csv")}}
+    inputs = {"rps_reeds": str(tmp_path / "rps.csv"), "ces_reeds": str(tmp_path / "ces.csv")}
+    snakemake = type("MockSnakemake", (), {"input": type("Input", (), inputs)})
+
+    n = policy_network
+    n.optimize.create_model(multi_investment_periods=True)
+    add_RPS_constraints(n, config, snakemake=snakemake)
+
+    def demand(state):
+        buses = n.buses.index[n.buses.reeds_state == state]
+        return n.loads_t.p_set.loc[2030, n.loads.index[n.loads.bus.isin(buses)]].sum().sum()
+
+    assert float(n.model.constraints["GlobalConstraint-CA_2030_rps_limit"].rhs) == int(0.5 * demand("CA"))
+    assert float(n.model.constraints["GlobalConstraint-TX_2030_ces_limit"].rhs) == int(0.2 * demand("TX"))
+
+
 def test_tct_existing_target_on_a_string_csv(policy_network, tmp_path):
     """A ``max: existing`` row, read by pandas 3 as a str row, gets a numeric max constraint."""
     from opts.policy import add_technology_capacity_target_constraints
@@ -792,3 +895,171 @@ def test_tct_existing_target_on_a_string_csv(policy_network, tmp_path):
     add_technology_capacity_target_constraints(n, {"electricity": {"technology_capacity_targets": str(fn)}})
 
     assert any("max" in c for c in n.model.constraints)
+
+
+def _zero_cap_config(tmp_path):
+    """A national CO2 limit of 0 in 2040."""
+    fn = tmp_path / "regional_co2_limits.csv"
+    fn.write_text("name,regions,planning_horizon,limit\nall_2040,all,2040,0\n")
+    return {"electricity": {"regional_Co2_limits": str(fn)}}
+
+
+@pytest.mark.parametrize(
+    ("p_min_pu", "build_year", "committable", "raises"),
+    [
+        (0.3, 2025, False, True),  # active in 2040 and must produce
+        (0.0, 2025, False, False),  # active, may stay idle
+        (0.3, 2010, False, False),  # retired: 2010 + 30 <= 2040
+        (0.3, 2025, True, False),  # committable: can stay off
+    ],
+)
+def test_zero_emission_feasibility_check(
+    multi_period_base_network,
+    tmp_path,
+    p_min_pu,
+    build_year,
+    committable,
+    raises,
+):
+    """An emitting unit that must produce in a zero-cap period fails before the solve."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [p_min_pu, build_year]
+    n.generators.loc["gas1", "committable"] = committable
+
+    # 2030 has no zero cap: never raises
+    check_zero_emission_feasibility(n, 2030, config)
+    if raises:
+        with pytest.raises(ValueError, match="gas1"):
+            check_zero_emission_feasibility(n, 2040, config)
+    else:
+        check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_skips_networks_with_co2_stores(multi_period_base_network, tmp_path):
+    """With a co2 carrier the cap also counts the CO2 stores, so the generator-only check stays silent."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year", "p_nom_extendable", "p_nom"]] = [0.3, 2025, False, 100.0]
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    n.add("Carrier", "co2")
+    check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_ignores_what_can_idle(multi_period_base_network, tmp_path):
+    """Only emitting capacity that cannot be shed is flagged, also through a p_min_pu series."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+
+    # a must-run unit that does not emit
+    clean = n.generators.index[n.generators.carrier.map(n.carriers.co2_emissions).fillna(0) == 0][0]
+    n.generators.loc[clean, ["p_min_pu", "build_year"]] = [0.3, 2025]
+    check_zero_emission_feasibility(n, 2040, config)
+
+    # an emitting must-run unit the model may retire
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", ["p_nom_extendable", "p_nom_min"]] = [True, 0.0]
+    check_zero_emission_feasibility(n, 2040, config)
+
+    # fixed capacity with a positive p_min_pu series in 2040 only
+    n.generators.loc["gas1", ["p_min_pu", "p_nom_extendable", "p_nom"]] = [0.0, False, 100.0]
+    series = pd.Series(0.0, index=n.snapshots)
+    series[n.snapshots.get_level_values(0) == 2040] = 0.2
+    n.generators_t.p_min_pu["gas1"] = series
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_skips_what_the_cap_allows(multi_period_base_network, tmp_path):
+    """No raise when the cap is not built, a series lifts the must-run, or an offset exists."""
+    from opts.policy import check_zero_emission_feasibility
+
+    config = _zero_cap_config(tmp_path)
+    n = multi_period_base_network
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    with pytest.raises(ValueError, match="must produce"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    # a p_min_pu series of zero overrides the static must-run
+    n.generators_t.p_min_pu["gas1"] = 0.0
+    check_zero_emission_feasibility(n, 2040, config)
+    n.generators_t.p_min_pu.drop(columns="gas1", inplace=True)
+
+    # an active negative-emission generator can offset the emitter
+    n.add("Carrier", "beccs", co2_emissions=-0.3)
+    n.add("Generator", "offset", bus=n.generators.at["gas1", "bus"], carrier="beccs", p_nom=10.0, build_year=2025)
+    check_zero_emission_feasibility(n, 2040, config)
+    n.remove("Generator", "offset")
+    with pytest.raises(ValueError, match="must produce"):
+        check_zero_emission_feasibility(n, 2040, config)
+
+    # nothing extendable: the cap is not added, so nothing to check
+    n.generators["p_nom_extendable"] = False
+    check_zero_emission_feasibility(n, 2040, config)
+
+
+def test_zero_emission_feasibility_check_reads_only_the_solved_snapshots(multi_period_base_network, tmp_path):
+    """A must-run hour outside the solved snapshots (solving.options.snapshot_portion) is not checked."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.0, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    sns_2040 = n.snapshots[n.snapshots.get_level_values(0) == 2040]
+    series = pd.Series(0.0, index=n.snapshots)
+    series[sns_2040[0]] = 0.2  # must run in the first hour of 2040 only
+    n.generators_t.p_min_pu["gas1"] = series
+
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config)
+    with pytest.raises(ValueError, match="gas1"):
+        check_zero_emission_feasibility(n, 2040, config, snapshots=sns_2040)
+    # the must-run hour is not solved
+    check_zero_emission_feasibility(n, 2040, config, snapshots=sns_2040[1:])
+    # no hour of 2040 is solved
+    check_zero_emission_feasibility(n, 2040, config, snapshots=n.snapshots[n.snapshots.get_level_values(0) == 2030])
+
+
+@pytest.mark.parametrize(
+    ("offset", "raises"),
+    [
+        ({"p_nom": 10.0}, False),  # standing and can produce
+        ({"p_nom": 0.0}, True),  # no capacity
+        ({"p_nom": 10.0, "p_max_pu": 0.0}, True),  # cannot produce
+        ({"p_nom": 0.0, "p_nom_extendable": True, "p_nom_max": 50.0}, False),  # can be built
+        ({"p_nom": 0.0, "p_nom_extendable": True, "p_nom_max": 0.0}, True),  # cannot be built
+        ({"p_nom": 10.0, "build_year": 2000}, True),  # retired by 2040
+    ],
+)
+def test_zero_emission_feasibility_check_needs_an_offset_that_can_produce(
+    multi_period_base_network,
+    tmp_path,
+    offset,
+    raises,
+):
+    """A negative-emission generator switches the check off only if it can produce in the horizon."""
+    from opts.policy import check_zero_emission_feasibility
+
+    n = multi_period_base_network
+    config = _zero_cap_config(tmp_path)
+    n.generators.loc["gas1", ["p_min_pu", "build_year"]] = [0.3, 2025]
+    n.generators.loc["gas1", "committable"] = False
+    n.add("Carrier", "beccs", co2_emissions=-0.3)
+    attrs = {"build_year": 2025, "lifetime": 30, **offset}
+    n.add("Generator", "offset", bus="z1", carrier="beccs", **attrs)
+
+    if raises:
+        with pytest.raises(ValueError, match="gas1"):
+            check_zero_emission_feasibility(n, 2040, config)
+    else:
+        check_zero_emission_feasibility(n, 2040, config)

@@ -10,6 +10,9 @@ from enum import Enum
 MEASUREMENT_CRS = "EPSG:5070"
 GPS_CRS = "EPSG:4326"
 
+#: Earth radius for great-circle distances on lon/lat coordinates, as in ``pypsa.geo.haversine``.
+EARTH_RADIUS_KM = 6371.0
+
 ###################
 # General Constants
 ###################
@@ -33,6 +36,15 @@ REEDS_VRE_WEATHER_YEARS = (2007, 2008, 2009, 2010, 2011, 2012, 2013, 2016, 2017,
 #: Technologies ReEDS supply curves cover (the offshore curve serves both
 #: fixed-bottom and floating wind).
 REEDS_VRE_CARRIERS = ("onwind", "solar", "offwind", "offwind_floating")
+
+#: ArcGIS feature layer of the HIFLD "Electric Power Transmission Lines" layer that
+#: ``rule retrieve_hifld_transmission_lines`` downloads: Esri's public archive of the
+#: last HIFLD Open version (data updated 2024-09-30, 94,619 records). HIFLD Open
+#: itself was shut down on 2025-08-26.
+HIFLD_TRANSMISSION_LINES_URL = (
+    "https://services2.arcgis.com/FiaPA4ga0iQKduv3/arcgis/rest/services/"
+    "US_Electric_Power_Transmission_Lines/FeatureServer/0"
+)
 
 #: reV land-access scenarios ReEDS publishes a supply curve and CF table for; the
 #: same scenarios ``renewable_land_access`` selects.
@@ -68,15 +80,25 @@ REEDS_SOLAR_INVERTER_LOADING_RATIO = 1.34
 #: when the technology config sets no depth bound.
 REEDS_DEFAULT_FLOATING_DEPTH_M = 60.0
 
-#: Interconnection cost column of the ReEDS interconnection tables per
-#: technology (spur line + point of interconnection + network reinforcement).
-#: Offshore takes the radial export option, which assumes no meshed offshore grid.
-REEDS_INTERCONNECTION_COST_FIELD = {
-    "onwind": "cost_total_trans_usd_per_mw",
-    "solar": "cost_total_trans_usd_per_mw",
-    "offwind": "cost_total_trans_usd_per_mw|radial",
-    "offwind_floating": "cost_total_trans_usd_per_mw|radial",
+#: Columns of the ReEDS interconnection tables summed into the per-site
+#: interconnection cost of each technology: spur line and point of
+#: interconnection, plus the export cable offshore. Offshore takes the radial
+#: export option, which assumes no meshed offshore grid.
+REEDS_INTERCONNECTION_COST_FIELDS = {
+    "onwind": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw"],
+    "solar": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw"],
+    "offwind": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw", "cost_export_usd_per_mw|radial"],
+    "offwind_floating": ["cost_spur_usd_per_mw", "cost_poi_usd_per_mw", "cost_export_usd_per_mw|radial"],
 }
+
+#: Network-reinforcement column of the ReEDS interconnection tables: reV's
+#: estimate of upgrading the existing network between the point of
+#: interconnection and a load centre. It stands in for transmission a zonal
+#: model cannot see; ReEDS drops it at county resolution, where that
+#: transmission is an explicit investment. Added to the fields above where
+#: ``costs: regional: renewable_interconnection_costs: reinforcement_component``
+#: resolves to true (``regional_cost.resolve_interconnection_reinforcement``).
+REEDS_INTERCONNECTION_REINFORCEMENT_FIELD = "cost_reinforcement_usd_per_mw"
 
 #: Profile variable and Generator column holding the ReEDS interconnection cost of
 #: wind/solar: overnight USD per MW in ``costs: dollar_year``, capacity-weighted
@@ -109,6 +131,13 @@ GENERATOR_CAPEX_STRATEGIES = {
     RENEWABLE_INTERCONNECTION_COL: "capacity_weighted_average",
     RENEWABLE_INTERCONNECTION_SHARE_COL: "capacity_weighted_average",
     REGIONAL_MULTIPLIER_COL: "capacity_weighted_average",
+}
+
+#: pypsa clustering strategy of the StorageUnit vintage. pypsa's one-port default
+#: gives a merged unit build_year 0 and lifetime inf, so it would never retire.
+STORAGE_UNIT_VINTAGE_STRATEGIES = {
+    "build_year": "capacity_weighted_average",
+    "lifetime": "capacity_weighted_average",
 }
 
 # energy content of natural gas

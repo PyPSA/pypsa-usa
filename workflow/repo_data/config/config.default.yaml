@@ -86,7 +86,7 @@ foresight: 'perfect'                     # multi-horizon solve mode; perfect (mo
 # ====================================================================
 # docs : MODEL_TOPOLOGY
 model_topology:
-  transmission_network: 'reeds'          # transmission dataset; reeds | tamu
+  transmission_network: 'reeds'          # transmission dataset; reeds | tamu | hifld (power-flow grid built from HIFLD lines, not calibrated to ReEDS)
   topological_boundaries: 'reeds_zone'   # post-cluster zone type; county | reeds_zone | state
   interface_transmission_limits: false   # apply NARIS2024 inter-region transfer caps (requires reeds backbone)
   # KEEP THIS NULL, not {}. build_base_network treats "not None" as "the user
@@ -117,8 +117,9 @@ enable:
 # For Atlite (any year) and GODEEEP-historical, configure renewable_weather_years.
 # For GODEEEP future scenarios, the year is taken from planning_horizons above.
 # Under `godeeep` the first entry must be a year declared for the requested
-# dataset in `godeeep_cf_registry` (config.common.yaml) — the Oak mirror covers
-# 1980-2022 historical, Zenodo publishes only 2012. An undeclared year is a
+# dataset in `godeeep_cf_registry` (config.common.yaml) — a local mirror
+# (`local_root`, set in config/config.site.yaml) covers 1980-2022 historical,
+# Zenodo publishes only 2012. An undeclared year is a
 # parse-time error, never a silent swap to a neighbouring year.
 # Under `reeds` it must hold exactly one year in 2007-2013 or 2016-2023 (the
 # years ReEDS publishes; the same rule as EER demand), checked at parse time.
@@ -358,27 +359,43 @@ dac:
 costs:
   dollar_year: 2023                        # every cost in the model is in real US dollars of this year; inputs in other dollar years or currencies are converted by scripts/money.py
 
-  # ReEDS county overnight-capex multipliers (reg_cap_cost_diff, applied as 1 + x
-  # to overnight capex only; FOM untouched) for new-build generators and storage.
-  # Carriers not listed keep the EIA state-level locational multipliers.
-  regional_multipliers:
-    enable: true
-    # Wind/solar (incl. offshore) take the ReEDS per-site interconnection cost
-    # (spur line + POI + network reinforcement; offshore radial export), capacity-
-    # weighted per bus, in place of the ATB's uniform grid-connection cost; those
+  # Capital costs that vary by location.
+  regional:
+    # Scale the overnight capex of new-build generators and storage by location.
+    capex_multipliers:
+      # reeds_county: ReEDS county multipliers (reg_cap_cost_diff, applied as 1 + x
+      #               to overnight capex only; FOM untouched) for the carriers of
+      #               column_to_tech; every other carrier that has one takes the
+      #               EIA state multiplier.
+      # eia_state   : EIA state multipliers only (nuclear, CCGT, OCGT, coal,
+      #               geothermal, solar, onwind, hydro).
+      # none        : no regional capex multiplier.
+      source: reeds_county
+      column_to_tech:                      # used by reeds_county: ReEDS technology-group column -> pypsa carriers; null = no county multipliers
+        BATTERY|PVB: [2hr_battery_storage, 4hr_battery_storage, 6hr_battery_storage, 8hr_battery_storage, 10hr_battery_storage]
+        COAL|BIO: [coal, coal-95CCS, coal-99CCS, biomass, biomass-95CCS]
+        COMBINED_CYCLE|NG_FUEL_CELL: [CCGT, CCGT-95CCS, CCGT-97CCS, CCHT]
+        COMBUSTION_TURBINE|CONSUME|LFILL|OGS|H2_FUEL_CELL: [OCGT, OCHT]
+        NUCLEAR: [nuclear, SMR]
+    # Replace the ATB's uniform grid-connection cost of wind and solar (incl.
+    # offshore) with the ReEDS per-site interconnection cost (spur line + POI;
+    # offshore also the radial export cable), capacity-weighted per bus. Those
     # carriers then skip the EIA state multiplier. Works with every
-    # renewable.dataset; needs enable: true.
-    # The mean covers every site in a bus region, uneconomic ones included,
-    # while builds go to the cheapest sites first. With large bus regions (coarse
-    # simpl, like the 75 of this default) it overstates the cost, so it is off
-    # until the supply curve is binned (issue #849); turn it on for fine simpl.
-    renewable_interconnection: false
-    column_to_tech:                        # ReEDS technology-group column -> pypsa carriers; null = no county multipliers
-      BATTERY|PVB: [2hr_battery_storage, 4hr_battery_storage, 6hr_battery_storage, 8hr_battery_storage, 10hr_battery_storage]
-      COAL|BIO: [coal, coal-95CCS, coal-99CCS, biomass, biomass-95CCS]
-      COMBINED_CYCLE|NG_FUEL_CELL: [CCGT, CCGT-95CCS, CCGT-97CCS, CCHT]
-      COMBUSTION_TURBINE|CONSUME|LFILL|OGS|H2_FUEL_CELL: [OCGT, OCHT]
-      NUCLEAR: [nuclear, SMR]
+    # renewable.dataset and every capex_multipliers.source.
+    renewable_interconnection_costs:
+      # The mean covers every site in a bus region, uneconomic ones included,
+      # while builds go to the cheapest sites first. With large bus regions (coarse
+      # simpl, like the 75 of this default) it overstates the cost, so it is off
+      # until the supply curve is binned (issue #849); turn it on for fine simpl.
+      enable: false
+      # Whether that cost also holds ReEDS's network reinforcement (upgrades of the
+      # existing grid between the POI and a load centre; the bulk of the ReEDS total
+      # on land): auto | true | false. auto follows
+      # model_topology.topological_boundaries: county leaves it out (the model's own
+      # expandable lines stand for those upgrades, and ReEDS drops it there too);
+      # reeds_zone and state add it (no model line covers upgrades inside a zone).
+      # true/false override; true is rejected while enable is false.
+      reinforcement_component: auto
 
   # NREL Annual Technology Baseline (ATB) — primary capex/fom source
   atb:
@@ -409,9 +426,10 @@ costs:
   # levelized PTC; any other case none. A positive ITC or PTC set here is the
   # project's election and drops the ATB value of the other credit.
   #   itc_modifier: {solar: 0.3, offwind: {2030: 0.3, 2040: 0.0}}
-  #   ptc_modifier: {onwind: {2030: 27.5, 2035: 0.0}}
+  #   ptc_modifier: {onwind: {2030: 32.0, 2035: 0.0}}   # ATB's 33 USD/MWh less its 3% transfer discount
   itc_modifier: null                       # effective share of the capital charge paid back, [0, 1); replaces the ATB ITC of the case, keeps its WACC
-  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year, paid 10 years, levelized over the cost recovery period
+  ptc_modifier: null                       # first-year USD/MWh in costs.dollar_year as received (after any transfer discount), paid 10 years; grossed up by 1/(1 - ptc_tax_rate) and levelized over the cost recovery period, as ATB does
+  ptc_tax_rate: 0.2574                     # tax rate of the ptc_modifier gross-up; ATB's combined 21% federal and 6% state. One rate for every carrier in ptc_modifier, also those without ATB tax treatment (gas, coal, oil, retrofits); 0 = no gross-up
 
   min_year:                                # earliest commercial-availability year per carrier; carrier excluded before this year
     OCHT: 2040
@@ -445,7 +463,7 @@ clustering:
       start_up_cost:   sum                          # aggregate acts as one unit: starting it starts the members; cap-weighted average understates cycling cost ~N-fold
       min_up_time:     'capacity_weighted_average'
       min_down_time:   'capacity_weighted_average'
-      ramp_limit_up:   capacity_weighted_average    # max would make the cluster as flexible as its single nimblest member
+      ramp_limit_up:   capacity_weighted_average    # no limit (NaN) counts as 1; max would make the cluster as flexible as its single nimblest member
       ramp_limit_down: capacity_weighted_average
       committable:     any
       vom_cost:        capacity_weighted_average    # matches marginal_cost, which carries it

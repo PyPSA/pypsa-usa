@@ -28,6 +28,7 @@ from constants import (
     REEDS_NERC_INTERCONNECT_MAPPER,
     REV_SUFFIX,
     STATES_INTERCONNECT_MAPPER,
+    STORAGE_UNIT_VINTAGE_STRATEGIES,
 )
 from pypsa.clustering.spatial import (
     busmap_by_greedy_modularity,
@@ -282,6 +283,42 @@ def generator_aggregation_strategies(aggregation_strategies: dict | None) -> dic
     return {**GENERATOR_CAPEX_STRATEGIES, **configured}
 
 
+def ramp_limit_mean(p_nom: pd.Series):
+    """
+    Capacity-weighted mean of the ramp limits of merged generators, as a groupby reduction.
+
+    PyPSA's ``capacity_weighted_average`` sums the capacity-weighted values, and the sum
+    skips NaN: generators without a ramp limit (renewables) merge into a limit of 0, which
+    PyPSA enforces as "output may not change". Here a generator without a limit counts as
+    1, since it may change its output by its whole capacity between snapshots, and a merged
+    generator whose members all have none has none.
+    """
+
+    def aggregate(limits: pd.Series) -> float:
+        if limits.isna().all():
+            return np.nan
+        weights = p_nom.reindex(limits.index).fillna(0.0)
+        limits = limits.fillna(1.0)
+        if weights.sum() <= 0:
+            return float(limits.mean())
+        return float((limits * weights).sum() / weights.sum())
+
+    return aggregate
+
+
+def one_port_aggregation_strategies(aggregation_strategies: dict | None) -> dict:
+    """One-port strategies for clustering, keyed by component, with StorageUnit vintage defaults.
+
+    pypsa gives an aggregated one-port ``build_year`` 0 and ``lifetime`` inf, so a
+    merged StorageUnit would never retire. It takes the capacity-weighted mean of
+    both instead, as generators do. A user strategy
+    (``one_ports: {StorageUnit: {attr: strategy}}``) still wins.
+    """
+    configured = (aggregation_strategies or {}).get("one_ports") or {}
+    storage_units = {**STORAGE_UNIT_VINTAGE_STRATEGIES, **(configured.get("StorageUnit") or {})}
+    return {**configured, "StorageUnit": storage_units}
+
+
 def clustering_for_n_clusters(
     n,
     n_clusters,
@@ -311,15 +348,27 @@ def clustering_for_n_clusters(
     # merged parallel lines take its capacity-weighted mean, as pypsa does for
     # capital_cost / length. A user strategy for the column still wins.
     line_strategies = {**LINE_CAPEX_STRATEGIES, **aggregation_strategies.get("lines", dict())}
-    one_port_strategies = aggregation_strategies.get("one_ports", dict())
+    one_port_strategies = one_port_aggregation_strategies(aggregation_strategies)
     generator_strategies = generator_aggregation_strategies(aggregation_strategies)
+    for attr in ("ramp_limit_up", "ramp_limit_down"):
+        if generator_strategies.get(attr) == "capacity_weighted_average":
+            generator_strategies[attr] = ramp_limit_mean(n.generators.p_nom)
     bus_strategies = {
         "Pd": "sum",
         "load_weight": "sum",
         "LAF_state": "sum",
+        "LAF_ba": "sum",
         "rec_trading_zone": "first",
         "original_reeds_zone": "first",
     }
+    # pypsa stores an averaged build_year as int, truncating (a cluster of 2030 units
+    # averages to 2029.9999999999998 and becomes 2029): cluster a float copy and round it
+    year_strategies = {"Generator": generator_strategies, "StorageUnit": one_port_strategies["StorageUnit"]}
+    year_strategies = {c: s for c, s in year_strategies.items() if s.get("build_year") is not None}
+    for c, strategies in year_strategies.items():
+        static = n.components[c].static
+        static["build_year_float"] = static.build_year.astype(float)
+        strategies["build_year_float"] = strategies["build_year"]
     clustering = get_clustering_from_busmap(
         n,
         busmap,
@@ -333,6 +382,10 @@ def clustering_for_n_clusters(
         one_port_strategies=one_port_strategies,
         scale_link_capital_costs=False,
     )
+    for c in year_strategies:
+        n.components[c].static.drop(columns="build_year_float", inplace=True)
+        clustered = clustering.n.components[c].static
+        clustered["build_year"] = clustered.pop("build_year_float").round().astype(int)
 
     return clustering
 
@@ -698,7 +751,7 @@ def cluster_regions(busmaps, input=None, output=None):
 def plot_busmap(n, busmap, fn=None):
     cs = busmap.unique()
     cr = sns.color_palette("hls", len(cs))
-    n.plot(bus_colors=busmap.map(dict(zip(cs, cr))))
+    n.plot(bus_color=busmap.map(dict(zip(cs, cr))))
     if fn is not None:
         plt.savefig(fn, bbox_inches="tight")
     del cs, cr
@@ -1262,7 +1315,9 @@ if __name__ == "__main__":
             # great-circle length of each new corridor changes.
             update_transmission_costs(clustering.n, costs, regional=regional_transmission_costs)
 
-    if not transport_model:
+    # Only the synthetic TAMU grid is calibrated to ReEDS interface capacities.
+    # 'hifld' keeps the ratings build_hifld_grid gives HIFLD's real corridors.
+    if params.transmission_network == "tamu":
         # Apply REEDS transmission capacity corrections
         logger.info("Applying REEDS transmission capacity corrections to TAMU network...")
 

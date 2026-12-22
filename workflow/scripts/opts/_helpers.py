@@ -124,6 +124,21 @@ def floor_precision(a, precision=0):
     return np.true_divide(np.floor(a * 10**precision), 10**precision)
 
 
+def get_zero_emission_periods(n, config):
+    """Return the set of planning horizons where the national (all-region) CO2 limit is 0.
+
+    Used to exclude emitting generators from ERM capacity credit in periods
+    where fossil dispatch is completely prohibited, and to check before such a
+    solve that no emitting unit is forced to produce.
+    """
+    try:
+        co2_lims = pd.read_csv(config["electricity"]["regional_Co2_limits"])
+    except (KeyError, FileNotFoundError, TypeError):
+        return set()
+    mask = (co2_lims["regions"].str.strip() == "all") & (co2_lims["limit"] == 0)
+    return set(co2_lims.loc[mask, "planning_horizon"])
+
+
 def get_model_horizon(model: linopy.Model) -> list[int]:
     return model.variables.indexes["snapshot"].get_level_values(0).unique()
 

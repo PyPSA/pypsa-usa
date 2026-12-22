@@ -71,12 +71,12 @@ def remove_transformers(n):
             if col.startswith("bus"):
                 df[col] = df[col].map(trafo_map)
 
-    # Transfer additive bus statics (Pd, load_weight, LAF_state) from the
+    # Transfer additive bus statics (Pd, load_weight, LAF_state, LAF_ba) from the
     # buses about to be removed onto their surviving mapped bus, so demand
     # weight is conserved. min_count=1 keeps all-NaN groups NaN (the base
     # network carries LAF_state only on weight-bearing buses) instead of
     # coercing them to 0.
-    for col in ("Pd", "load_weight", "LAF_state"):
+    for col in ("Pd", "load_weight", "LAF_state", "LAF_ba"):
         if col in n.buses.columns:
             transferred = n.buses[col].groupby(trafo_map).sum(min_count=1)
             n.buses.loc[transferred.index, col] = transferred
@@ -91,6 +91,8 @@ def aggregate_to_substations(
     busmap,
     topological_boundaries: str,
     aggregation_strategies=dict(),
+    *,
+    line_length_factor: float = 1.0,
 ):
     logger.info("Aggregating buses to substation level...")
 
@@ -101,13 +103,14 @@ def aggregate_to_substations(
         busmap,
         aggregate_generators_weighted=True,
         aggregate_one_ports=["Load", "StorageUnit"],
-        line_length_factor=1.0,
+        line_length_factor=line_length_factor,
         line_strategies=LINE_CAPEX_STRATEGIES,
         bus_strategies={
             "type": "max",
             "Pd": "sum",
             "load_weight": "sum",
             "LAF_state": "sum",
+            "LAF_ba": "sum",
         },
         generator_strategies=generator_strategies,
     )
@@ -233,7 +236,8 @@ if __name__ == "__main__":
 
     busmap_to_sub = n.buses.sub_id.astype(int).astype(str).to_frame()
 
-    n = assign_line_lengths(n, 1.25)
+    # PyPSA scales line parameters by the ratio of clustered to original length.
+    n = assign_line_lengths(n, params.length_factor)
     n.links["underwater_fraction"] = 0
     n.buses.drop(columns=["substation_off"], inplace=True)
 
@@ -242,6 +246,7 @@ if __name__ == "__main__":
         busmap_to_sub.sub_id,
         topological_boundaries,
         params.aggregation_strategies,
+        line_length_factor=params.length_factor,
     )
 
     if topological_boundaries in ["reeds_zone", "state"] and "county" in n.buses.columns:

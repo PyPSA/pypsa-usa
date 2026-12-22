@@ -8,6 +8,7 @@ from snakemake.remote.HTTP import RemoteProvider as HTTPRemoteProvider
 HTTP = HTTPRemoteProvider()
 
 import os
+import sys
 from os.path import normpath
 from itertools import chain
 from pathlib import Path
@@ -128,12 +129,28 @@ if os.path.exists("config/config.sector.yaml"):
     configfile: "config/config.sector.yaml"
 
 
+# Machine/site-specific paths (e.g. godeeep_cf_registry.local_root), never
+# scenario settings. Not seeded: copy repo_data/config/config.site.example.yaml.
+if os.path.exists("config/config.site.yaml"):
+
+    configfile: "config/config.site.yaml"
+
+
 # EIA API key. The environment wins over the YAML so the key can stay out of
 # the checkout entirely; config/config.api.yaml remains the fallback. Resolved
 # here, once, because a dozen rules dereference config["api"]["eia"] directly
 # at parse time (below, via the include: statements).
 config.setdefault("api", {})
 config["api"]["eia"] = os.environ.get("EIA_API_KEY") or config["api"].get("eia")
+
+
+# costs.regional_multipliers became costs.regional. Say where each key went
+# before the schema answers a config that still has it with a bare "additional
+# properties" error. Also rejects an unknown capex_multipliers.source.
+sys.path.insert(0, os.path.dirname(workflow.source_path("scripts/regional_cost.py")))
+from regional_cost import regional_cost_config
+
+regional_cost_config(config.get("costs"))
 
 
 # Validate the fully merged config. Catches typo'd keys inside the closed
@@ -480,6 +497,24 @@ rule docs_simpl_resolutions:
         simpl_resolutions="../docs/source/_static/generated/simpl_resolutions.png",
     script:
         "scripts/plot_docs_figures.py"
+
+
+rule docs_figures_demand:
+    message:
+        "Rendering the demand-source comparison into docs/source/_static/generated/."
+    input:
+        efs=expand(
+            DATA + "nrel_efs/EFSLoadProfile_{efs_case}_{efs_speed}.csv",
+            efs_case=["Reference", "Medium", "High"],
+            efs_speed=["Slow", "Moderate", "Rapid"],
+        ),
+        eer=expand(DATA + "eer/{eer_file}", eer_file=EER_DEMAND_FILES),
+    output:
+        national="../docs/source/_static/generated/demand_sources_national.png",
+    resources:
+        mem_mb=32000,
+    script:
+        "scripts/plot_demand_sources.py"
 
 
 rule docs_rec_trading_zones:

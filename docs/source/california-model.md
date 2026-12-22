@@ -112,7 +112,7 @@ Which renewable years are available depends on `renewable_scenarios`:
 
 | Source (first match wins) | Solar | Wind 100 m | Wind 125 m |
 | --- | --- | --- | --- |
-| Local (Oak) mirror, SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
+| Local mirror (`local_root`), SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
 | Zenodo records | 2012 | — | 2012 |
 
 A `(dataset, year)` combination no configured source declares fails at snakemake parse time

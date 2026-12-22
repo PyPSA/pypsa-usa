@@ -67,9 +67,9 @@ rule retrieve_seismic_risk_mask:
 
 
 def efs_databundle(wildcards):
-    return {
-        "EFS": f"https://data.nlr.gov/system/files/126/EFSLoadProfile_{wildcards.efs_case}_{wildcards.efs_speed}.zip"
-    }
+    # One of the nine NREL zips held in Catalyst Cooperative's (PUDL) Zenodo
+    # archive of the EFS data; see EFS_ARCHIVE_URL in retrieve_databundles.py.
+    return {"EFS": f"EFSLoadProfile_{wildcards.efs_case}_{wildcards.efs_speed}.zip"}
 
 
 rule retrieve_nrel_efs_data:
@@ -359,6 +359,8 @@ rule retrieve_nrel_exclusion_artifact:
         "../scripts/retrieve_nrel_exclusion.py"
 
 
+from godeeep_cf_registry import resolve_cf
+
 # GODEEEP climate scenarios; the scenario is a directory/record component, never
 # part of the CF file name (see godeeep_cf_registry.cf_filename).
 GODEEEP_SCENARIOS = (
@@ -368,6 +370,17 @@ GODEEEP_SCENARIOS = (
     "rcp85cooler",
     "rcp85hotter",
 )
+
+
+def godeeep_cf_source(wildcards):
+    """Where the registry takes this file from (local path or ``zenodo:<record>``).
+
+    A param, so that a changed source (e.g. ``local_root`` set after a Zenodo
+    download) re-runs the rule instead of keeping the other source's file.
+    """
+    family, year = re.match(r"(solar|wind)_gen_cf_(\d{4})", wildcards.cf_file).groups()
+    technology = "solar" if family == "solar" else "onwind"
+    return resolve_cf(config, technology, planning_horizon=int(year)).location
 
 
 rule retrieve_godeeep_cf:
@@ -381,6 +394,8 @@ rule retrieve_godeeep_cf:
     wildcard_constraints:
         scenario="|".join(GODEEEP_SCENARIOS),
         cf_file=r"(solar|wind)_gen_cf_\d{4}(_\d+m)?_compressed",
+    params:
+        source=godeeep_cf_source,
     output:
         DATA + "godeeep/{scenario}/{cf_file}.nc",
     log:
@@ -432,6 +447,26 @@ rule retrieve_reeds_vre_file:
     retries: 2
     script:
         "../scripts/retrieve_http_file.py"
+
+
+# HIFLD transmission lines for model_topology: transmission_network: hifld, from
+# Esri's public archive of the last HIFLD Open version (see constants.py).
+from constants import HIFLD_TRANSMISSION_LINES_URL
+
+
+rule retrieve_hifld_transmission_lines:
+    params:
+        url=HIFLD_TRANSMISSION_LINES_URL,
+    output:
+        DATA + "hifld/transmission_lines.geojson",
+    log:
+        LOGS + "retrieve/hifld_transmission_lines.log",
+    resources:
+        walltime="01:00:00",
+        mem_mb=4000,
+    retries: 2
+    script:
+        "../scripts/retrieve_hifld_transmission_lines.py"
 
 
 if "EGS" in config["electricity"]["extendable_carriers"]["Generator"]:

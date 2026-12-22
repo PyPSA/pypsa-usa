@@ -86,3 +86,19 @@ def test_non_extendable_vintage_is_skipped(itl_network):
     add_bidirectional_link_constraints(n)
 
     assert bidirectional_constraints(n) == ["bidirectional_link_p1||p2"]
+
+
+def test_network_without_links_is_a_no_op():
+    """A network with no links (ERCOT alone) must not raise on the empty index."""
+    n = pypsa.Network()
+    n.set_snapshots(pd.RangeIndex(2))
+    n.add("Bus", ["a", "b"])
+    n.add("Line", "a-b", bus0="a", bus1="b", x=0.1, s_nom=10)
+    n.add("Generator", "g", bus="a", p_nom=10, marginal_cost=1)
+    n.add("Load", "l", bus="b", p_set=1)
+    n.optimize.create_model()
+    before = set(n.model.constraints)
+
+    add_bidirectional_link_constraints(n)
+
+    assert set(n.model.constraints) == before

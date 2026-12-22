@@ -7,7 +7,7 @@ name = "PyPSA-USA"
 dynamic = ["version"]
 authors = [
     { name = "Kamran Tehranchi", email = "ktehranchi@stanford.edu" },
-    { name = "Trevor Barnes", email = "trevor_barnes@sfu.ca" },
+    { name = "Trevor Barnes", email = "trevor.barnes@ucl.ac.uk" },
 ]
 description = "PyPSA-USA"
 classifiers = [

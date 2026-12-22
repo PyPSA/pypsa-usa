@@ -38,7 +38,8 @@ model_topology:
   # topological_boundaries: 'county'    # pair with the county block above
 
 # Historical profiles matching the SERVM demand weather year. The registry's
-# Oak mirror serves screened years 1980-2022 (Zenodo alone carries 2012 only).
+# local mirror serves screened years 1980-2022 (Zenodo alone carries 2012 only);
+# point godeeep_cf_registry.local_root at it in config/config.site.yaml.
 # Climate scenarios (rcp*) publish horizons 2030/2040/2050 only, so they cannot
 # back this config's 2035/2045 planning horizons — the registry fails at parse
 # time if you switch to one without restricting planning_horizons.

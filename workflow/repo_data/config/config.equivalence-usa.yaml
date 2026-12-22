@@ -101,7 +101,8 @@ renewable:
 
 # Develop-only: pin GODEEEP CF retrieval to the published Zenodo records so
 # both sides read byte-identical inputs. Develop's default registry
-# (config.common.yaml) prefers the local Oak mirror, whose 2012 files are NOT
+# (config.common.yaml) prefers a local mirror when a site file sets
+# `local_root`, and that mirror's 2012 files are NOT
 # byte-identical to the Zenodo publication (md5 mismatch at equal size,
 # verified 2026-09-01: solar 04035cbc… vs Zenodo 53c13210…, wind a62f2442…
 # vs Zenodo 0115963d…). Lists replace wholesale in the config merge, so this
@@ -220,14 +221,17 @@ costs:
   # fails on null. develop reads {} as unset and takes the ATB tax credits.
   ptc_modifier: {}
   itc_modifier: {}
-  # ReEDS regional capital costs do not exist on the baseline, so the whole block
-  # is pinned off. column_to_tech is nulled as well as disabled: develop's default
-  # layer would otherwise carry a mapping the baseline lacks, and the config gate
-  # refuses a truthy key that only one side has.
-  regional_multipliers:
-    enable: false
-    renewable_interconnection: false
-    column_to_tech:
+  # ReEDS regional capital costs do not exist on the baseline, which applies the
+  # EIA state multipliers only, so the block is pinned to that. column_to_tech is
+  # nulled as well: develop's default layer would otherwise carry a mapping the
+  # baseline lacks, and the config gate refuses a truthy key that only one side has.
+  regional:
+    capex_multipliers:
+      source: eia_state
+      column_to_tech:
+    renewable_interconnection_costs:
+      enable: false
+      reinforcement_component: false
   min_year:
     hydrogen_ct: 2040
   max_growth:
