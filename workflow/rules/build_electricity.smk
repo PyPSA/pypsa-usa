@@ -1406,7 +1406,9 @@ rule add_extra_components:
     threads: 1
     resources:
         mem_mb=lambda wildcards, input, attempt: (input.size // 100000) * attempt * 2,
-        walltime=config_provider("walltime", "add_extra_components", default="00:30:00"),
+        # one walltime for the whole "prepare" group: Snakemake refuses a group
+        # whose members ask for different walltimes (see add_sectors)
+        walltime=config_provider("walltime", "add_extra_components", default="02:00:00"),
     group:
         "prepare"
     script:
@@ -1446,7 +1448,9 @@ rule prepare_network:
         +"{interconnect}/prepare_network_elec_s{simpl}_c{clusters}_ec_l{ll}_{opts}"
     threads: 1
     resources:
-        walltime=config_provider("walltime", "prepare_network", default="00:30:00"),
+        # one walltime for the whole "prepare" group: Snakemake refuses a group
+        # whose members ask for different walltimes (see add_sectors)
+        walltime=config_provider("walltime", "prepare_network", default="02:00:00"),
         mem_mb=lambda wildcards, input, attempt: (input.size // 100000) * attempt * 6,
     group:
         "prepare"
