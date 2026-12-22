@@ -66,27 +66,46 @@ bash run_slurm.sh --configfile config/config.my_scenario.yaml
 Put a target, if you give one, *before* `--configfile`: `--configfile` takes several values and
 would otherwise read the target as another config file.
 
+This is one of three ways to run on a cluster. {ref}`slurm` describes the other two (an
+interactive allocation, and one job that runs the whole workflow), how to choose between them,
+the site profile that holds your cluster's settings, and how to size and read a job.
+
 ### 1. Tell Slurm about your site, once
 
 The scripts carry no site settings. Set Slurm's own `SBATCH_*` environment variables, which `sbatch`
 reads whenever the matching flag is not given, for example in `~/.bashrc`:
 
-| Variable | Meaning | Sherlock (Stanford) | Alliance clusters, e.g. Fir |
-|---|---|---|---|
-| `SBATCH_ACCOUNT` | allocation to charge | leave unset (no accounts) | `def-<pi>` or `rrg-<pi>`; required |
-| `SBATCH_PARTITION` | partition / queue | e.g. `serc`, `normal` | leave unset; jobs are routed by size |
-| `SBATCH_MAIL_USER` | job e-mail (failures only, unless `SBATCH_MAIL_TYPE` is set) | optional | optional |
+| Variable | Meaning |
+|---|---|
+| `SBATCH_ACCOUNT` | allocation to charge; leave unset if your site has no accounts |
+| `SBATCH_PARTITION` | partition / queue; leave unset if your site routes jobs by size |
+| `SBATCH_MAIL_USER` | job e-mail (failures only, unless `SBATCH_MAIL_TYPE` is set); optional |
 
 Anything else `man sbatch` lists as an input environment variable (`SBATCH_QOS`,
-`SBATCH_CONSTRAINT`, ...) works the same way. Check your site's documentation for the values;
-the table above is a starting point, not a guarantee.
+`SBATCH_CONSTRAINT`, ...) works the same way. Check your site's documentation for the values.
 
 `SBATCH_MAIL_USER` and `SBATCH_MAIL_TYPE` are the exception: `sbatch` has no environment variable
 for mail, so `workflow/slurm_submit.sh` reads these two and passes them as `--mail-user` and
 `--mail-type`. They therefore apply to the rule jobs only, not to an `sbatch` you run yourself.
 
 Load any modules your site needs (a Gurobi license, a newer `git`) before starting the driver: the
-rule jobs inherit its environment.
+rule jobs inherit its environment. `source workflow/slurm_env.sh` does this from your site profile
+({ref}`slurm`).
+
+Paths that belong to the cluster go in `workflow/config/config.site.yaml`, which is not tracked
+and so has to be created in every checkout (clone or git worktree). The one such path today is the
+root of a local GODEEEP capacity-factor mirror, which any historical weather year other than 2012
+needs (for example `config.california.yaml`):
+
+```console
+cp workflow/repo_data/config/config.site.example.yaml workflow/config/config.site.yaml
+# then set godeeep_cf_registry: local_root: to the mirror's root
+```
+
+Alternatively, `export GODEEEP_LOCAL_ROOT=/path/to/mirror` next to the `SBATCH_*` variables; it is
+read when `local_root` is unset and covers every checkout at once. Without either, such a run
+stops at parse time with a message naming both, and historical 2012 is downloaded from Zenodo
+instead of read from the mirror (see {ref}`config`).
 
 ### 2. Run the driver inside a job, not on a login node
 
@@ -101,8 +120,8 @@ sbatch --time=2-00:00:00 -c 2 --mem=8G -o logs/driver-%j.out \
     --wrap "bash run_slurm.sh --configfile config/config.my_scenario.yaml"
 ```
 
-For a short or interactive run, start it inside an interactive allocation instead (`sh_dev` on
-Sherlock, `salloc` elsewhere). The script warns if it is not inside a Slurm job.
+For a short or interactive run, start it inside an interactive allocation instead (`salloc`, or your
+site's own command for one). The script warns if it is not inside a Slurm job.
 
 ### 3. Tune and size the run
 
@@ -143,6 +162,7 @@ bash run_slurm_weather_years.sh ca2040_wy2019_z4.yaml ca2040_wy2019_county.yaml
 ```
 
 `CONCURRENCY` sets how many overlays run at once. Driver logs land in `workflow/logs/drivers/`.
+The weather years come from the local GODEEEP mirror, so set its root first (step 1 above).
 
 ## Examine Results
 

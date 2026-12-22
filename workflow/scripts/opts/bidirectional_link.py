@@ -17,7 +17,9 @@ def add_bidirectional_link_constraints(n):
 
     This ensures the two links model the same physical infrastructure.
     """
-    extendable_links = n.links.index[n.links.p_nom_extendable]
+    # astype(str): the index of a network without links is not a string index,
+    # and `.str` raises on it
+    extendable_links = n.links.index[n.links.p_nom_extendable].astype(str)
 
     # Pair each '_fwd' link with the '_rev' link of the same name and vintage
     complete_pairs = {}

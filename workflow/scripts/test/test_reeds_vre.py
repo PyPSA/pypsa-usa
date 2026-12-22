@@ -1,6 +1,9 @@
-"""ReEDS wind/solar interconnection cost.
+"""ReEDS wind/solar resource: time axis, profile aggregation and interconnection cost.
 
-The interconnection tables shipped in repo_data are read as published.
+Synthetic CF tables in the published layout (``/columns``, ``/cf_profile_<year>``
+uint16 x 1e4, ``/time_index_<year>`` ISO strings with offsets) stand in for the
+multi-GB ReEDS files. The interconnection tables shipped in repo_data are read
+as published.
 """
 
 import os
@@ -10,21 +13,34 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import tables
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
-from _helpers import calculate_annuity
+from _helpers import calculate_annuity, weather_year_hours
 from add_extra_components import apply_renewable_interconnection_costs
 from cluster_network import clustering_for_n_clusters, generator_aggregation_strategies
 from constants import (
     GENERATOR_CAPEX_STRATEGIES,
+    REEDS_SOLAR_INVERTER_LOADING_RATIO,
     RENEWABLE_INTERCONNECTION_COL,
     RENEWABLE_INTERCONNECTION_SHARE_COL,
 )
-from reeds_vre import bus_weighted_mean, load_interconnection_costs
+from reeds_vre import (
+    _parse_utc,
+    available_weather_years,
+    bus_profiles,
+    bus_weighted_mean,
+    load_interconnection_costs,
+    read_time_axis,
+    solar_ac_transform,
+    utc_year_axis,
+)
 from regional_cost import (
+    check_profile_reinforcement,
     renewable_interconnection_capital_cost,
     renewable_interconnection_enabled,
+    resolve_interconnection_reinforcement,
 )
 
 REPO_COSTS = Path(__file__).resolve().parents[2] / "repo_data" / "costs"
@@ -32,6 +48,21 @@ REPO_COSTS = Path(__file__).resolve().parents[2] / "repo_data" / "costs"
 SOLAR = ["solar1", "solar2"]
 #: merges the fixture's two eastern buses, which share every regional attribute
 EAST_BUSMAP = pd.Series({"z1": "z1", "z2": "X", "z3": "X"})
+
+
+def _stamps(start: str, periods: int, offset: str = "+00:00") -> list[bytes]:
+    """ReEDS-style ISO stamps: local wall time of ``offset`` with the offset suffix."""
+    local = pd.date_range(start, periods=periods, freq="h")
+    return [f"{t:%Y-%m-%d %H:%M:%S}{offset}".encode() for t in local]
+
+
+def _write_cf_table(path: Path, year: int, gids, values: np.ndarray, stamps: list[bytes]) -> str:
+    """One weather-year block in the ReEDS CF layout; ``values`` are CFs (rows x sites)."""
+    with tables.open_file(path, "w") as h5:
+        h5.create_array("/", "columns", np.asarray(gids, dtype=np.int64))
+        h5.create_array("/", f"cf_profile_{year}", np.round(values * 1e4).astype(np.uint16))
+        h5.create_array("/", f"time_index_{year}", np.array(stamps, dtype="S25"))
+    return str(path)
 
 
 def _costs() -> pd.DataFrame:
@@ -53,6 +84,130 @@ def _costs() -> pd.DataFrame:
             "annualized_capex_fom": annuity * (r["overnight"] + r["gcc"] + r["cff"]) * 1e3 + r["fom"] * 1e3,
         }
     return pd.DataFrame(out).T
+
+
+# ---------------------------------------------------------------------------
+# Time axis
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.fast
+def test_utc_table_needs_no_shift():
+    stamps = _parse_utc(_stamps("2019-01-01", 8760))
+    labels, shift, keep = utc_year_axis(stamps, 2019, 8760)
+    assert shift == 0
+    assert keep.all()
+    assert labels[0] == pd.Timestamp("2019-01-01 00:00")
+    assert labels[-1] == pd.Timestamp("2019-12-31 23:00")
+    assert labels.tz is None
+
+
+@pytest.mark.fast
+def test_leap_year_8760_rows_shift_feb29_onto_march_1():
+    """ReEDS leap years hold Jan 1-Dec 30: Feb 29 takes the 1 March labels (DL-17, EER)."""
+    stamps = _parse_utc(_stamps("2012-01-01", 8760))
+    assert ((stamps.month == 2) & (stamps.day == 29)).sum() == 24
+    labels, shift, keep = utc_year_axis(stamps, 2012, 8760)
+    assert shift == 0 and keep.all() and len(labels) == 8760
+    assert not ((labels.month == 2) & (labels.day == 29)).any()
+    feb29_row = stamps.get_loc(pd.Timestamp("2012-02-29 00:00"))
+    assert labels[feb29_row] == pd.Timestamp("2012-03-01 00:00")
+    assert labels[-1] == pd.Timestamp("2012-12-31 23:00")
+
+
+@pytest.mark.fast
+def test_full_leap_year_drops_dec31_like_weather_year_hours():
+    """A full leap year is laid on by position, as _helpers.weather_year_hours does."""
+    stamps = _parse_utc(_stamps("2012-01-01", 8784))
+    labels, shift, keep = utc_year_axis(stamps, 2012, 8784)
+    assert shift == 0 and keep.sum() == 8760 and len(labels) == 8760
+    kept = stamps[keep]
+    assert kept[-1] == pd.Timestamp("2012-12-30 23:00")
+    assert labels[kept.get_loc(pd.Timestamp("2012-02-29 12:00"))] == pd.Timestamp("2012-03-01 12:00")
+    assert kept.equals(weather_year_hours(labels))
+
+
+@pytest.mark.fast
+def test_non_utc_offset_is_converted_and_rolled_like_eer():
+    """A CST-published block (UTC-6) starts at 06:00 UTC and is rolled +6 h, wrapping its tail."""
+    stamps = _parse_utc(_stamps("2019-01-01", 8760, offset="-06:00"))
+    assert stamps[0] == pd.Timestamp("2019-01-01 06:00")
+    labels, shift, _keep = utc_year_axis(stamps, 2019, 8760)
+    assert shift == 6
+    rows = np.arange(8760)
+    rolled = np.roll(rows, shift)
+    # UTC hour 6 holds the first published row; UTC hours 0-5 hold the wrapped tail
+    assert rolled[6] == 0
+    assert list(rolled[:6]) == list(range(8754, 8760))
+    assert labels[6] == pd.Timestamp("2019-01-01 06:00")
+
+
+@pytest.mark.fast
+def test_naive_stamps_are_rejected():
+    raw = [f"{t:%Y-%m-%d %H:%M:%S}".encode() for t in pd.date_range("2019-01-01", periods=3, freq="h")]
+    with pytest.raises(ValueError, match="no UTC offset"):
+        _parse_utc(raw)
+
+
+@pytest.mark.fast
+def test_gap_or_wrong_year_is_rejected():
+    stamps = _parse_utc(_stamps("2019-01-01", 8760))
+    with pytest.raises(ValueError, match="contiguous"):
+        utc_year_axis(stamps.delete(100).append(pd.DatetimeIndex(["2020-01-01"])), 2019, 8760)
+    with pytest.raises(ValueError, match="does not belong"):
+        utc_year_axis(stamps, 2018, 8760)
+
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.fast
+def test_bus_profiles_capacity_weighted_and_labelled(tmp_path):
+    year = 2019
+    rng = np.random.default_rng(1)
+    gids = [11, 12, 13, 14]
+    cf = rng.uniform(0, 0.8, size=(8760, 4)).round(4)
+    path = _write_cf_table(tmp_path / "cf.h5", year, gids, cf, _stamps(f"{year}-01-01", 8760))
+    sites = pd.DataFrame({"sc_point_gid": [13, 11, 12], "bus": ["b", "a", "a"], "capacity": [50.0, 100.0, 300.0]})
+
+    out = bus_profiles(path, year, sites, pd.Index(["a", "b"]))
+
+    assert out.index[0] == pd.Timestamp("2019-01-01") and len(out) == 8760
+    expected_a = (cf[:, 0] * 100 + cf[:, 1] * 300) / 400
+    np.testing.assert_allclose(out["a"].to_numpy(), expected_a, atol=1e-6)
+    np.testing.assert_allclose(out["b"].to_numpy(), cf[:, 2], atol=1e-6)
+    assert read_time_axis(path, year)[1] == 0
+    assert available_weather_years(path) == [year]
+
+
+@pytest.mark.fast
+def test_solar_ilr_is_applied_per_site_before_averaging(tmp_path):
+    """Clipping after averaging would overstate output; the transform acts on sites."""
+    year = 2019
+    cf = np.zeros((8760, 2))
+    cf[:, 0] = 0.8  # saturates at the inverter: 0.8 * 1.34 > 1
+    cf[:, 1] = 0.2
+    path = _write_cf_table(tmp_path / "cf.h5", year, [1, 2], cf, _stamps(f"{year}-01-01", 8760))
+    sites = pd.DataFrame({"sc_point_gid": [1, 2], "bus": ["a", "a"], "capacity": [1.0, 1.0]})
+
+    out = bus_profiles(path, year, sites, pd.Index(["a"]), transform=solar_ac_transform)
+
+    expected = (1.0 + 0.2 * REEDS_SOLAR_INVERTER_LOADING_RATIO) / 2
+    np.testing.assert_allclose(out["a"].to_numpy(), expected, atol=1e-6)
+
+
+@pytest.mark.fast
+def test_missing_weather_year_names_the_available_years(tmp_path):
+    path = _write_cf_table(tmp_path / "cf.h5", 2019, [1], np.zeros((8760, 1)), _stamps("2019-01-01", 8760))
+    with pytest.raises(ValueError, match=r"\[2019\]"):
+        read_time_axis(path, 2014)
+
+
+# ---------------------------------------------------------------------------
+# Interconnection cost
+# ---------------------------------------------------------------------------
 
 
 def _two_solar_sites(n, interconnection, p_nom=(100.0, 300.0)):
@@ -114,6 +269,197 @@ def test_shipped_interconnection_tables_convert_dollar_year(tech):
 
 
 @pytest.mark.fast
+@pytest.mark.parametrize(
+    ("tech", "kind", "extra"),
+    [
+        ("onwind", "land", []),
+        ("solar", "land", []),
+        ("offwind", "offshore", ["cost_export_usd_per_mw|radial"]),
+        ("offwind_floating", "offshore", ["cost_export_usd_per_mw|radial"]),
+    ],
+)
+def test_interconnection_cost_leaves_out_reinforcement_by_default(tmp_path, tech, kind, extra):
+    """Default is spur + POI (+ offshore export); reinforcement only on request, then equal to the ReEDS total."""
+    columns = {
+        "cost_spur_usd_per_mw": [10.0, 20.0],
+        "cost_poi_usd_per_mw": [1.0, 2.0],
+        "cost_reinforcement_usd_per_mw": [100.0, 200.0],
+        "cost_export_usd_per_mw|radial": [1000.0, 2000.0],
+        "cost_export_usd_per_mw|meshed": [5000.0, 5000.0],
+        "dist_spur_km": [3.0, 4.0],
+    }
+    path = tmp_path / f"interconnection_{kind}.h5"
+    with tables.open_file(path, "w") as h5:
+        group = h5.create_group("/", "data")
+        group._v_attrs["dollaryear"] = 2023
+        h5.create_array(group, "sc_point_gid", np.array([7, 9], dtype=np.int64))
+        for name, values in columns.items():
+            h5.create_array(group, name, np.array(values))
+
+    base = load_interconnection_costs(str(path), tech, dollar_year=2023)
+    full = load_interconnection_costs(str(path), tech, dollar_year=2023, include_reinforcement=True)
+
+    expected = np.array([11.0, 22.0]) + (np.array([1000.0, 2000.0]) if extra else 0.0)
+    assert list(base.index) == [7, 9]
+    assert base["interconnection_cost"].to_numpy() == pytest.approx(expected)
+    assert full["interconnection_cost"].to_numpy() == pytest.approx(expected + np.array([100.0, 200.0]))
+    assert base["dist_spur_km"].tolist() == [3.0, 4.0]
+
+
+class _Named(dict):
+    """Stand-in for snakemake's input/params objects: attribute access plus ``get``."""
+
+    __getattr__ = dict.__getitem__
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(("flag", "expected"), [(None, 11.0), (False, 11.0), (True, 111.0)])
+def test_rule_param_switches_reinforcement_in_load_reeds_sites(tmp_path, flag, expected):
+    """The rule's resolved ``interconnection_reinforcement`` param reaches the cost reader; absent means off."""
+    from build_renewable_profiles import load_reeds_sites
+
+    pd.DataFrame({"sc_point_gid": [7], "capacity": [5.0], "cf": [0.3]}).to_csv(tmp_path / "sc.csv", index=False)
+    pd.DataFrame({"sc_point_gid": [7], "latitude": [40.0], "longitude": [-110.0]}).to_csv(
+        tmp_path / "sitemap.csv",
+        index=False,
+    )
+    with tables.open_file(tmp_path / "interconnection_land.h5", "w") as h5:
+        group = h5.create_group("/", "data")
+        group._v_attrs["dollaryear"] = 2023
+        h5.create_array(group, "sc_point_gid", np.array([7], dtype=np.int64))
+        h5.create_array(group, "cost_spur_usd_per_mw", np.array([10.0]))
+        h5.create_array(group, "cost_poi_usd_per_mw", np.array([1.0]))
+        h5.create_array(group, "cost_reinforcement_usd_per_mw", np.array([100.0]))
+        h5.create_array(group, "dist_spur_km", np.array([3.0]))
+    inputs = _Named(
+        reeds_sc=str(tmp_path / "sc.csv"),
+        reeds_sitemap=str(tmp_path / "sitemap.csv"),
+        reeds_interconnection=str(tmp_path / "interconnection_land.h5"),
+    )
+    params = _Named(dollar_year=2023)
+    if flag is not None:
+        params["interconnection_reinforcement"] = flag
+
+    sites = load_reeds_sites("onwind", inputs, params, {})
+
+    assert sites["interconnection_cost"].tolist() == pytest.approx([expected])
+
+
+def _costs_cfg(enable=True, source="reeds_county", **interconnection) -> dict:
+    """A ``costs:`` config with the interconnection cost on or off; extra keys go into its block."""
+    return {
+        "regional": {
+            "capex_multipliers": {"source": source},
+            "renewable_interconnection_costs": {"enable": enable, **interconnection},
+        },
+    }
+
+
+SOURCES = ["reeds_county", "eia_state", "none"]
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("setting", "boundaries", "expected"),
+    [
+        ("auto", "county", False),
+        ("auto", "reeds_zone", True),
+        ("auto", "state", True),
+        (True, "county", True),
+        (False, "reeds_zone", False),
+        (False, "state", False),
+    ],
+)
+def test_reinforcement_setting_resolves_from_topological_boundaries(setting, boundaries, expected):
+    """``auto`` follows the boundaries; an explicit boolean overrides them; a missing key means ``auto``.
+
+    The multiplier source plays no part.
+    """
+    for source in SOURCES:
+        cfg = _costs_cfg(source=source, reinforcement_component=setting)
+        assert resolve_interconnection_reinforcement(cfg, boundaries) is expected
+        if setting == "auto":
+            assert resolve_interconnection_reinforcement(_costs_cfg(source=source), boundaries) is expected
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("setting", "boundaries", "match"),
+    [
+        ("yes", "county", "must be 'auto', true or false"),
+        (1, "county", "must be 'auto', true or false"),
+        (None, "county", "must be 'auto', true or false"),
+        ("auto", "balancing_area", "topological_boundaries"),
+    ],
+)
+def test_unknown_reinforcement_setting_or_boundaries_raise(setting, boundaries, match):
+    cfg = _costs_cfg(reinforcement_component=setting)
+    with pytest.raises(ValueError, match=match):
+        resolve_interconnection_reinforcement(cfg, boundaries)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("source", SOURCES)
+def test_reinforcement_without_the_interconnection_cost(source):
+    """Off resolves to False whatever the boundaries, so topology cannot rebuild profiles; explicit true is rejected."""
+    for setting in ("auto", False):
+        for boundaries in ("county", "reeds_zone", "state"):
+            cfg = _costs_cfg(enable=False, source=source, reinforcement_component=setting)
+            assert resolve_interconnection_reinforcement(cfg, boundaries) is False
+    assert resolve_interconnection_reinforcement(_costs_cfg(enable=False, source=source), "reeds_zone") is False
+    assert resolve_interconnection_reinforcement(None, "reeds_zone") is False
+    with pytest.raises(ValueError, match="reinforcement_component: true has no effect"):
+        resolve_interconnection_reinforcement(
+            _costs_cfg(enable=False, source=source, reinforcement_component=True),
+            "reeds_zone",
+        )
+    with pytest.raises(ValueError, match="must be 'auto', true or false"):
+        resolve_interconnection_reinforcement(
+            _costs_cfg(enable=False, source=source, reinforcement_component="yes"),
+            "reeds_zone",
+        )
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    ("attrs", "wanted", "stale"),
+    [
+        ({"network_reinforcement": 0}, False, None),
+        ({"network_reinforcement": 1}, True, None),
+        ({"network_reinforcement": np.int64(1)}, True, None),  # as read back from netCDF
+        ({}, True, None),  # built before the switch: the ReEDS total
+        ({"network_reinforcement": 1}, False, "includes network reinforcement, but this run leaves out"),
+        ({"network_reinforcement": 0}, True, "leaves out network reinforcement, but this run includes"),
+        ({}, False, "includes network reinforcement, but this run leaves out"),
+    ],
+)
+def test_stale_profile_reinforcement_is_refused(attrs, wanted, stale):
+    """A profile built with the other reinforcement setting raises and names the rule to rerun."""
+    if stale is None:
+        check_profile_reinforcement(attrs, wanted, "profile_onwind_s75.nc")
+        return
+    with pytest.raises(ValueError, match=stale) as err:
+        check_profile_reinforcement(attrs, wanted, "profile_onwind_s75.nc")
+    assert "profile_onwind_s75.nc" in str(err.value) and "build_renewable_profiles" in str(err.value)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("tech", ["onwind", "solar", "offwind", "offwind_floating"])
+def test_shipped_interconnection_components_add_up_to_reeds_total(tech):
+    """With reinforcement the summed components reproduce ReEDS's own total column."""
+    kind = "offshore" if tech.startswith("offwind") else "land"
+    path = REPO_COSTS / f"interconnection_{kind}.h5"
+    total_field = "cost_total_trans_usd_per_mw" + ("|radial" if kind == "offshore" else "")
+    with tables.open_file(path, "r") as h5:
+        total = h5.get_node(f"/data/{total_field}")[:].astype(float)
+        reinforcement = h5.get_node("/data/cost_reinforcement_usd_per_mw")[:].astype(float)
+    full = load_interconnection_costs(str(path), tech, dollar_year=2023, include_reinforcement=True)
+    base = load_interconnection_costs(str(path), tech, dollar_year=2023)
+    np.testing.assert_allclose(full["interconnection_cost"].to_numpy(), total, rtol=1e-5, atol=1.0)
+    np.testing.assert_allclose(base["interconnection_cost"].to_numpy(), total - reinforcement, rtol=1e-5, atol=1.0)
+
+
+@pytest.mark.fast
 def test_interconnection_replaces_atb_grid_connection_only():
     costs = _costs()
     annuity = calculate_annuity(30, costs.at["onwind", "wacc_real"])
@@ -150,10 +496,11 @@ def test_share_defaults_to_the_whole_capacity():
 
 
 @pytest.mark.fast
-def test_enable_switch_needs_both_keys():
-    assert renewable_interconnection_enabled({"enable": True, "renewable_interconnection": True})
-    assert not renewable_interconnection_enabled({"enable": False, "renewable_interconnection": True})
-    assert not renewable_interconnection_enabled({"enable": True})
+@pytest.mark.parametrize("source", SOURCES)
+def test_enable_switch_does_not_depend_on_the_multiplier_source(source):
+    assert renewable_interconnection_enabled(_costs_cfg(source=source))
+    assert not renewable_interconnection_enabled(_costs_cfg(enable=False, source=source))
+    assert not renewable_interconnection_enabled({"regional": {"capex_multipliers": {"source": source}}})
     assert not renewable_interconnection_enabled(None)
 
 

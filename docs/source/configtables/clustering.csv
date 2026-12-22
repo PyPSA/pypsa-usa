@@ -9,6 +9,7 @@ cluster_network:,,,"Settings for the final clustering stage at the ``{clusters}`
 -- consider_efficiency_classes,bool,"{true, false}","If true, bin generators of a carrier into low/medium/high efficiency classes before aggregation so that efficiency spread survives clustering."
 aggregation_strategies:,,,
 -- generators --> {key},str,"{'mean','max','min','capacity_weighted_average','any',etc}","Specify the method of aggregating generator attributes (e.g. ``build_year``, ``ramp_limit_up``, ``heat_rate``) when generators are combined during clustering."
+-- one_ports --> {component} --> {key},str,"{'mean','max','min','capacity_weighted_average','any',etc}","Methods for other one-port components (``Load``, ``StorageUnit``), keyed by component, e.g. ``one_ports: {StorageUnit: {build_year: max}}``. Merged storage units take the capacity-weighted mean ``build_year`` (rounded) and ``lifetime`` unless set here."
 temporal:,,,"Temporal aggregation — the primary temporal-resolution knob for solved networks. Equivalent to (and written by) the ``nH`` / ``nSEG`` tokens of the ``{opts}`` wildcard."
 -- resolution_elec,--,"int hours or ``false``","Resample electricity-only networks to every n hours; ``false`` keeps native hourly resolution."
 -- resolution_sector,--,"int hours or ``false``","Resample sector-coupled networks to every n hours; ``false`` keeps native hourly resolution."

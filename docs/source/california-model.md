@@ -4,8 +4,9 @@
 PyPSA-USA ships a maintained, runnable California-only configuration at
 `workflow/repo_data/config/config.california.yaml`. It is a sparse overlay on the layered base
 config and is run in place, with `--configfile repo_data/config/config.california.yaml`; it is
-*not* copied into `workflow/config/` by `init_pypsa_usa.sh`, which seeds only the three
-per-user files (`config.default.yaml`, `config.api.yaml`, `config.slurm.yaml`). This page is
+*not* copied into `workflow/config/` by `init_pypsa_usa.sh`, which seeds only the four
+per-user files (`config.default.yaml`, `config.api.yaml`, `config.slurm.yaml`,
+`config.sector.yaml`). This page is
 the reference for that configuration: what data goes into it, which weather years are
 available for each ingredient, and which simplifications the results carry.
 
@@ -111,7 +112,7 @@ Which renewable years are available depends on `renewable_scenarios`:
 
 | Source (first match wins) | Solar | Wind 100 m | Wind 125 m |
 | --- | --- | --- | --- |
-| Local (Oak) mirror, SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
+| Local mirror (`local_root`), SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
 | Zenodo records | 2012 | — | 2012 |
 
 A `(dataset, year)` combination no configured source declares fails at snakemake parse time

@@ -28,7 +28,7 @@ Historical records — true as of their date, may be out of date; verify against
 
 ## Running the workflow
 
-**All `snakemake` invocations run from `workflow/`** — `cd workflow/` first. `workflow/Snakefile` auto-loads the whole layered base out of the tracked templates: `repo_data/config/config.{slurm,common,plotting,api,sector,default}.yaml`, then the optional per-user overlays `config/config.api.yaml` and `config/config.slurm.yaml`, then whatever is passed via `--configfile`. Because `config.default.yaml` is a loaded layer, a scenario config is a sparse **overlay** — it only needs the keys it changes (nested mappings merge; lists and scalars are replaced wholesale).
+**All `snakemake` invocations run from `workflow/`** — `cd workflow/` first. `workflow/Snakefile` auto-loads the whole layered base out of the tracked templates: `repo_data/config/config.{slurm,common,plotting,api,sector,default}.yaml`, then the optional per-user overlays `config/config.{api,slurm,sector,site}.yaml`, then whatever is passed via `--configfile`. Because `config.default.yaml` is a loaded layer, a scenario config is a sparse **overlay** — it only needs the keys it changes (nested mappings merge; lists and scalars are replaced wholesale).
 
 ```bash
 cd workflow
@@ -44,6 +44,8 @@ Useful targets:
 
 HPC: `bash workflow/run_slurm.sh <snakemake args>` runs the scheduler (inside a Slurm job, not on a login node) and submits each rule through `workflow/slurm_submit.sh`, with `workflow/slurm_status.sh` reporting killed jobs. Site settings are the `SBATCH_ACCOUNT` / `SBATCH_PARTITION` / `SBATCH_MAIL_USER` env vars (the first two read by sbatch, mail passed on by `slurm_submit.sh`), never hard-coded in the scripts. Per-rule wall times: `walltime:` in `config.slurm.yaml`. How-to: "Running on HPC Cluster" in `docs/source/about-usage.md`. The CA weather-year campaign driver is `workflow/run_slurm_weather_years.sh`.
 
+On a Slurm cluster, read `docs/source/about-slurm.md` before running, submitting, sizing or debugging anything. In short: read the site's policy file (`PYPSAUSA_SITE_POLICY`) first; on a login node only edit, inspect, submit and check; `source workflow/slurm_env.sh` in every job script and interactive shell; write jobs from `workflow/job_template.sbatch` (or use `/hpc-submit` and `/hpc-status`); submit without asking only within the site profile's `PYPSAUSA_SUBMIT_*` ceiling. Every cluster-specific value lives in the gitignored site profile `workflow/config/site_env.sh` (example: `workflow/repo_data/site/site_env.example.sh`), never in the tracked scripts.
+
 ## Tests and lint
 
 - Unit tests live in `workflow/scripts/test/` (covers constraint/helper logic only — `test_land.py`, `test_policy.py`, `test_reserves.py`). They are not end-to-end pipeline tests.
@@ -54,6 +56,24 @@ HPC: `bash workflow/run_slurm.sh <snakemake args>` runs the scheduler (inside a 
 - `conftest.py` provides a `base_network` PyPSA fixture (3-bus network with wind/solar/gas) — extend it rather than building fresh networks per test.
 - Pre-commit hooks (snakefmt, ruff, ruff format, blackdoc, pyupgrade, pretty-format-yaml, add-trailing-comma, jupyter-notebook-cleanup) run on `git commit`. Hooks modify files on first run; re-stage and re-commit. **Do not bypass with `--no-verify`.**
 - `.github/workflows/main.yml` runs two jobs on every push/PR to `master`/`develop`/`v1-epic`: `fast-tests` (`pytest -m fast`, Tier A static checks) and `e2e-tests` (`pytest -m integration`, Tier B build under micromamba with cached `data/` and `cutouts/`). A scheduled Tuesday job (`upstream-regression`) re-runs the whole suite against upstream PyPSA/atlite/linopy master.
+
+## Pull requests: how to open one
+
+Follow the PR skill, `.claude/skills/pr/SKILL.md`; agents without skill support should read the file and follow its steps. It covers the base branch, checks, PR body, and issue linking. Only the user invoking `/pr` gives its standing permissions; otherwise get the user's approval before pushing, opening the PR, or posting comments.
+
+While making the change, follow `docs/source/ai-use.md`: one issue per PR, simple code, and docs updated in the same PR. Leave requesting a reviewer, approving, and merging to the user.
+
+## Pull requests: show what changed in the numbers
+
+When a PR changes values the pipeline produces (anything written under `resources/` or `results/`: heat rates, costs, capacities, demand, profiles, cluster counts, constraint bounds, solved results), post a PR comment with plots of the change. Tests show the code runs; the plots show reviewers how much the data moved. A PR that changes no produced value (refactor, docs, tests, logging) needs no plots: say "no change in produced values" in the PR body and how you checked.
+
+- **Compare the same inputs under both versions.** Run the changed step on the base (`origin/develop`) and on the PR head with real data, not test fixtures. Run the smallest step that shows the change (the changed function or rule), and go further downstream only as far as you can afford. Say where you stopped.
+- **Plot the change itself, with units.** Typical figures: before/after distribution of the changed quantity by carrier, technology or region; a before-vs-after scatter of the rows that changed; counts and MW (or MWh, $) affected. Two to four figures. Leave out a figure that shows nothing.
+- **Lead with numbers.** Open the comment with one or two sentences on the measured impact and a small table (rows changed out of the total, MW affected, largest change, weighted-mean change).
+- **Say how it was produced.** Inputs and their vintage, the config, the base and head commit shas, and what was not covered.
+- **Host the images on a fork, never in this repo.** `gh` cannot attach images. Push the PNGs to a `pr-figures` branch of your (or the user's) fork under `pr-<number>/`, and link them by commit sha: `https://raw.githubusercontent.com/<owner>/pypsa-usa/<sha>/pr-<number>/<file>.png`. Check that each link loads before posting.
+- **One comment per PR.** When the PR changes, edit that comment (`gh pr comment --edit-last`) instead of adding another.
+- If the comparison cannot be run (inputs missing, step too expensive), say so in the PR body with what is missing. Never plot synthetic data in its place.
 
 ## Architecture: the DAG and the resources/ layout
 
@@ -116,7 +136,7 @@ Defined in `workflow/Snakefile`:
 - `workflow/repo_data/config/` is canonical and is what the Snakefile loads. It is also the source for `docs/source/configtables/` documentation.
 - `repo_data/config/config.default.yaml` — the scenario base layer: every user-facing knob, with defaults. Auto-loaded, and also the file users copy as a starting scenario.
 - `repo_data/config/config.tutorial.yaml`, `config.test.yaml` — sparse overlays (only keys that differ from the base). `config.equivalence*.yaml` are deliberately self-contained because the Tier C harness replays them against the `master-benchmark` baseline, whose Snakefile does not load the base.
-- `workflow/config/` is untracked and holds only per-user files, seeded by `init_pypsa_usa.sh`: `config.default.yaml` (your scenario starting point), `config.api.yaml`, `config.slurm.yaml`. Do not add layered configs back into it.
+- `workflow/config/` is untracked and holds only per-user files, seeded by `init_pypsa_usa.sh`: `config.default.yaml` (your scenario starting point), `config.api.yaml`, `config.slurm.yaml`, `config.sector.yaml` (the last three are auto-loaded overlays). It may also hold two files that are not seeded: `config.site.yaml` (copy `repo_data/config/config.site.example.yaml`), an auto-loaded overlay for machine-specific paths such as `godeeep_cf_registry.local_root` (the `GODEEEP_LOCAL_ROOT` environment variable is read when that key is unset), and `site_env.sh`, the Slurm site profile you create. Tracked configs carry no site paths. Do not add other layered configs back into it.
 - `policy_constraints/` CSVs are read straight from `repo_data/config/policy_constraints/`.
 - The merged config is validated against `workflow/schemas/config.schema.yaml` at parse time (`snakemake.utils.validate`, `set_default=False`). The top level is open (snakemake/scenarios inject keys) but `electricity:`, `model_topology:`, `clustering:`, `solving:` etc. are closed, so a typo'd key fails loudly. Adding a config key means adding it to the schema.
 

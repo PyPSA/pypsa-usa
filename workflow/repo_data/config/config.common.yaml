@@ -52,7 +52,12 @@ renewable:
   # rules dereference it directly (retrieve.smk:231 gates rule retrieve_cutout
   # on `config["renewable"]["dataset"]`), so every config that sets
   # `enable.build_cutout: false` needs it defined here.
-  dataset: godeeep                         # atlite | godeeep
+  #   atlite  = ERA5 cutouts, any weather year with a cutout
+  #   godeeep = GODEEEP climate-model CFs (historical or future scenarios)
+  #   reeds   = NREL ReEDS supply-curve sites and hourly CFs, for exactly one
+  #             renewable_weather_years entry in 2007-2013 or 2016-2023; the
+  #             land-access variant follows renewable_land_access
+  dataset: godeeep                         # atlite | godeeep | reeds
 
   # How GODEEEP cells are weighted up to the s{simpl} cluster bus.
   #   capacity     = availability-weighted per substation, then p_nom_max-weighted
@@ -180,7 +185,7 @@ renewable_land_access: reference        # reference | limited | open (null allow
 apply_cec_basescreen: false             # overlay CEC Wind/Solar BaseScreen on onwind+solar (CA-only)
 apply_boem_osw: false                   # overlay BOEM offshore-wind planning areas on offwind + offwind_floating
 godeeep_wind_height: "_125m"            # raw GODEEEP wind-CF hub height; "_100m" | "_125m" — NO DEFAULT is applied if unset, the run fails loudly.
-                                        # "_125m" is the only height published on Zenodo; "_100m" REQUIRES the local (Oak) source below.
+                                        # "_125m" is the only height published on Zenodo; "_100m" REQUIRES the local mirror source below.
                                         # "_80m" is not a GODEEEP product — there is no data at that height.
 nrel_caps_reassign:                     # out-of-footprint caps recovery for footprint-scoped runs (caps are rolled up nationally)
   enable: false                         # when true, fold unmapped caps entries onto the nearest in-footprint bus (needs x/y in the caps file)
@@ -203,10 +208,12 @@ nrel_caps_reassign:                     # out-of-footprint caps recovery for foo
 # docs : GODEEEP_CF_REGISTRY
 godeeep_cf_registry:
   copy_local: false                     # false = the retrieve rule symlinks local hits (no duplication); true = copy into the run's data/
+  local_root: null                      # root of a local GODEEEP CF mirror; machine-specific, so set it in config/config.site.yaml. null = read the GODEEEP_LOCAL_ROOT environment variable; without that the local source is inactive
   sources:
-    # ---- 1. Local Oak mirror: full 1980-2022 historical archive, both hub heights.
+    # ---- 1. Local mirror: full 1980-2022 historical archive, both hub heights.
+    #         Its path is `local_root` (a source's own `root:` takes precedence).
+    #         Without either the source is skipped and Zenodo serves what it holds.
     - kind: local
-      root: /oak/stanford/groups/iazevedo/GoDEEEP_Capacity_Factors_compressed
       layout: "{scenario}/{tech_dir}/{filename}"   # placeholders: scenario, tech_dir (solar|wind_100m|wind_125m), technology, wind_height, year, filename, dataset_key
       datasets:
         solar_historical_compressed:

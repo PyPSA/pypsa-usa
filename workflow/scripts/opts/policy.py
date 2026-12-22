@@ -10,6 +10,7 @@ from opts._helpers import (
     get_last_snapshot,
     get_model_horizon,
     get_region_buses,
+    get_zero_emission_periods,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ def add_technology_capacity_target_constraints(n, config):
     model_horizon = get_model_horizon(n.model)
 
     for _, target in tct_data.iterrows():
+        # pandas 3 infers a str row when most columns are strings; "max"/"min" get numbers below
+        target = target.astype(object)
         planning_horizon = target.planning_horizon
         if planning_horizon != "all" and int(planning_horizon) > max(model_horizon):
             continue
@@ -294,6 +297,69 @@ def apply_forced_retirements(n, planning_horizon, config):
             n.generators.loc[retirement_gens, "committable"] = False
 
 
+def check_zero_emission_feasibility(
+    n: pypsa.Network,
+    planning_horizon: int,
+    config: dict,
+    snapshots: pd.Index | None = None,
+) -> None:
+    """Fail before the solve if a zero national CO2 cap meets a unit that must produce.
+
+    In a planning horizon whose national (``all``) CO2 limit is 0, the cap is
+    ``sum(p * em_pu) <= 0``. It is infeasible as soon as an emitting generator
+    active in the horizon carries capacity it cannot shed (non-extendable with
+    ``p_nom > 0``, or extendable with ``p_nom_min > 0``) and must produce
+    (``p_min_pu > 0``, series over static value) in a snapshot of the horizon
+    that is solved (``snapshots``, all of ``n.snapshots`` if None). A
+    committable unit is never flagged: it can stay off. Nothing is checked when
+    no generator is extendable (the cap is not added then), when none of the
+    horizon's snapshots is solved, when an active negative-emission generator
+    can produce (it can offset), or when the network has a ``co2`` carrier: the
+    cap then also counts the CO2 stores, which DAC and capture links can empty.
+    """
+    if planning_horizon not in get_zero_emission_periods(n, config):
+        return
+    if "co2" in n.carriers.index:
+        return
+
+    gens = n.generators
+    # the cap is only added when something can be built (solve_network.extra_functionality)
+    if not gens.p_nom_extendable.any():
+        return
+
+    sns = n.snapshots if snapshots is None else n.snapshots.intersection(snapshots, sort=False)
+    if isinstance(sns, pd.MultiIndex):
+        sns = sns[sns.get_level_values(0) == planning_horizon]
+    if sns.empty:
+        return
+
+    emissions = gens.carrier.map(n.carriers.co2_emissions).fillna(0)
+    active = n.get_active_assets("Generator", planning_horizon).reindex(gens.index, fill_value=False)
+    # series over static value, as the solve reads them
+    p_min_pu = n.get_switchable_as_dense("Generator", "p_min_pu").loc[sns]
+    p_max_pu = n.get_switchable_as_dense("Generator", "p_max_pu").loc[sns]
+
+    # a negative-emission generator that can produce can offset a must-run emitter under the cap
+    has_capacity = (gens.p_nom > 0) | (gens.p_nom_extendable.astype(bool) & (gens.p_nom_max > 0))
+    offsets = (emissions < 0) & active & has_capacity & (p_max_pu > 0).any()
+    if offsets.any():
+        return
+    capacity = gens.p_nom.where(~gens.p_nom_extendable, gens.p_nom_min)
+
+    must_produce = (p_min_pu > 0).any() & ~gens.committable.astype(bool)
+
+    offenders = gens.index[(emissions > 0) & active & (capacity > 0) & must_produce]
+    if offenders.empty:
+        return
+
+    shown = ", ".join(offenders[:20]) + (" ..." if len(offenders) > 20 else "")
+    raise ValueError(
+        f"The national CO2 limit of {planning_horizon} is 0, but {len(offenders)} active emitting "
+        f"generator(s) with {capacity[offenders].sum():.1f} MW must produce (p_min_pu > 0), "
+        f"so the solve is infeasible: {shown}. Check conventional.must_run and the forced retirements.",
+    )
+
+
 def _process_reeds_data(filepath, carriers, value_col):
     """Read a ReEDS RPS or CES file in long format (one row per year and state).
 
@@ -327,10 +393,16 @@ def _process_reeds_data(filepath, carriers, value_col):
 
 
 def _collapse_portfolio_standards(n: pypsa.Network, planning_horizons: list[int], *args):
-    """Collapse portfolio standards into a single row per region, planning horizon, and carrier."""
+    """Collapse portfolio standards into a single row per region, planning horizon, and carrier.
+
+    ``policy`` names the standard a row belongs to (``rps``, ``ces``); rows without
+    one (the ``portfolio_standards`` file) count as ``rps``.
+    """
     expected_columns = ["region", "planning_horizon", "carrier", "pct"]
-    dfs = [df[expected_columns] for df in args]
-    portfolio_standards = pd.concat(dfs)
+    dfs = [df[expected_columns].assign(policy=df["policy"] if "policy" in df else None) for df in args]
+    # a fresh index: the inputs' rows share labels, and add_RPS_constraints writes rows back by label
+    portfolio_standards = pd.concat(dfs, ignore_index=True)
+    portfolio_standards["policy"] = portfolio_standards["policy"].fillna("rps").astype(str)
 
     portfolio_standards = portfolio_standards[
         (portfolio_standards.pct > 0.0)
@@ -384,12 +456,12 @@ def add_RPS_constraints(n, config, snakemake=None):
         snakemake.input.rps_reeds,
         RPS_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="rps")
     ces_reeds = _process_reeds_data(
         snakemake.input.ces_reeds,
         CES_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="ces")
 
     # Concatenate all portfolio standards
     portfolio_standards = _collapse_portfolio_standards(
@@ -409,15 +481,17 @@ def add_RPS_constraints(n, config, snakemake=None):
         region_demand = (
             n.loads_t.p_set.loc[constraint_row.planning_horizon]
             .loc[:, n.loads.bus.isin(region_buses.index)]
-            .sum()
+            .sum(axis=1)
+            .mul(n.snapshot_weightings.generators.loc[constraint_row.planning_horizon])
             .sum()
         )
         region_rps_rhs = int(constraint_row.pct * region_demand)
         portfolio_standards.loc[constraint_row.name, "rps_rhs"] = region_rps_rhs
 
-    # Iterate through constraints and add RPS constraints to the model
-    for (rec_trading_zone, planning_horizon, policy_carriers), zone_constraints in portfolio_standards.groupby(
-        ["rec_trading_zone", "planning_horizon", "carrier"],
+    # Iterate through constraints and add RPS constraints to the model; a REC trading
+    # zone can hold several standards in one year (e.g. an RPS and a CES)
+    for (rec_trading_zone, planning_horizon, policy, policy_carriers), zone_constraints in portfolio_standards.groupby(
+        ["rec_trading_zone", "planning_horizon", "policy", "carrier"],
     ):
         if planning_horizon not in model_horizon:
             continue
@@ -441,16 +515,17 @@ def add_RPS_constraints(n, config, snakemake=None):
             name=region_gens_eligible.index,
         )
         renewable_gen = zone_constraints.rps_rhs.sum()
-        lhs = p_eligible.sum() - renewable_gen
+        weights = n.snapshot_weightings.generators.loc[planning_horizon]
+        lhs = (p_eligible * weights).sum() - renewable_gen
         rhs = 0
 
-        n.model.add_constraints(
-            lhs >= rhs,
-            name=f"GlobalConstraint-{rec_trading_zone}_{planning_horizon}_rps_limit",
-        )
+        name = f"GlobalConstraint-{rec_trading_zone}_{planning_horizon}_{policy}_limit"
+        if name in n.model.constraints:  # another carrier set of the same standard, e.g. a custom RPS
+            name = f"{name}_{sum(c.startswith(name) for c in n.model.constraints)}"
+        n.model.add_constraints(lhs >= rhs, name=name)
 
         logger.info(
-            f"Added RPS constraint '{rec_trading_zone}' for {planning_horizon} "
+            f"Added {policy} constraint '{rec_trading_zone}' for {planning_horizon} "
             f"requiring {renewable_gen / 1e6:.1f} TWh of {policy_carriers} generation ",
         )
 
@@ -460,6 +535,7 @@ def _get_state_generation(n, planning_horizon, state, carriers):
     state_buses = n.buses[(n.buses.reeds_state == state) & (n.buses.carrier == "AC")]
     state_gens = n.generators[n.generators.bus.isin(state_buses.index) & n.generators.carrier.isin(carriers)]
     state_links = n.links[n.links.bus1.isin(state_buses.index) & n.links.carrier.isin(carriers)]
+    weights = n.snapshot_weightings.generators.loc[planning_horizon]
 
     gens_demand = (
         n.model["Generator-p"]
@@ -467,10 +543,15 @@ def _get_state_generation(n, planning_horizon, state, carriers):
             period=planning_horizon,
             name=state_gens.index,
         )
+        .mul(weights)
         .sum()
     )
     links_demand = (
-        n.model["Link-p"].sel(period=planning_horizon, name=state_links.index).mul(state_links.efficiency).sum()
+        n.model["Link-p"]
+        .sel(period=planning_horizon, name=state_links.index)
+        .mul(state_links.efficiency)
+        .mul(weights)
+        .sum()
     )
 
     return gens_demand + links_demand
@@ -499,12 +580,12 @@ def add_RPS_constraints_sector(n, config, snakemake=None):
         snakemake.input.rps_reeds,
         RPS_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="rps")
     ces_reeds = _process_reeds_data(
         snakemake.input.ces_reeds,
         CES_CARRIERS,
         value_col="pct",
-    )
+    ).assign(policy="ces")
 
     # Concatenate all portfolio standards
     portfolio_standards = _collapse_portfolio_standards(

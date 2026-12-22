@@ -131,7 +131,7 @@ The default capacity-factor source (`renewable.dataset: godeeep`) is the [GODEEE
 - **Four future climate scenarios** — `rcp45hotter`, `rcp45cooler`, `rcp85hotter`, `rcp85cooler` — under the RCP4.5 and RCP8.5 emissions pathways, downscaled with two GCM ensemble members per pathway.
 - **Three planning horizons** (2030, 2040, 2050) per future scenario, drawn from contiguous 20-year (wind) or 40-year (solar) windows. Under a climate scenario the profile year is the `planning_horizons` wildcard, not `renewable_weather_years`.
 
-The raw GODEEEP files are large (~4.4 GB per `(tech, scenario, year)` triple). PyPSA-USA consumes a uint8-quantized + zlib-compressed variant (~350 MB for solar, ~800 MB for wind). Each compressed file is placed by `rule retrieve_godeeep_cf` from the sources declared in the `godeeep_cf_registry` config block — a local mirror (on Sherlock, the full 1980–2022 historical archive at both hub heights) and Zenodo records keyed by `(tech, scenario)`. Only part of the matrix is on Zenodo; see [`renewable: godeeep`](godeeep_cf) for exactly which `(dataset, year)` pairs each source holds.
+The raw GODEEEP files are large (~4.4 GB per `(tech, scenario, year)` triple). PyPSA-USA consumes a uint8-quantized + zlib-compressed variant (~350 MB for solar, ~800 MB for wind). Each compressed file is placed by `rule retrieve_godeeep_cf` from the sources declared in the `godeeep_cf_registry` config block — a local mirror of the full 1980–2022 historical archive at both hub heights, active once its root is set as `godeeep_cf_registry: local_root:` in `workflow/config/config.site.yaml`, and Zenodo records keyed by `(tech, scenario)`. Only part of the matrix is on Zenodo; see [`renewable: godeeep`](godeeep_cf) for exactly which `(dataset, year)` pairs each source holds.
 
 GODEEEP capacity factors are re-aggregated to PyPSA-USA bus polygons using a runtime weighting step:
 
@@ -140,6 +140,25 @@ GODEEEP capacity factors are re-aggregated to PyPSA-USA bus polygons using a run
 3. **Per-bus rollup** of `weight`, `p_nom_max`, `potential`, `average_distance`, and (for offshore) `underwater_fraction` from NREL supply-curve site locations within each bus polygon.
 
 The availability rasters and per-bus capacity rollups are published as a separate Zenodo record ([10.5281/zenodo.20316475](https://doi.org/10.5281/zenodo.20316475)) and downloaded on first run.
+
+(godeeep_leap_years)=
+##### Leap weather years
+
+Each raw GODEEEP file holds 8,760 hourly steps of the real calendar. Solar files are
+hour-ending, so a leap-year file runs from Jan 1 01:00 to Dec 31 00:00; wind files are
+hour-beginning and a leap-year file runs from Jan 1 00:00 to Dec 30 23:00. Either way it holds
+all 24 hours of Feb 29 and none of Dec 31 in the model's hour-beginning convention.
+`fix_godeeep_time` (`workflow/scripts/nrel_exclusion/aggregate_godeeep_weighted.py`) shifts
+hour-ending labels back one hour and puts every year on the 365-day calendar the model snapshots
+use.
+
+It does this **by position**, the rule every weather-driven input follows
+(`_helpers.weather_year_hours`; see {ref}`the SERVM calendar caveats <servm-demand>` in the
+demand docs): hour *i* of the model year reads hour *i* of the weather year. Weather-year Feb 29
+takes the 1 March label, every later hour moves one day later, and the Dec 31 label holds
+weather-year Dec 30. Non-leap weather years keep every hour on its own date. Tests:
+`workflow/scripts/test/test_godeeep_leap_alignment.py` (the two 8,760-step file layouts) and
+`workflow/scripts/test/test_leap_weather_year.py` (the same rule across every input).
 
 (godeeep_weather_years)=
 ##### Historical weather-year availability
@@ -150,7 +169,7 @@ which registry **source** holds the compressed per-cell file:
 
 | Source (first match wins) | Solar | Wind 100 m | Wind 125 m |
 | --- | --- | --- | --- |
-| Local (Oak) mirror, SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
+| Local mirror (`local_root`), SHA256-verified | **1980-2022** | **1980-2022** | **1980-2022** |
 | Zenodo records | 2012 | — | 2012 |
 
 A `(dataset, year)` combination no configured source declares fails at snakemake parse time with
@@ -184,6 +203,21 @@ profile per technology to `resources/profiles/{interconnect}/profile_{technology
 
 - **PHS**: Uses data from the [NREL Closed-Loop PHS dataset](https://www2.nrel.gov/gis/psh-supply-curves).
 - **EGS**: Availability data is sourced from [FGEM](https://fgem.readthedocs.io/en/latest/), with further details to be provided in a forthcoming paper.
+
+### Hydropower
+Existing capacity, locations and build years come from [EIA-860](https://www.eia.gov/electricity/data/eia860/)
+(via PUDL), (prime mover `HY`), as the thermal fleet does. The units on a
+`{simpl}` bus form one `hydro` generator with their summed capacity and their
+capacity-weighted build year. Hydro has no lifetime in the cost data, so it does not retire.
+Pumped storage units (prime mover `PS`) are attached separately, as `PHS` storage units.
+
+The hourly availability (`p_max_pu`) comes from the 2016 [Breakthrough Energy hydro profiles](https://zenodo.org/records/4538590).
+Each EIA unit takes the profile of the nearest Breakthrough site (the Breakthrough
+plants on one substation) divided by the site's capacity and capped at 1, and the bus takes
+the capacity-weighted mean. Breakthrough lists pumped storage plants as hydro, with a generic
+profile, so sites closer to an EIA pumped storage plant than to any conventional hydro plant
+are not used. The 2016 profile is used for every weather year, laid on the model calendar as
+the other weather-year inputs are.
 
 
 ## Data

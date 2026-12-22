@@ -15,9 +15,15 @@
 | `config.sector.yaml` | sector-coupling defaults |
 | `config.default.yaml` | the scenario base — every user-facing knob, with defaults |
 
-Two optional per-user overlays follow (`config/config.api.yaml`,
-`config/config.slurm.yaml`, seeded by `init_pypsa_usa.sh`), and whatever you
-pass with `--configfile` is merged last.
+Three optional per-user overlays follow (`config/config.api.yaml`,
+`config/config.slurm.yaml`, `config/config.sector.yaml`, seeded by `init_pypsa_usa.sh`), then
+`config/config.site.yaml` if it exists, and whatever you pass with `--configfile` is merged last.
+
+`config/config.site.yaml` holds paths that belong to one machine, not to a scenario, such as
+the root of a local GODEEEP capacity-factor mirror (`godeeep_cf_registry: local_root:`, see
+[below](godeeep_cf)). It is not seeded; copy
+`workflow/repo_data/config/config.site.example.yaml`. Like everything under `workflow/config/`,
+it is gitignored, so the tracked configs carry no site paths.
 
 Because `config.default.yaml` is itself a loaded layer, **your scenario config is
 an overlay, not a fork**: it only needs the keys it actually changes. Nested
@@ -90,8 +96,8 @@ Planning horizons determines which year(s) of future demand forecast to use for 
 ## `model_topology`
 
 The `model_topology` section selects the transmission backbone and the spatial zones the final
-network is aggregated to. `transmission_network` chooses between the ReEDS zonal backbone and the
-TAMU synthetic nodal network; `topological_boundaries` sets the zone type used after clustering
+network is aggregated to. `transmission_network` chooses between the ReEDS zonal backbone, the
+TAMU synthetic nodal network and a nodal network built from the HIFLD transmission lines; `topological_boundaries` sets the zone type used after clustering
 (county, REeDS zone, state, or balancing area). Use `include` to subset the modeled footprint to
 specific zones, states, or balancing authorities (mixed zone types are not supported), and
 `aggregate` to pre-aggregate buses into larger regions. `interface_transmission_limits` switches
@@ -164,7 +170,9 @@ Specifies the temporal range to build an energy system model for as arguments to
 Sets the weather year(s) the renewable capacity-factor time series are built for. With
 `renewable.dataset: atlite` any year with a matching cutout works; with `godeeep` this key is only
 used when `renewable_scenarios` is `historical` — for future climate scenarios the year is taken
-from `planning_horizons` instead. The optional commented `renewable_weather_years_by_horizon`
+from `planning_horizons` instead. With `reeds` it must hold exactly one year in 2007-2013 or
+2016-2023, the years ReEDS publishes (see [`renewable: reeds`](reeds_cf)); the workflow stops at
+parse time otherwise. The optional commented `renewable_weather_years_by_horizon`
 mapping assigns a different weather year to each planning horizon in multi-horizon atlite runs.
 
 ```{eval-rst}
@@ -335,7 +343,7 @@ forthcoming publication.
 (godeeep_cf)=
 ### `renewable: godeeep`
 
-PyPSA-USA supports two sources for renewable capacity-factor time series, selected via `renewable.dataset` in `config.common.yaml`:
+PyPSA-USA supports three sources for renewable capacity-factor time series, selected via `renewable.dataset` in `config.common.yaml` (the third, `reeds`, is described in [`renewable: reeds`](reeds_cf)):
 
 - `atlite` — runtime computation of capacity factors from ERA5 cutouts, weighted by Copernicus / CORINE land-use exclusions (the legacy default; see [Renewable Capacity Factors](renewable_cfs) under Model Data).
 - `godeeep` — pre-computed regional climate-model capacity factors from the [GODEEEP](https://www.pnnl.gov/projects/godeeep) (Grid Operations, Decarbonization, Environmental and Energy Equity Platform) dataset, weighted at runtime by NREL reV land-access exclusions.
@@ -361,13 +369,36 @@ copy instead) and verified against the mirror's `SHA256SUMS` manifest before use
 
 #### Which data is available
 
-Dataset keys are `{tech}{wind_height}_{scenario}_compressed`. On Sherlock all of the following is
-reachable out of the box, because the shipped config declares the group's Oak mirror
-(`/oak/stanford/groups/iazevedo/GoDEEEP_Capacity_Factors_compressed`, group `oak_iazevedo`) as the
-first source. Off Sherlock, edit `godeeep_cf_registry` to remove or repoint the `local` source —
-only the Zenodo subset is then reachable.
+Dataset keys are `{tech}{wind_height}_{scenario}_compressed`. The shipped registry lists a
+`local` mirror first and Zenodo second. The local source has no path in the tracked config: it
+takes `godeeep_cf_registry: local_root:`, which you set in `workflow/config/config.site.yaml`
+(see [How configuration is layered](config)):
 
-| Dataset key | `godeeep_wind_height` | Oak mirror | Zenodo |
+```yaml
+godeeep_cf_registry:
+  local_root: /path/to/GoDEEEP_Capacity_Factors_compressed
+```
+
+A leading `~` is expanded, and a relative path is resolved against the directory snakemake runs
+in (`workflow/`). When `local_root` is unset, the `GODEEEP_LOCAL_ROOT` environment variable is
+read instead, which serves checkouts that have no site file (a fresh clone, a git worktree):
+
+```console
+export GODEEEP_LOCAL_ROOT=/path/to/GoDEEEP_Capacity_Factors_compressed
+```
+
+With neither set the local source is inactive: requests fall through to Zenodo, and a year only
+the mirror holds fails at parse time with a message saying to set `local_root`. A `local` source
+that sets its own `root:` uses it and ignores both.
+
+A year that both sources declare (historical 2012) is then taken from Zenodo, with a warning,
+because the Zenodo file is not guaranteed to match the mirror's: the 2012 files are not
+byte-identical. The resolved source is a parameter of `retrieve_godeeep_cf`, so snakemake
+retrieves the file again once you set the root. Under `--rerun-triggers mtime` (the default of
+`run_slurm_weather_years.sh`) parameters are ignored: delete
+`workflow/data/godeeep/<scenario>/<file>` to switch source.
+
+| Dataset key | `godeeep_wind_height` | Local mirror | Zenodo |
 |---|---|---|---|
 | `solar_historical_compressed` | — | 1980–2022 | 2012 only ([20127513](https://doi.org/10.5281/zenodo.20127513)) |
 | `wind_100m_historical_compressed` | `"_100m"` | 1980–2022 | not published |
@@ -383,14 +414,14 @@ only the Zenodo subset is then reachable.
 
 Notable gaps:
 
-- **Full historical coverage (1980–2022) requires the Oak mirror.** From Zenodo the historical
+- **Full historical coverage (1980–2022) requires the local mirror.** From Zenodo the historical
   scenario is a single year, 2012.
-- **100 m hub-height wind exists only on the Oak mirror.** Zenodo publishes 125 m only.
+- **100 m hub-height wind exists only on the local mirror.** Zenodo publishes 125 m only.
 - **`rcp45hotter` is solar-only.** The corresponding 125 m wind record was never registered, so the
   registry declares it with an empty year list; requesting it fails with `available years: (none)`
   rather than silently downloading nothing.
 
-The Oak mirror also holds an 80 m wind archive (1980–2022, sha256-verified alongside the rest), but
+The full GODEEEP archive also has an 80 m wind set (1980–2022, sha256-verified alongside the rest), but
 it is not yet wired into `godeeep_cf_registry` and the workflow accepts only `"_100m"` and
 `"_125m"` for `godeeep_wind_height`. (`"_80m"` was the silent default behind
 [#803](https://github.com/PyPSA/pypsa-usa/issues/803) and is now rejected.)
@@ -415,7 +446,7 @@ A complete godeeep configuration requires four config blocks beyond the standard
 
 2. **Scenario and year selection**. The GODEEEP dataset has a historical scenario and four future
    climate scenarios (`rcp45hotter`, `rcp45cooler`, `rcp85hotter`, `rcp85cooler`) at planning
-   horizons 2030 / 2040 / 2050. Historical years run 1980–2022 via the Oak mirror; from Zenodo only
+   horizons 2030 / 2040 / 2050. Historical years run 1980–2022 via the local mirror; from Zenodo only
    2012 is available. Any `(scenario, year)` outside the table above fails at parse time.
 
    ```yaml
@@ -429,7 +460,7 @@ A complete godeeep configuration requires four config blocks beyond the standard
    run:
 
    ```yaml
-   godeeep_wind_height: "_125m"   # "_100m" (Oak mirror only) | "_125m" (Oak mirror + Zenodo)
+   godeeep_wind_height: "_125m"   # "_100m" (local mirror only) | "_125m" (local mirror + Zenodo)
    ```
 
 3. **Snapshots** — the temporal slice within the chosen year. For godeeep this controls how much of the 8760-hour GODEEEP CF is sampled:
@@ -458,6 +489,32 @@ A complete godeeep configuration requires four config blocks beyond the standard
 ```
 
 The `_cec` and `_boem` variants overlay additional regulatory screens on top of the base NREL availability raster: California Energy Commission Wind/Solar BaseScreen for onshore solar/wind in CA, and BOEM offshore wind planning areas for offshore. Outside their applicable region the variant equals the base.
+
+(reeds_cf)=
+### `renewable: reeds`
+
+`renewable.dataset: reeds` builds the onshore wind, offshore wind (fixed and floating) and utility PV
+profiles from the NREL ReEDS supply curves and hourly capacity factors (Zenodo records 18827074,
+18826700 and 18826680, fetched by `rule retrieve_reeds_vre_file`):
+
+- **Sites and capacity** — every ReEDS supply-curve site is placed in the `s{simpl}` bus region that
+  contains it; `p_nom_max` is the sum of the site capacities and the bus profile their
+  capacity-weighted mean. The supply-curve and CF variant follows `renewable_land_access`
+  (`reference` | `limited` | `open`). Fixed-bottom and floating offshore wind share ReEDS's offshore
+  curve and are split at the `max_depth` / `min_depth` of `renewable: offwind` /
+  `offwind_floating` (60 m) using GEBCO.
+- **Weather years** — only one year, from 2007-2013 or 2016-2023 (the years ReEDS publishes, the same
+  rule as EER demand). The profile is reused for every planning horizon.
+- **Time zone** — ReEDS time stamps carry explicit UTC offsets and are converted to the model's naive
+  UTC snapshots; the published tables are UTC (solar output peaks at solar noon in UTC), so no
+  hours move. A table at another offset would be rolled onto the UTC hours of the year, as the EER
+  demand reader rolls its CST data. Leap weather years hold 8760 hours (1 January to 30 December):
+  their Feb 29 hours take the 1 March labels, as for GODEEEP and EER demand.
+- **Solar** — ReEDS UPV profiles are per MW DC; each site's profile is multiplied by the inverter
+  loading ratio 1.34 and clipped at 1, giving the per MW AC basis of the capacity and the ATB costs.
+
+The land screens of `renewable: onwind/solar/offwind` (`corine`, `natura`, `cec`, `boem_screen`,
+depth and shore distances) do not apply; ReEDS's supply curves carry their own reV exclusions.
 
 (offshore_shape_cf)=
 ## `offshore_shape`
@@ -490,8 +547,7 @@ created along the offshore shapes.
 (conventional_cf)=
 ## `conventional`
 
-Unit commitment, must-run, fuel price and capacity derate options for conventional generators.
-The ambient derate is described under [Capacity Derates](#capacity_derates).
+Options for conventional (thermal) generators: unit commitment, must-run minimum loading, time-varying fuel prices and the ambient-temperature derate. The first three apply to existing units and are off by default; the ambient derate is on by default, applies to new units too, and is described under [Capacity Derates](#capacity_derates).
 
 ```{eval-rst}
 .. literalinclude:: ../../workflow/repo_data/config/config.default.yaml

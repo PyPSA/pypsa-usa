@@ -102,18 +102,20 @@ for each zone {math}`Z`, horizon {math}`y` and carrier group {math}`C`, let
     &\ \hspace{1cm} d_{r,t} = \text{Exogenous load in state } r \text{ at snapshot } t \\
     &\ \hspace{1cm} \gamma_{r,y} = \text{Required generation share for state } r \text{ in horizon } y \\
     &\ s.t. \\
-    &\ \hspace{1cm} \sum_{g \in G_{Z',C}} \sum_{t \in T_y} p_{g,t} \;\geq\; \sum_{r \in Z'} \gamma_{r,y} \sum_{t \in T_y} d_{r,t}
+    &\ \hspace{1cm} \sum_{g \in G_{Z',C}} \sum_{t \in T_y} w_t \, p_{g,t} \;\geq\; \sum_{r \in Z'} \gamma_{r,y} \sum_{t \in T_y} w_t \, d_{r,t}
 \end{align*}
 
-Neither side carries snapshot weightings, so the constraint is a share of energy only
-under uniform weightings. A zone/horizon/carrier group with no eligible generator is skipped
-with a warning. In electricity-only studies the right-hand side is computed from the
-exogenous load time series. In sector-coupled studies final electricity demand is
+Both sides carry the snapshot weighting {math}`w_t` (`snapshot_weightings.generators`), so
+the constraint is a share of energy (MWh) at any temporal resolution, including the
+unequal segment lengths of `nSEG`. A zone/horizon/carrier group with no eligible generator
+is skipped with a warning. In electricity-only studies the right-hand side is computed
+from the exogenous load time series. In sector-coupled studies final electricity demand is
 endogenous, so the requirement is instead applied against power-sector supply, pooled over
 the zone: eligible generation (generators plus links feeding AC buses, weighted by their
 static efficiency) must exceed {math}`\sum_{r \in Z'} \gamma_{r,y}` times the supply from
 carriers listed under `conventional_carriers`, `renewable_carriers` and
-`extendable_carriers: Generator` in each state (`add_RPS_constraints_sector`).
+`extendable_carriers: Generator` in each state (`add_RPS_constraints_sector`), with both
+sides weighted by {math}`w_t` in the same way.
 
 Data sources and coverage are described on the {ref}`policies page <data-policies>`.
 
@@ -147,6 +149,11 @@ them. The stores start every horizon empty, so their level at its end is the CO2
 that horizon alone. In sector-coupled studies the `REM` token instead dispatches
 sector-specific CO2 constraints that allow different end-use sectors to decarbonize at
 different rates; see {ref}`sector emission targets <data-sector-coupling>`.
+
+A horizon whose `all` limit is 0 is infeasible if an emitting generator active in it has
+capacity it cannot shed and must produce (`p_min_pu > 0` in a solved snapshot and not
+committable), unless an active negative-emission generator that can produce offsets it. The
+solve checks this before each such horizon and stops with the offending generators listed.
 
 (energy-reserve-margin-erm)=
 ## Energy reserve margin (ERM)
@@ -299,6 +306,11 @@ zero rather than a negative one.
 With the `{clusters}` suffixes `m`/`a`/`c`, non-aggregated carriers keep their
 pre-clustering bus as `land_region`, so land limits are enforced at `{simpl}` resolution
 even when the transmission network is coarser.
+
+EGS rows have one land region per site and resource quality tier, `"<land_region> EGS Q<q>"`,
+with one investment period or several: each tier is its own row of the supply curve with its
+own potential, so tiers at one site are not capped together, and the vintages of a tier added
+for each investment period together cannot build more than it.
 
 ## Bidirectional link coupling
 

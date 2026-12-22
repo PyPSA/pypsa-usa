@@ -29,7 +29,7 @@ import pypsa
 
 logger = logging.getLogger(__name__)
 
-NET_KW = dict(geomap=False, bus_colors="firebrick")
+NET_KW = dict(geomap=False, bus_color="firebrick")
 
 # Used only if the rule does not hand in electricity:conventional_carriers.
 FALLBACK_CONVENTIONAL_CARRIERS = [
@@ -66,9 +66,9 @@ def _plot_network_panel(ax, n, shapes, title, extent=None):
         shapes.plot(ax=ax, facecolor="#f0f0f0", edgecolor="white", linewidth=0.6)
     n.plot(
         ax=ax,
-        bus_sizes=0.004,
-        line_widths=n.lines.s_nom / n.lines.s_nom.max() * 2.2 if len(n.lines) else 0,
-        link_widths=0.88,
+        bus_size=0.004,
+        line_width=n.lines.s_nom / n.lines.s_nom.max() * 2.2 if len(n.lines) else 0,
+        link_width=0.88,
         **NET_KW,
     )
     n_branches = len(n.lines) + len(n.links)

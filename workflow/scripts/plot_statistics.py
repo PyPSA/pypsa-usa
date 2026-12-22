@@ -30,6 +30,8 @@ Emission charts for:
 
 import logging
 import math
+import re
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +44,7 @@ import seaborn as sns
 from _helpers import configure_logging
 from add_electricity import sanitize_carriers
 from plot_network_maps import get_color_palette
+from pypsa.descriptors import nominal_attrs
 from summary import (
     get_demand_timeseries,
     get_energy_timeseries,
@@ -90,7 +93,7 @@ def stacked_bar_horizons(
     carriers,
 ):
     carriers = carriers.set_index("nice_name")
-    colors_ = carriers["color"]
+    colors_ = carriers["color"].fillna("#999999")  # a carrier missing from tech_colors must not crash the plot
     carriers_legend = carriers  # to track which carriers have non-zero values
     # Create subplots
     planning_horizons = stats[next(iter(stats.keys()))].columns
@@ -141,7 +144,7 @@ def stacked_bar_horizons(
 
     # Create legend handles and labels from the carriers DataFrame
     carriers_legend = carriers_legend[carriers_legend["value"] > 0.01]
-    colors_ = carriers_legend["color"]
+    colors_ = carriers_legend["color"].fillna("#999999")
     legend_handles = [plt.Rectangle((0, 0), 1, 1, color=colors_[tech]) for tech in carriers_legend.index]
     # fig.legend(handles=legend_handles, labels=carriers.index.tolist(), loc='lower center', bbox_to_anchor=(0.5, -0.4), ncol=4, title='Technologies')
     ax.legend(
@@ -165,17 +168,15 @@ def stacked_bar_horizons(
 def _original_p_nom(gens: pd.DataFrame) -> pd.Series:
     """Return the original installed capacity for a set of existing generators.
 
-    In myopic mode, prepare_brownfield overwrites p_nom with p_nom_opt after each
-    period solve, permanently zeroing out economically retired units. Generators
-    processed by split_retirement_gens carry their original capacity in p_nom_max
-    (set once, never touched by prepare_brownfield), identifiable by 'existing' in
-    their name. All other existing generators are non-extendable so p_nom is stable.
+    In myopic mode, ``solve_network.freeze_prior_periods`` overwrites ``p_nom``
+    with ``p_nom_opt`` after each period solve and sets ``p_nom_max = p_nom`` on
+    the retirable ``existing`` rows, so neither holds the original capacity at
+    the end. ``solve_network`` stashes the pre-solve ``p_nom`` in
+    ``p_nom_initial``; it is used when present, otherwise ``p_nom``.
     """
-    existing_suffix = gens.index.str.contains("existing", case=False)
-    p_nom = gens["p_nom"].copy()
-    if existing_suffix.any():
-        p_nom.loc[existing_suffix] = gens.loc[existing_suffix, "p_nom_max"]
-    return p_nom
+    if "p_nom_initial" in gens:
+        return gens["p_nom_initial"].copy()
+    return gens["p_nom"].copy()
 
 
 def _capacity_existing_at_start(n: pypsa.Network) -> tuple[pd.Series, pd.Series]:
@@ -275,7 +276,8 @@ def plot_global_constraint_shadow_prices(
     **wildcards,
 ) -> None:
     """Plots shadow prices on global constraints."""
-    shadow_prices = n.global_constraints.mu.round(3).reset_index()
+    # PyPSA >= 1.0 names every component index "name"; keep the GlobalConstraint label
+    shadow_prices = n.global_constraints.mu.round(3).rename_axis("GlobalConstraint").reset_index()
 
     # plot data
     fig, ax = plt.subplots(figsize=(10, 10))
@@ -296,6 +298,19 @@ def plot_global_constraint_shadow_prices(
     plt.close()
 
 
+def get_bus_regions(n: pypsa.Network) -> pd.Series:
+    """
+    Region of each bus for the regional charts.
+
+    The NERC region where the buses carry one; networks built with
+    ``topological_boundaries: state`` do not, and are grouped by state.
+    """
+    for col in ("nerc_reg", "reeds_state", "country"):
+        if col in n.buses.columns:
+            return n.buses[col]
+    raise KeyError("The buses carry no nerc_reg, reeds_state or country column to group the regional charts by.")
+
+
 def get_currently_installed_capacity(n: pypsa.Network) -> pd.DataFrame:
     """Returns a DataFrame with capacity existing at start of first period (by region/carrier)."""
     first_period = (
@@ -303,7 +318,7 @@ def get_currently_installed_capacity(n: pypsa.Network) -> pd.DataFrame:
         if hasattr(n, "investment_periods") and n.investment_periods is not None and len(n.investment_periods)
         else None
     )
-    n.generators["nerc_reg"] = n.generators.bus.map(n.buses.nerc_reg)
+    n.generators["nerc_reg"] = n.generators.bus.map(get_bus_regions(n))
     if first_period is not None:
         gen_mask = n.generators["build_year"].isna() | (n.generators["build_year"] < first_period)
         gens = n.generators.loc[gen_mask]
@@ -313,7 +328,7 @@ def get_currently_installed_capacity(n: pypsa.Network) -> pd.DataFrame:
             _original_p_nom(n.generators).groupby([n.generators["nerc_reg"], n.generators["carrier"]]).sum().round(0)
         )
     existing_capacity = existing_capacity.to_frame(name="Existing")
-    n.storage_units["nerc_reg"] = n.storage_units.bus.map(n.buses.nerc_reg)
+    n.storage_units["nerc_reg"] = n.storage_units.bus.map(get_bus_regions(n))
     if first_period is not None and hasattr(n.storage_units, "build_year") and "build_year" in n.storage_units.columns:
         su_mask = n.storage_units["build_year"].isna() | (n.storage_units["build_year"] < first_period)
         storage_units = n.storage_units.loc[su_mask].groupby(["nerc_reg", "carrier"]).p_nom.sum().round(0)
@@ -356,9 +371,9 @@ def get_statistics(n, column_name):
 
     # Add nerc_region data
     gens = df.loc["Generator"].index.get_level_values(0)
-    gens_reg = gens.map(n.generators.bus.map(n.buses.nerc_reg)).to_series()
+    gens_reg = gens.map(n.generators.bus.map(get_bus_regions(n))).to_series()
     su = df.loc["StorageUnit"].index.get_level_values(0)
-    su_reg = su.map(n.storage_units.bus.map(n.buses.nerc_reg)).to_series()
+    su_reg = su.map(n.storage_units.bus.map(get_bus_regions(n))).to_series()
     nerc_reg = pd.concat([gens_reg, su_reg])
 
     df = df.set_index(nerc_reg, append=True)
@@ -480,7 +495,7 @@ def plot_regional_emissions_bar(
     save: str,
 ) -> None:
     """PLOT OF CO2 EMISSIONS BY NERC REGION AND INVESTMENT PERIOD."""
-    regional_emisssions_ts = get_node_emissions_timeseries(n).T.groupby(n.buses.nerc_reg).sum().T / 1e6
+    regional_emisssions_ts = get_node_emissions_timeseries(n).T.groupby(get_bus_regions(n)).sum().T / 1e6
     regional_emissions = (
         regional_emisssions_ts.groupby(regional_emisssions_ts.index.get_level_values(0)).sum().round(3).T
     )
@@ -567,6 +582,22 @@ def plot_emissions_bar(
 #### Temporal Plots ####
 
 
+def single_signed_columns(energy_mix: pd.DataFrame) -> pd.DataFrame:
+    """
+    Clip each column to one sign, as a stacked area chart requires.
+
+    Storage charging and exports are drawn below zero and every other carrier
+    above. A barrier solution without crossover leaves dispatch slightly on the
+    wrong side of zero (e.g. -1e-3 MW of solar), which pandas refuses to stack.
+    """
+    negative = [c for c in energy_mix.columns if c.endswith("_charger") or c == "exports"]
+    positive = [c for c in energy_mix.columns if c not in negative]
+    energy_mix = energy_mix.copy()
+    energy_mix[negative] = energy_mix[negative].clip(upper=0)
+    energy_mix[positive] = energy_mix[positive].clip(lower=0)
+    return energy_mix
+
+
 def plot_production_area(
     n: pypsa.Network,
     carriers_2_plot: list[str],
@@ -602,6 +633,7 @@ def plot_production_area(
 
     carriers_2_plot = list(set(carriers_2_plot))
     energy_mix = energy_mix[[x for x in carriers_2_plot if x in energy_mix]]
+    energy_mix = single_signed_columns(energy_mix)
     energy_mix = energy_mix.rename(columns=n.carriers.nice_name)
 
     color_palette = get_color_palette(n)
@@ -652,90 +684,87 @@ def plot_production_area(
         plt.close()
 
 
+def plot_area_per_period(
+    n: pypsa.Network,
+    data: pd.DataFrame,
+    title: str,
+    ylabel: str,
+    save: str,
+) -> None:
+    """
+    Stacked area chart of a snapshot-indexed table, one panel per investment period.
+
+    A single axis would string the periods together on one (period, timestep)
+    axis; each period is its own modelled year and gets its own panel.
+    """
+    color_palette = get_color_palette(n)
+    periods = n.investment_periods
+    fig, axs = plt.subplots(figsize=(14, 4 * len(periods)), nrows=len(periods), squeeze=False)
+
+    for ax, period in zip(axs[:, 0], periods):
+        period_data = data.loc[period]
+        if not period_data.empty and len(period_data.columns) > 0:
+            period_data.plot.area(
+                ax=ax,
+                alpha=0.7,
+                legend="reverse",
+                color=color_palette,
+            )
+            ax.legend(bbox_to_anchor=(1, 1), loc="upper left")
+        ax.set_title(title if len(periods) == 1 else f"{title} ({period})")
+        ax.set_ylabel(ylabel)
+
+    fig.tight_layout()
+    fig.savefig(save)
+    plt.close(fig)
+
+
+def cumulative_per_period(data: pd.DataFrame) -> pd.DataFrame:
+    """Running total over the snapshots of each investment period, restarting at every period."""
+    return data.groupby(level="period").cumsum()
+
+
 def plot_hourly_emissions(n: pypsa.Network, save: str, **wildcards) -> None:
     """Plots snapshot emissions by technology."""
-    # get data
     emissions = get_tech_emissions_timeseries(n).mul(1e-6)  # T -> MT
     zeros = emissions.columns[(np.abs(emissions) < 1e-7).all()]
     emissions = emissions.drop(columns=zeros)
 
-    # plot
-    color_palette = get_color_palette(n)
-
-    fig, ax = plt.subplots(figsize=(14, 4))
-    if not emissions.empty:
-        emissions.plot.area(
-            ax=ax,
-            alpha=0.7,
-            legend="reverse",
-            color=color_palette,
-        )
-
-    ax.legend(bbox_to_anchor=(1, 1), loc="upper left")
-    ax.set_title(create_title("Technology Emissions", **wildcards))
-    ax.set_ylabel("Emissions [MT]")
-    fig.tight_layout()
-
-    fig.savefig(save)
-    plt.close()
+    plot_area_per_period(
+        n,
+        emissions,
+        create_title("Technology Emissions", **wildcards),
+        "Emissions [MT]",
+        save,
+    )
 
 
 def plot_accumulated_emissions_tech(n: pypsa.Network, save: str, **wildcards) -> None:
     """Creates area plot of accumulated emissions by technology."""
-    # get data
-
-    emissions = get_tech_emissions_timeseries(n).cumsum().mul(1e-6)  # T -> MT
+    emissions = cumulative_per_period(get_tech_emissions_timeseries(n)).mul(1e-6)  # T -> MT
     zeros = emissions.columns[(np.abs(emissions) < 1e-7).all()]
     emissions = emissions.drop(columns=zeros)
 
-    # plot
-
-    color_palette = get_color_palette(n)
-
-    fig, ax = plt.subplots(figsize=(14, 4))
-    if not emissions.empty:
-        emissions.plot.area(
-            ax=ax,
-            alpha=0.7,
-            legend="reverse",
-            color=color_palette,
-        )
-
-    ax.legend(bbox_to_anchor=(1, 1), loc="upper left")
-    ax.set_title(create_title("Technology Accumulated Emissions", **wildcards))
-    ax.set_ylabel("Emissions [MT]")
-    fig.tight_layout()
-
-    fig.savefig(save)
-    plt.close()
+    plot_area_per_period(
+        n,
+        emissions,
+        create_title("Technology Accumulated Emissions", **wildcards),
+        "Emissions [MT]",
+        save,
+    )
 
 
 def plot_accumulated_emissions(n: pypsa.Network, save: str, **wildcards) -> None:
     """Plots accumulated emissions."""
-    # get data
+    emissions = get_tech_emissions_timeseries(n).mul(1e-6).sum(axis=1).to_frame("co2")  # T -> MT
 
-    emissions = get_tech_emissions_timeseries(n).mul(1e-6).sum(axis=1)  # T -> MT
-    emissions = emissions.cumsum().to_frame("co2")
-
-    # plot
-
-    color_palette = get_color_palette(n)
-
-    fig, ax = plt.subplots(figsize=(14, 4))
-
-    emissions.plot.area(
-        ax=ax,
-        alpha=0.7,
-        legend="reverse",
-        color=color_palette,
+    plot_area_per_period(
+        n,
+        cumulative_per_period(emissions),
+        create_title("Accumulated Emissions", **wildcards),
+        "Emissions [MT]",
+        save,
     )
-
-    ax.legend(bbox_to_anchor=(1, 1), loc="upper left")
-    ax.set_title(create_title("Accumulated Emissions", **wildcards))
-    ax.set_ylabel("Emissions [MT]")
-    fig.tight_layout()
-    fig.savefig(save)
-    plt.close()
 
 
 def plot_capacity_factor_heatmap(n: pypsa.Network, save: str, **wildcards) -> None:
@@ -1324,15 +1353,19 @@ def compute_corrected_curtailment(n, groupby=None):
         curt_sum = curt.multiply(weights, axis=0).sum()
 
         if groupby is None:
-            carrier = n.generators.loc[active_gens, "carrier"].rename("carrier")
-            grouped = curt_sum.groupby(carrier).sum()
+            # nice names, as n.statistics() indexes its rows
+            carrier = pypsa.statistics.groupers["carrier"](n, "Generator", nice_names=True)
+            grouped = curt_sum.groupby(carrier.loc[active_gens].rename("carrier")).sum()
             idx = pd.MultiIndex.from_tuples(
                 [("Generator", c) for c in grouped.index],
                 names=["component", "carrier"],
             )
             period_results[period] = grouped.set_axis(idx)
         else:
-            grouping_result = groupby(n, "Generator", nice_names=True)
+            # a str/list groupby is a key spec, not a callable: resolve it the
+            # way n.statistics does (PyPSA >= 1.0 groupers registry)
+            grouper = groupby if callable(groupby) else pypsa.statistics.groupers[groupby]
+            grouping_result = grouper(n, "Generator", nice_names=True)
             if isinstance(grouping_result, list):
                 grouping = [g.loc[active_gens] if hasattr(g, "loc") else g for g in grouping_result]
             else:
@@ -1346,6 +1379,81 @@ def compute_corrected_curtailment(n, groupby=None):
             period_results[period] = grouped.set_axis(idx)
 
     return pd.DataFrame(period_results)
+
+
+PERIOD_CAPACITY_COLUMN = re.compile(r"^(p|s|e)_nom_opt_(\d{4})$")
+
+
+def per_period_capacity_columns(n: pypsa.Network) -> dict[int, dict[str, str]]:
+    """Period -> {component: column} of the ``<attr>_opt_<year>`` columns written by ``solve_network``.
+
+    A column counts only on a component whose nominal attribute it names.
+    """
+    columns: dict[int, dict[str, str]] = {}
+    for component, attr in nominal_attrs.items():
+        for column in n.components[component].static.columns:
+            match = PERIOD_CAPACITY_COLUMN.match(column)
+            if match and f"{match.group(1)}_nom" == attr:
+                columns.setdefault(int(match.group(2)), {})[component] = column
+    return dict(sorted(columns.items()))
+
+
+@contextmanager
+def with_period_capacity(n: pypsa.Network, columns: dict[str, str]):
+    """Put each component's period column in ``<attr>_opt`` for the duration of the block.
+
+    A NaN in the period column (a row not active in the period) keeps the final
+    value; ``n.statistics`` and ``compute_corrected_curtailment`` count only the
+    rows active in each period, so it does not enter that period's figures.
+    ``<attr>_opt`` is restored on exit.
+    """
+    saved = {}
+    try:
+        for component, column in columns.items():
+            static = n.components[component].static
+            attr = f"{nominal_attrs[component]}_opt"
+            saved[component] = static[attr].copy()
+            static[attr] = static[column].fillna(static[attr])
+        yield n
+    finally:
+        for component, values in saved.items():
+            n.components[component].static[f"{nominal_attrs[component]}_opt"] = values
+
+
+def apply_per_period_capacity(
+    n: pypsa.Network,
+    stats: pd.DataFrame,
+    groupby=None,
+    decimals: int = 2,
+) -> pd.DataFrame:
+    """Recompute the capacity-based statistics of each period from that period's solved capacity.
+
+    Optimal Capacity, Capital Expenditure, Capacity Factor and Curtailment of the
+    ``(name, period)`` columns of ``stats`` are overwritten; returns a copy.
+    """
+    stats = stats.copy()
+    kwargs = {} if groupby is None else {"groupby": groupby}
+    for period, columns in per_period_capacity_columns(n).items():
+        with with_period_capacity(n, columns):
+            fresh = {
+                # drop_zero=False: a period without capacity reports 0, not NaN
+                "Optimal Capacity": n.statistics.optimal_capacity(drop_zero=False, **kwargs),
+                "Capital Expenditure": n.statistics.capex(drop_zero=False, **kwargs),
+                "Capacity Factor": n.statistics.capacity_factor(drop_zero=False, **kwargs),
+            }
+            curtailment = compute_corrected_curtailment(n, groupby=groupby)
+
+        for name, values in fresh.items():
+            key = (name, period)
+            if key in stats.columns and period in values.columns:
+                common = values.index.intersection(stats.index)
+                stats.loc[common, key] = values.loc[common, period].round(decimals)
+
+        key = ("Curtailment", period)
+        if key in stats.columns and period in curtailment.columns:
+            common = curtailment.index.intersection(stats.index)
+            stats.loc[common, key] = curtailment.loc[common, period].round(decimals)
+    return stats
 
 
 if __name__ == "__main__":
@@ -1399,36 +1507,17 @@ if __name__ == "__main__":
             gen_idx_disagg = corrected_curt_disagg.index.intersection(stats_disagg["Curtailment"].index)
             stats_disagg.loc[gen_idx_disagg, "Curtailment"] = corrected_curt_disagg.loc[gen_idx_disagg]
 
-        # In myopic mode, solve_network saves a _period_{year}.nc for each planning horizon
-        # immediately after each solve (before prepare_brownfield or apply_forced_retirements
-        # modifies p_nom). Load these to replace Installed Capacity and Optimal Capacity with
-        # correct per-period values. Falls back to single-network stats if no period files exist.
-        network_path = Path(snakemake.input.network)
-        period_files = sorted(network_path.parent.glob(f"{network_path.stem}_period_*.nc"))
-        if period_files and isinstance(stats_summary.columns, pd.MultiIndex):
-
-            def _has_col(df, name):
-                return name in df.columns.get_level_values(0)
-
-            for pf in period_files:
-                period = int(pf.stem.split("_period_")[-1])
-                np_ = pypsa.Network(str(pf))
-                sanitize_carriers(np_, snakemake.config)
-                period_stats = np_.statistics().round(2)
-                period_stats_disagg = np_.statistics(
-                    groupby=["name", "bus", "carrier"],
-                ).round(3)
-                # Use tuple key to select a single-period Series from the MultiIndex columns.
-                # Selecting by string returns a sub-DataFrame across all periods, which cannot
-                # be assigned to one column.
-                for col in ("Installed Capacity", "Optimal Capacity"):
-                    key = (col, period)
-                    if _has_col(stats_summary, col) and key in period_stats.columns:
-                        new_vals = period_stats[key].reindex(stats_summary.index)
-                        stats_summary.loc[:, key] = new_vals.fillna(stats_summary[key])
-                    if _has_col(stats_disagg, col) and key in period_stats_disagg.columns:
-                        new_vals_d = period_stats_disagg[key].reindex(stats_disagg.index)
-                        stats_disagg.loc[:, key] = new_vals_d.fillna(stats_disagg[key])
+        # Under myopic foresight later solves overwrite p_nom_opt (economic and forced
+        # retirement), so the capacity-based statistics of each period are recomputed
+        # from the p_nom_opt_<year> columns that solve_network records after each solve.
+        if per_period_capacity_columns(n) and isinstance(stats_summary.columns, pd.MultiIndex):
+            stats_summary = apply_per_period_capacity(n, stats_summary)
+            stats_disagg = apply_per_period_capacity(
+                n,
+                stats_disagg,
+                groupby=["name", "bus", "carrier"],
+                decimals=3,
+            )
 
         stats_disagg.to_csv(snakemake.output.statistics_dissaggregated)
         stats_summary.to_csv(snakemake.output.statistics_summary)

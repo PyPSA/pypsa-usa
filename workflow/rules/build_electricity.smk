@@ -2,7 +2,12 @@
 
 from itertools import chain
 
-from constants import REEDS_VRE_CARRIERS
+from constants import (
+    RENEWABLE_DATASETS,
+    REEDS_LAND_ACCESS,
+    REEDS_VRE_CARRIERS,
+    REEDS_VRE_WEATHER_YEARS,
+)
 
 # rules/common.smk materializes godeeep_cf_registry.py into the source-cache
 # dir it puts on sys.path, so the CF registry is importable at parse time —
@@ -13,6 +18,11 @@ from godeeep_cf_registry import (
     resolve_scenario,
     resolve_weather_year,
     validate_godeeep_cf_config,
+)
+from regional_cost import (
+    regional_cost_config,
+    renewable_interconnection_enabled,
+    resolve_interconnection_reinforcement,
 )
 
 
@@ -47,6 +57,76 @@ rule build_shapes:
         "../scripts/build_shapes.py"
 
 
+HIFLD_GRID = NETWORKS + "hifld_base_grid/"
+
+
+def base_grid_file(name):
+    """Path of one base-grid table in Breakthrough Energy's CSV schema.
+
+    ``model_topology.transmission_network: hifld`` swaps the BE/TAMU synthetic
+    grid for one rebuilt from the real HIFLD transmission layer
+    (``build_hifld_grid``); ``reeds`` and ``tamu`` both start from the BE grid
+    as shipped. ``offshore_poi`` only exists on the HIFLD side -- the BE path
+    finds its points of interconnection from BE's own offshore substations.
+    """
+    if config["model_topology"]["transmission_network"] == "hifld":
+        return HIFLD_GRID + f"{name}.csv"
+    if name == "offshore_poi":
+        return []
+    return DATA + f"breakthrough_network/base_grid/{name}.csv"
+
+
+if config["model_topology"]["transmission_network"] == "hifld" and "EGS" in (
+    config["electricity"]["extendable_carriers"].get("Generator") or []
+):
+    # The NREL EGS supply curves (data/EGS/) are keyed by BE substation id and
+    # aggregate_egs maps them through busmap_s, which on the HIFLD grid holds
+    # HIFLD substation ids only -- every EGS site would silently drop out.
+    raise ValueError(
+        "EGS is keyed by Breakthrough Energy substation ids and is not supported "
+        "with model_topology.transmission_network: hifld. Remove EGS from "
+        "electricity.extendable_carriers.Generator or use reeds/tamu.",
+    )
+
+
+# The BE/TAMU corridors are synthetic ("a fictitious configuration", in its
+# authors' words). This rebuilds the base grid from the real HIFLD transmission
+# layer, borrowing only BE's per-voltage-class typical electrical parameters,
+# and writes it in BE's schema so build_base_network reads it unchanged. It is
+# built once nationally (interconnection labelling needs the whole graph), hence
+# the usa shapes; build_base_network filters it by {interconnect}.
+rule build_hifld_grid:
+    input:
+        hifld_lines=DATA + "hifld/transmission_lines.geojson",
+        county_population=DATA + "population/DECENNIALDHC2020.P1-Data.csv",
+        county_shapes=GEOSPATIAL + "usa/county_shapes.geojson",
+        state_shapes=GEOSPATIAL + "usa/state_boundaries.geojson",
+        be_bus=DATA + "breakthrough_network/base_grid/bus.csv",
+        be_branch=DATA + "breakthrough_network/base_grid/branch.csv",
+        be_bus2sub=DATA + "breakthrough_network/base_grid/bus2sub.csv",
+        be_sub=DATA + "breakthrough_network/base_grid/sub.csv",
+        be_dcline=DATA + "breakthrough_network/base_grid/dcline.csv",
+        be_plant=DATA + "breakthrough_network/base_grid/plant.csv",
+    output:
+        bus=HIFLD_GRID + "bus.csv",
+        branch=HIFLD_GRID + "branch.csv",
+        bus2sub=HIFLD_GRID + "bus2sub.csv",
+        sub=HIFLD_GRID + "sub.csv",
+        dcline=HIFLD_GRID + "dcline.csv",
+        plant=HIFLD_GRID + "plant.csv",
+        poi=HIFLD_GRID + "offshore_poi.csv",
+    log:
+        LOGS + "build_hifld_grid.log",
+    benchmark:
+        BENCHMARKS + "build_hifld_grid"
+    threads: 1
+    resources:
+        mem_mb=16000,
+        walltime=config_provider("walltime", "build_hifld_grid", default="01:00:00"),
+    script:
+        "../scripts/build_hifld_grid.py"
+
+
 def bus_allocation_data(wildcards):
     """2020 census county populations, only when bus_allocation=population."""
     method = config["electricity"]["demand"].get("bus_allocation", "population")
@@ -66,13 +146,15 @@ rule build_base_network:
             "model_topology", "topological_boundaries"
         ),
         length_factor=config["lines"]["length_factor"],
+        transmission_network=config_provider("model_topology", "transmission_network"),
     input:
         unpack(bus_allocation_data),
-        buses=DATA + "breakthrough_network/base_grid/bus.csv",
-        lines=DATA + "breakthrough_network/base_grid/branch.csv",
-        links=DATA + "breakthrough_network/base_grid/dcline.csv",
-        bus2sub=DATA + "breakthrough_network/base_grid/bus2sub.csv",
-        sub=DATA + "breakthrough_network/base_grid/sub.csv",
+        buses=base_grid_file("bus"),
+        lines=base_grid_file("branch"),
+        links=base_grid_file("dcline"),
+        bus2sub=base_grid_file("bus2sub"),
+        sub=base_grid_file("sub"),
+        offshore_poi=base_grid_file("offshore_poi"),
         onshore_shapes=GEOSPATIAL + "{interconnect}/onshore_shapes.geojson",
         offshore_shapes=GEOSPATIAL + "{interconnect}/offshore_shapes.geojson",
         state_shapes=GEOSPATIAL + "{interconnect}/state_boundaries.geojson",
@@ -190,27 +272,84 @@ if config["enable"].get("build_cutout", False):
 # of hundreds of DAG nodes later. A non-godeeep config is a no-op.
 validate_godeeep_cf_config(config)
 
+RENEWABLE_DATASET = config["renewable"]["dataset"]
+if RENEWABLE_DATASET not in RENEWABLE_DATASETS:
+    raise ValueError(
+        f"renewable.dataset must be one of {RENEWABLE_DATASETS}; received {RENEWABLE_DATASET!r}."
+    )
+
+
+def validate_reeds_vre_config(config):
+    """Fail at parse time when renewable.dataset: reeds cannot serve the weather years.
+
+    ReEDS publishes CF blocks for REEDS_VRE_WEATHER_YEARS only, and the profile is
+    built for one weather year and reused across planning horizons.
+
+    Also resolves the interconnection reinforcement setting once, which rejects an
+    unknown value and an explicit ``true`` while the interconnection cost is off.
+    """
+    resolve_interconnection_reinforcement(
+        config["costs"],
+        config["model_topology"]["topological_boundaries"],
+    )
+    if config["renewable"]["dataset"] != "reeds":
+        return
+    years = config.get("renewable_weather_years") or []
+    if len(years) != 1 or int(years[0]) not in REEDS_VRE_WEATHER_YEARS:
+        raise ValueError(
+            "renewable.dataset: reeds needs renewable_weather_years to hold exactly one year from "
+            f"{list(REEDS_VRE_WEATHER_YEARS)}; received {list(years)}."
+        )
+    access = config.get("renewable_land_access") or "reference"
+    if access not in REEDS_LAND_ACCESS:
+        raise ValueError(
+            f"renewable_land_access must be one of {REEDS_LAND_ACCESS} for renewable.dataset: reeds; "
+            f"received {access!r}."
+        )
+
+
+validate_reeds_vre_config(config)
+
 
 def reeds_interconnection_enabled():
     """Whether wind/solar take the ReEDS per-site interconnection cost."""
-    cfg = config["costs"].get("regional_multipliers") or {}
-    return bool(
-        cfg.get("enable", False) and cfg.get("renewable_interconnection", False)
+    return renewable_interconnection_enabled(config["costs"])
+
+
+def reg_cap_cost_diff_input():
+    """ReEDS county overnight-capex multiplier table, when ``capex_multipliers.source`` uses it."""
+    if regional_cost_config(config["costs"]).capex_source != "reeds_county":
+        return []
+    return "repo_data/costs/reg_cap_cost_diff_default.csv"
+
+
+def interconnection_reinforcement(w):
+    """Resolved ``reinforcement_component`` (auto | true | false) as a bool.
+
+    A param of ``build_renewable_profiles`` and ``add_electricity``: a change of
+    ``topological_boundaries`` that flips it reruns them, one that does not leaves
+    them alone. False while the interconnection cost is off.
+    """
+    return resolve_interconnection_reinforcement(
+        config_provider("costs")(w),
+        config_provider("model_topology", "topological_boundaries")(w),
     )
 
 
 def reeds_vre_input(kind):
-    """Input function for one ReEDS supply-curve file (``kind``: sc | sitemap) of the
-    technology wildcard, needed while the ReEDS interconnection cost is on.
+    """Input function for one ReEDS VRE file of the technology wildcard.
+
+    The CF table is needed only for renewable.dataset: reeds; the supply curve and
+    site map also whenever the ReEDS interconnection cost is on.
     """
 
     def _inner(w):
-        if (
-            w.technology not in REEDS_VRE_CARRIERS
-            or not reeds_interconnection_enabled()
-        ):
+        if w.technology not in REEDS_VRE_CARRIERS:
             return []
-        return reeds_vre_path(w.technology, kind)
+        needed = RENEWABLE_DATASET == "reeds" or (
+            kind != "cf" and reeds_interconnection_enabled()
+        )
+        return reeds_vre_path(w.technology, kind) if needed else []
 
     return _inner
 
@@ -265,7 +404,8 @@ def nrel_exclusion_artifact(kind):
 
     def _inner(w):
         access = config.get("renewable_land_access")
-        if not access:
+        # reeds reads its own supply curves; the NREL artifacts feed godeeep/atlite
+        if not access or RENEWABLE_DATASET == "reeds":
             return []
         cec = (
             "_cec"
@@ -295,8 +435,20 @@ rule build_renewable_profiles:
         ),
         renewable_scenarios=config_provider("renewable_scenarios"),
         mapping_cache_dir=PROFILES + "{interconnect}/nrel_mapping_cache",
+        transmission_network=config_provider("model_topology", "transmission_network"),
         dollar_year=config_provider("costs", "dollar_year"),
+        interconnection_reinforcement=interconnection_reinforcement,
     input:
+        # NREL caps are keyed by BE substation; on the HIFLD grid each entry
+        # moves to the substation region holding it (build_renewable_profiles)
+        **(
+            {
+                "be_sub": DATA + "breakthrough_network/base_grid/sub.csv",
+                "grid_regions": GEOSPATIAL + "{interconnect}/regions_onshore.geojson",
+            }
+            if config["model_topology"]["transmission_network"] == "hifld"
+            else {}
+        ),
         corine=ancient(
             DATA
             + "copernicus/PROBAV_LC100_global_v3.0.1_2019-nrt_Discrete-Classification-map_USA_EPSG-4326.tif"
@@ -311,14 +463,17 @@ rule build_renewable_profiles:
                 if config["renewable"][w.technology].get("max_depth")
                 or (
                     w.technology.startswith("offwind")
-                    and reeds_interconnection_enabled()
+                    and (
+                        RENEWABLE_DATASET == "reeds" or reeds_interconnection_enabled()
+                    )
                 )
                 else []
             )
         ),
-        # the ReEDS wind/solar interconnection cost
+        # renewable.dataset: reeds, and the ReEDS wind/solar interconnection cost
         reeds_sc=reeds_vre_input("sc"),
         reeds_sitemap=reeds_vre_input("sitemap"),
+        reeds_cf=reeds_vre_input("cf"),
         reeds_interconnection=reeds_interconnection_input,
         country_shapes=GEOSPATIAL + "{interconnect}/country_shapes.geojson",
         offshore_shapes=GEOSPATIAL + "{interconnect}/offshore_shapes.geojson",
@@ -377,15 +532,22 @@ rule build_renewable_profiles:
             else BENCHMARKS
             + "{interconnect}/build_renewable_profiles_{technology}_s{simpl}"
         )
-    threads: ATLITE_NPROCESSES
+    # reeds reads the CF table in row blocks on one thread (no dask cluster)
+    threads: 1 if RENEWABLE_DATASET == "reeds" else ATLITE_NPROCESSES
     resources:
         # godeeep does no atlite excluder work: it streams the compressed CF in
         # 500-hour chunks and aggregates onto bus polygons, whose peak footprint
         # is set by the chunk and the cell->bus mapping, not by input.size.
+        # reeds holds one 2048-row block of the CF table (~200 MB for onshore
+        # wind) plus the (8760 x bus) profile, whatever the multi-GB file size.
         mem_mb=lambda wildcards, input, attempt: (
             32000 * attempt
             if config["renewable"]["dataset"] == "godeeep"
-            else (ATLITE_NPROCESSES * input.size // 2000000) * 2.5
+            else (
+                16000 * attempt
+                if config["renewable"]["dataset"] == "reeds"
+                else (ATLITE_NPROCESSES * input.size // 2000000) * 2.5
+            )
         ),
         walltime=config_provider(
             "walltime", "build_renewable_profiles", default="02:30:00"
@@ -471,10 +633,7 @@ def demand_raw_data(wildcards):
     elif profile == "servm":
         return servm_demand_files()
     elif profile == "ferc":
-        return [
-            DATA + "pudl/out_ferc714__hourly_estimated_state_demand.parquet",
-            DATA + "pudl/censusdp1tract.sqlite",
-        ]
+        return [DATA + "pudl/out_ferc714__hourly_estimated_state_demand.parquet"]
     elif profile == "eulp":
         return [
             DEMAND + f"eulp/{eulp_sector}/{state}.csv"
@@ -550,6 +709,17 @@ def demand_scaling_data(wildcards):
         return ""
 
 
+def ba_demand_input(path):
+    """Extra input of the eia profile, which maps base-bus balancing areas to clusters."""
+
+    def get_path(wildcards):
+        if config["electricity"]["demand"]["profile"] == "eia":
+            return path.format(**wildcards)
+        return []
+
+    return get_path
+
+
 rule build_electrical_demand:
     wildcard_constraints:
         end_use="power",  # added for consistency in build_demand.py
@@ -566,6 +736,9 @@ rule build_electrical_demand:
         pudl_path=config_provider("pudl_path"),
     input:
         network=NETWORKS + "{interconnect}/elec_s{simpl}.nc",
+        base_network=ba_demand_input(NETWORKS + "{interconnect}/elec_base_network.nc"),
+        busmap_b=ba_demand_input(BUSMAPS + "{interconnect}/busmap_b.csv"),
+        busmap_s=ba_demand_input(BUSMAPS + "{interconnect}/busmap_s{simpl}.csv"),
         demand_files=demand_raw_data,
         dissagregate_files=demand_disaggregate_data,
         demand_scaling_file=demand_scaling_data,
@@ -783,6 +956,17 @@ def demand_to_add(wildcards):
         return chain(service_demands, industrial_demands, road_demand, non_road_demand)
 
 
+def add_demand_mem_mb(wildcards, input, attempt):
+    """
+    Memory of add_demand in MB.
+
+    The demand files are read one at a time and the network ends up holding all
+    of them, so memory follows their total size by a small factor (the sector
+    run of issue #552 used 1.6 bytes per byte of input).
+    """
+    return max(4000, 3 * input.size // 1_000_000) * attempt
+
+
 rule add_demand:
     params:
         sectors=config["scenario"]["sector"],
@@ -798,7 +982,7 @@ rule add_demand:
     benchmark:
         BENCHMARKS + "{interconnect}/elec_s{simpl}_add_demand"
     resources:
-        mem_mb=lambda wildcards, input, attempt: (input.size // 70000) * attempt * 2,
+        mem_mb=add_demand_mem_mb,
         walltime=config_provider("walltime", "add_demand", default="00:50:00"),
     script:
         "../scripts/add_demand.py"
@@ -907,6 +1091,7 @@ rule add_electricity:
         imports_representation=config_provider(
             "electricity", "imports", "representation", default="store"
         ),
+        interconnection_reinforcement=interconnection_reinforcement,
     input:
         unpack(dynamic_fuel_price_files),
         unpack(remote_contracted_resource_files),
@@ -949,15 +1134,13 @@ rule add_electricity:
         regions_offshore=GEOSPATIAL + "{interconnect}/regions_offshore_s{simpl}.geojson",
         reeds_shapes=GEOSPATIAL + "{interconnect}/reeds_shapes.geojson",
         powerplants="resources/powerplants/powerplants.csv",
-        plants_breakthrough=DATA + "breakthrough_network/base_grid/plant.csv",
+        # keyed by base-grid bus id, so it follows the selected grid (the HIFLD
+        # build re-keys BE's plants onto HIFLD buses by coordinate)
+        plants_breakthrough=base_grid_file("plant"),
         hydro_breakthrough=DATA + "breakthrough_network/base_grid/hydro.csv",
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         busmap_s=BUSMAPS + "{interconnect}/busmap_s{simpl}.csv",
-        reg_cap_cost_diff=(
-            "repo_data/costs/reg_cap_cost_diff_default.csv"
-            if config["costs"].get("regional_multipliers", {}).get("enable", False)
-            else []
-        ),
+        reg_cap_cost_diff=reg_cap_cost_diff_input(),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
         pudl_fuel_costs=PRICES + "{interconnect}/pudl_fuel_costs.csv",
         specs_egs=(
@@ -1000,13 +1183,23 @@ rule add_electricity:
 rule aggregate_to_substations:
     params:
         aggregation_strategies=config["clustering"].get("aggregation_strategies", {}),
+        length_factor=config_provider("lines", "length_factor"),
         topological_boundaries=config_provider(
             "model_topology", "topological_boundaries"
         ),
+        regional_transmission_costs=config_provider(
+            "lines", "regional_costs", default=True
+        ),
+        voltage_factor=config_provider("lines", "voltage_factor", default=False),
+        dollar_year=config_provider("costs", "dollar_year"),
     input:
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         sub=BUSMAPS + "{interconnect}/sub.csv",
         network=NETWORKS + "{interconnect}/elec_base_network.nc",
+        # Region/route-resolved 500 kV AC cost per county pair, and the
+        # voltage-class and DC/AC cost relationships (both 2004 USD).
+        transmission_distance_cost="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_county.csv",
+        transmission_basecost="repo_data/ReEDS_Constraints/transmission/rev_transmission_basecost.csv",
     output:
         network=NETWORKS + "{interconnect}/elec_b.nc",
         busmap=BUSMAPS + "{interconnect}/busmap_b.csv",
@@ -1049,6 +1242,7 @@ if "EGS" in config["electricity"]["extendable_carriers"]["Generator"]:
 rule cluster_resources:
     params:
         aggregation_strategies=config["clustering"].get("aggregation_strategies", {}),
+        length_factor=config_provider("lines", "length_factor"),
         focus_weights=config_provider("focus_weights", default=False),
         simplify_network=config_provider("clustering", "simplify_network"),
         planning_horizons=config_provider("scenario", "planning_horizons"),
@@ -1129,6 +1323,8 @@ rule cluster_network:
         itl_costs_county="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_county.csv",
         itl_state="repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_state_NARIS2024.csv",
         itl_costs_state="repo_data/ReEDS_Constraints/transmission/transmission_distance_cost_500kVac_state.csv",
+        transmission_basecost="repo_data/ReEDS_Constraints/transmission/rev_transmission_basecost.csv",
+        county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
     output:
         network=NETWORKS + "{interconnect}/elec_s{simpl}_c{clusters}.nc",
         regions_onshore=GEOSPATIAL
@@ -1215,11 +1411,7 @@ rule add_extra_components:
             else []
         ),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
-        reg_cap_cost_diff=(
-            "repo_data/costs/reg_cap_cost_diff_default.csv"
-            if config["costs"].get("regional_multipliers", {}).get("enable", False)
-            else []
-        ),
+        reg_cap_cost_diff=reg_cap_cost_diff_input(),
         # conventional.ambient_derate: Murphy et al. (2019) forced outage curves
         # and the area-weighted air temperature of each clustered bus
         outage_curves=(

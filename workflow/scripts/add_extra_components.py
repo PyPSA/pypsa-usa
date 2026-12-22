@@ -7,8 +7,15 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pypsa
-from _helpers import calculate_annuity, configure_logging, load_costs, log_network_schema
-from add_electricity import add_missing_carriers
+from _helpers import (
+    calculate_annuity,
+    ccs_capture_rate,
+    ccs_co2_emissions,
+    configure_logging,
+    load_costs,
+    log_network_schema,
+)
+from add_electricity import VRE_PROFILE_CARRIERS, add_missing_carriers
 from ambient_derate import (
     ambient_derate_enabled,
     apply_ambient_derate,
@@ -85,9 +92,7 @@ def add_co2_emissions(n, costs, carriers):
                 continue
             base_carrier = ccs_carrier.split("-")[0]
             base_emissions = n.carriers.loc[base_carrier, "co2_emissions"]
-            ccs_level = int(ccs_carrier.split("-")[1].replace("CCS", ""))
-            ccs_emissions = (1 - ccs_level / 100) * base_emissions
-            n.carriers.loc[ccs_carrier, "co2_emissions"] = ccs_emissions
+            n.carriers.loc[ccs_carrier, "co2_emissions"] = ccs_co2_emissions(ccs_carrier, base_emissions)
 
 
 def add_nice_carrier_names(n, config):
@@ -205,7 +210,7 @@ def attach_storageunits(n, costs, elec_opts, investment_year, bus_multipliers=No
             cyclic_state_of_charge=True,
             cyclic_state_of_charge_per_period=True,  # pypsa v1 flipped this default to False
             build_year=investment_year,
-            lifetime=costs.at[carrier, "cost_recovery_period_years"],
+            lifetime=costs.at[carrier, "lifetime"],
         )
 
 
@@ -375,6 +380,7 @@ def split_retirement_gens(
     costs: pd.DataFrame,
     carriers: list[str] | None = None,
     economic: bool = True,
+    new_build_carriers: set[str] | None = None,
 ):
     """
     Seperates extendable conventional generators into existing and new
@@ -396,6 +402,11 @@ def split_retirement_gens(
     economic: bool
         If True, enable economic retirement, else only allow lifetime
         retirement for the new generators
+    new_build_carriers: set[str]
+        Carriers whose new capacity is offered at every bus by
+        attach_multihorizon_new_generators. Their plants are only renamed to
+        "existing" and get no expanding duplicate, which would be a second
+        way to build the same technology at the plant's bus.
     """
     retirement_mask = (
         n.generators["p_nom_extendable"]
@@ -440,37 +451,47 @@ def split_retirement_gens(
         "p_nom_extendable",
     ] = economic  # if economic retirement is true enable extendable
 
+    # time dependent factors added after as not all generators are time dependent
+    copy_timeseries_for_suffix(n, retirement_gens.index, "existing")
+
+    expanding = retirement_gens[~retirement_gens.carrier.isin(new_build_carriers or [])]
+    # plants without an expanding duplicate leave no generator under their old name
+    renamed_only = retirement_gens.index.difference(expanding.index)
+    for attr, series in n.generators_t.items():
+        orphaned = series.columns.intersection(renamed_only)
+        if not orphaned.empty:
+            n.generators_t[attr] = series.drop(columns=orphaned)
+    if expanding.empty:
+        return
+
     # Adding Expanding generators for the first investment period
     # There are generators that exist today and could expand
     # in the first time horizon
     n.add(
         "Generator",
-        retirement_gens.index,
-        carrier=retirement_gens.carrier,
-        bus=retirement_gens.bus,
+        expanding.index,
+        carrier=expanding.carrier,
+        bus=expanding.bus,
         p_nom_min=0,
         p_nom=0,
-        p_nom_max=retirement_gens.p_nom_max,
+        p_nom_max=expanding.p_nom_max,
         p_nom_extendable=True,
-        ramp_limit_up=retirement_gens.ramp_limit_up,
-        ramp_limit_down=retirement_gens.ramp_limit_down,
-        efficiency=retirement_gens.efficiency,
-        marginal_cost=retirement_gens.marginal_cost,
-        capital_cost=retirement_gens.capital_cost,
+        ramp_limit_up=expanding.ramp_limit_up,
+        ramp_limit_down=expanding.ramp_limit_down,
+        efficiency=expanding.efficiency,
+        marginal_cost=expanding.marginal_cost,
+        capital_cost=expanding.capital_cost,
         build_year=n.investment_periods[0],
-        lifetime=retirement_gens.carrier.map(costs.lifetime).fillna(np.inf),
-        p_min_pu=retirement_gens.p_min_pu,
-        p_max_pu=retirement_gens.p_max_pu,
-        land_region=retirement_gens.land_region,
+        lifetime=expanding.carrier.map(costs.lifetime).fillna(np.inf),
+        p_min_pu=expanding.p_min_pu,
+        p_max_pu=expanding.p_max_pu,
+        land_region=expanding.land_region,
     )
-    n.generators.loc[retirement_gens.index, "vom_cost"] = retirement_gens.get("vom_cost", np.nan)
+    n.generators.loc[expanding.index, "vom_cost"] = expanding.get("vom_cost", np.nan)
     # the new units reprice their vintages with the ReEDS regional costs
-    copy_capex_columns(n, retirement_gens, retirement_gens.index)
+    copy_capex_columns(n, expanding, expanding.index)
 
-    # time dependent factors added after as not all generators are time dependent
-    copy_timeseries_for_suffix(n, retirement_gens.index, "existing")
-
-    apply_new_build_parameters(n, retirement_gens, retirement_gens.index, costs)
+    apply_new_build_parameters(n, expanding, expanding.index, costs)
 
 
 def attach_multihorizon_existing_generators(
@@ -525,7 +546,7 @@ def attach_multihorizon_existing_generators(
         p_max_pu=gens.p_max_pu,
         capital_cost=capital_cost.to_numpy(),
         build_year=investment_year,
-        lifetime=gens.carrier.map(costs.cost_recovery_period_years),
+        lifetime=gens.carrier.map(costs.lifetime),
         land_region=gens.land_region,
     )
     vom = gens.get("vom_cost", pd.Series(np.nan, index=gens.index))
@@ -536,6 +557,38 @@ def attach_multihorizon_existing_generators(
     copy_timeseries_for_suffix(n, gens.index, investment_year)
 
     apply_new_build_parameters(n, gens, gens.index + f" {investment_year}", costs)
+
+
+def egs_land_region(gens: pd.DataFrame) -> pd.Series:
+    """
+    Land-use group of each EGS row: its ``land_region`` (or bus if unset), plus
+    ``" EGS Q<q>"`` for a row named ``"<bus> EGS Q<q>"``.
+
+    Each quality tier is a separate row of the supply curve with its own
+    ``p_nom_max``, so each is its own (carrier, land_region) group in
+    ``opts.land.add_land_use_constraints``. A ``land_region`` that already
+    carries the tier is kept as it is.
+    """
+    base = gens["land_region"] if "land_region" in gens else pd.Series(np.nan, index=gens.index)
+    base = base.where(base.notna() & (base != ""), gens["bus"]).astype(str)
+    quality = gens.index.to_series().str.extract(r"\bEGS Q(\d+)\b", expand=False)
+    site = base.str.replace(r" EGS Q\d+$", "", regex=True)
+    return base.where(quality.isna(), site + " EGS Q" + quality).astype(object)
+
+
+def egs_source_generators(n: pypsa.Network) -> pd.DataFrame:
+    """The extendable EGS rows of ``n``, with their ``land_region`` set by ``egs_land_region``.
+
+    Set on the source rows so that a single investment period, where these rows
+    are kept instead of vintaged copies, has one land-use group per site and
+    quality tier too: otherwise all tiers at a bus share the bus as land region
+    and are capped together at the largest tier's potential.
+    """
+    egs = n.generators[n.generators["p_nom_extendable"] & n.generators["carrier"].str.contains("EGS", na=False)]
+    if egs.empty:
+        return egs
+    n.generators.loc[egs.index, "land_region"] = egs_land_region(egs)
+    return n.generators.loc[egs.index]
 
 
 def attach_multihorizon_egs(
@@ -582,6 +635,7 @@ def attach_multihorizon_egs(
         capital_cost=capital_cost,
         build_year=investment_year,
         lifetime=lifetime,
+        land_region=egs_land_region(gens),
     )
 
     # time dependent factors added after
@@ -600,6 +654,32 @@ def attach_multihorizon_egs(
         ]
         .values
     )
+
+
+def get_new_carriers(
+    extendable_carriers: list[str],
+    network_carriers: set[str],
+    site_carriers: set[str],
+    everywhere_carriers: set[str],
+) -> list[str]:
+    """
+    Return the extendable carriers to offer at every bus.
+
+    These are the extendable carriers with no generator in the network, plus
+    ``everywhere_carriers``, which are offered at every bus even when they
+    have existing plants. Carriers in ``site_carriers`` (renewables and EGS)
+    can only be built at resource sites with a profile. If ``add_electricity`` attached none of them, the footprint
+    has no site for them, so they are left out with a warning instead of being
+    added at every bus with ``p_max_pu = 1``.
+    """
+    missing = set(extendable_carriers) - network_carriers
+    no_sites = missing & site_carriers
+    if no_sites:
+        logger.warning(
+            f"Extendable carriers {sorted(no_sites)} have no resource sites in the network; "
+            "no new capacity of them is added.",
+        )
+    return sorted((missing - site_carriers) | everywhere_carriers)
 
 
 def attach_multihorizon_new_generators(n, costs, carriers, investment_year, bus_multipliers=None):
@@ -634,12 +714,9 @@ def attach_multihorizon_new_generators(n, costs, carriers, investment_year, bus_
         p_max_pu_t = None
         if min_years and min_years.get(carrier, 0) > investment_year:
             continue
+        # the fleet of the carrier, where there is one (nuclear), sets availability and ramping
         existing_gens = n.generators[
-            (
-                (n.generators.carrier == carrier)
-                & ~n.generators.index.str.contains("existing")
-                & (n.generators.build_year <= n.investment_periods[0])
-            )
+            (n.generators.carrier == carrier) & (n.generators.build_year <= n.investment_periods[0])
         ].copy()
 
         if not existing_gens.empty:
@@ -1109,9 +1186,7 @@ def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs:
                         f"Assuming a CO2 intensity equal to 1 given that link '{index}' is not powered by gas or coal",
                     )
                     efficiency = 1
-                cc_level = (
-                    int(index.split("-")[1].split("CC")[0]) / 100
-                )  # extract CC level from index (e.g. index "p1 CCGT-95CCS_2030" returns 0.95)
+                cc_level = ccs_capture_rate(index)  # e.g. 0.95 for "p1 CCGT-95CCS_2030"
                 efficiency2.append(efficiency * (1 - cc_level))
                 efficiency4.append(efficiency * cc_level)
 
@@ -1194,9 +1269,7 @@ def add_co2_storage(n: pypsa.Network, config: dict, co2_storage_csv: str, costs:
                         f"Assuming a CO2 intensity equal to 1 given that generator '{index}' is not powered by gas or coal",
                     )
                     efficiency = 1 / generator_efficiency * 1
-                cc_level = (
-                    int(index.split("-")[1].split("CC")[0]) / 100
-                )  # extract CC level from index (e.g. index "p1 CCGT-95CCS_2030" returns 0.95)
+                cc_level = ccs_capture_rate(index)  # e.g. 0.95 for "p1 CCGT-95CCS_2030"
                 efficiency2.append(efficiency * (1 - cc_level))
                 efficiency3.append(efficiency * cc_level)
 
@@ -1462,6 +1535,10 @@ def main(snakemake) -> None:
     if any("PHS" in s for s in elec_config["extendable_carriers"]["StorageUnit"]):
         attach_phs_storageunits(n, elec_config, costs_dict[n.investment_periods[0]])
 
+    # Nuclear can be built at any bus (attach_multihorizon_new_generators), so
+    # its existing plants get no expanding unit of their own
+    everywhere_carriers = {"nuclear"} & set(elec_config["extendable_carriers"].get("Generator", []))
+
     # Split conventional generators so expansion is a new unit; with technical
     # retirement the existing part is fixed and retires on its lifetime
     split_retirement_gens(
@@ -1469,6 +1546,7 @@ def main(snakemake) -> None:
         costs_dict[n.investment_periods[0]],
         set(elec_config.get("conventional_carriers", None)),
         economic=snakemake.params.retirement == "economic",
+        new_build_carriers=everywhere_carriers,
     )
     # Split renewable generators from the first investement period to support lifetime retirement
     split_retirement_gens(
@@ -1489,21 +1567,21 @@ def main(snakemake) -> None:
             [car for car in elec_config["extendable_carriers"]["Generator"] if "EGS" not in car],
         )
     ]
-    egs_gens = n.generators[n.generators["p_nom_extendable"]]
-    egs_gens = egs_gens.loc[egs_gens["carrier"].str.contains("EGS")]
+    egs_gens = egs_source_generators(n)
 
-    new_carriers = list(
-        set(elec_config["extendable_carriers"].get("Generator", [])) - set(n.generators.carrier.unique())
-        | set(
-            ["nuclear"] if "nuclear" in elec_config["extendable_carriers"].get("Generator", []) else [],
-        ),
+    new_carriers = get_new_carriers(
+        elec_config["extendable_carriers"].get("Generator", []),
+        set(n.generators.carrier.unique()),
+        set(elec_config["renewable_carriers"]) | set(VRE_PROFILE_CARRIERS) | {"EGS"},
+        everywhere_carriers,
     )
 
-    # ReEDS county overnight-capex multipliers for new builds (None when disabled,
-    # which leaves every capital cost at its uniform national value)
+    # ReEDS county overnight-capex multipliers for new builds (None unless
+    # capex_multipliers.source is reeds_county, which leaves every capital cost at
+    # its uniform national value)
     bus_multipliers = build_bus_multipliers(
         n,
-        snakemake.params.costs.get("regional_multipliers"),
+        snakemake.params.costs,
         snakemake.input.get("reg_cap_cost_diff"),
         snakemake.input.get("county_shapes"),
     )

@@ -1,6 +1,293 @@
 (release-notes)=
 # Release Notes
 
+## Upcoming release (in development)
+
+### Breaking changes
+
+- **`costs: regional_multipliers` is now `costs: regional`.** The block is split by what each
+  setting does, and the multiplier source is named:
+
+  ```yaml
+  costs:
+    regional:
+      capex_multipliers:                 # scale overnight capex by location
+        source: reeds_county             # reeds_county | eia_state | none
+        column_to_tech: {...}            # used by reeds_county
+      renewable_interconnection_costs:   # ReEDS per-site cost for wind and solar
+        enable: false
+        reinforcement_component: auto    # auto | true | false
+  ```
+
+  | Old key under `costs: regional_multipliers` | New key under `costs: regional` |
+  |---|---|
+  | `enable: true` | `capex_multipliers: source: reeds_county` |
+  | `enable: false` | `capex_multipliers: source: eia_state` |
+  | `column_to_tech` | `capex_multipliers: column_to_tech` |
+  | `renewable_interconnection` | `renewable_interconnection_costs: enable` |
+  | `renewable_interconnection_reinforcement` | `renewable_interconnection_costs: reinforcement_component` |
+
+  A config that still has `costs: regional_multipliers` stops when it is read, with this
+  mapping in the error. Translated this way a config gives the same results, with one
+  exception: the interconnection cost no longer needs the county multipliers. With
+  `enable: false` the old `renewable_interconnection: true` was ignored; set
+  `renewable_interconnection_costs: enable: false` to keep it off. Two settings are new:
+  `source: none` applies no regional capex multiplier at all (the EIA state multipliers could
+  not be turned off before), and the interconnection cost can be used with `source: eia_state`
+  or `none`.
+- **`costs: ptc_modifier` is grossed up by the tax rate, as ATB and ReEDS do.**
+  A production tax credit set through the override was levelized as
+  `credit * CRF(recovery period) / CRF(10 years)`; ATB, the source of the
+  default `ptc_per_mwh`, divides the same expression by `1 - tax rate`
+  (25.74%), because a credit comes off the tax bill while the marginal cost it
+  lowers is pre-tax revenue. `tax_credits.levelize_ptc` now applies it, so any
+  scenario with `ptc_modifier` set sees a credit 34.7% larger than before, and
+  entering ATB's own credit (33 USD/MWh less its 3% transfer discount)
+  reproduces ATB's value. Enter the credit as received, after any transfer or
+  tax-equity discount. The rate is the new `costs: ptc_tax_rate` (default
+  0.2574), applied to every carrier with a `ptc_modifier`; `0` restores the
+  earlier values. The default config (`ptc_modifier: null`) is unchanged.
+- **A `ptc_modifier` on a carrier without a cost recovery period is levelized
+  over its lifetime.** It was applied un-levelized for the whole operating
+  life. `load_costs` now warns and uses the lifetime, and raises if the cost
+  table gives neither.
+
+### Correctness fixes
+
+These change results for the runs they affect.
+
+- **The ReEDS wind and solar interconnection cost leaves out network reinforcement on
+  county networks** (issue #1015). With
+  `costs: regional: renewable_interconnection_costs: enable: true` the per-site cost was
+  ReEDS's total, which includes network reinforcement: upgrades of the existing grid between
+  the point of interconnection and a load centre. On a network with
+  `model_topology: topological_boundaries: county` the model's own expandable lines already
+  represent those upgrades, so the cost was counted twice; ReEDS drops it at county
+  resolution for the same reason. The new
+  `reinforcement_component: auto | true | false` (default `auto`) decides:
+  `auto` leaves reinforcement out with `county` boundaries (spur line + point of
+  interconnection, plus the radial export cable offshore) and keeps it with `reeds_zone` and
+  `state`, where no model line covers upgrades inside a zone; `true` and `false` override
+  this. Results therefore change only for county runs, or with an explicit `false`: with
+  the default `topological_boundaries: reeds_zone` the cost is the ReEDS total, as before.
+  On land reinforcement is most of the total: without it the median site falls from about
+  453,000 to 63,000 USD/MW (2023 USD). An explicit `true` while the interconnection cost is
+  off is rejected when the config is read. Snakemake's default rerun triggers rebuild every
+  `profile_{tech}_s{simpl}.nc` once (the rule has a new param and its script changed).
+  Under `--rerun-triggers mtime` existing profiles are kept; `add_electricity` then stops
+  with an error if a profile's interconnection cost was built with the other reinforcement
+  setting, until `build_renewable_profiles` is rerun.
+- **A balancing area cut by the model footprint brings in only its share of EIA demand**
+  (`electricity: demand: profile: eia`). Each balancing area's demand was spread over its
+  buses inside the footprint, so a footprint holding a small part of an area (PACW and WALC
+  in a California run) received all of that area's demand. `build_base_network` now sets a
+  per-bus `LAF_ba`, the bus's share of its balancing area's load weight over the buses of
+  the interconnect before the footprint is cut out, and `build_demand` weights by it. Runs
+  whose footprint holds whole balancing areas of their interconnect, such as a run of a
+  whole interconnect, are unchanged. A base network built before this release has no
+  `LAF_ba` and keeps the old weights, with only a warning in the `build_electrical_demand`
+  log; rebuild `elec_base_network.nc` to pick up the fix.
+### Workflow
+
+- **The plotting rules run under PyPSA 1.3** (#891). `plot_network_maps` passed
+  `color_geomap`, `flow` and `line_norm` to `n.plot()`, which PyPSA 1.x rejects, and
+  the plural names (`bus_sizes`, `line_widths`, ...) it deprecates; they are now
+  `geomap_color`, `line_flow`, `line_cmap_norm` and the singular names, also in
+  `plot_docs_figures`. `export_statistics` no longer fails on the curtailment of a
+  multi-period network (`groupby` given as a list of keys), and `plot_statistics` reads
+  the constraint and generator names under the index name `name` that PyPSA 1.x uses.
+  A carrier without a `tech_colors` entry is drawn in grey instead of failing the chart,
+  and `unspecified_imports` and `load` (load shedding) have a colour and a nice name.
+### Correctness fixes
+
+- **EGS vintages are bound by the land-use limit.** With several investment
+  periods, the EGS rows added per period had no `land_region`, so the land-use
+  constraint skipped them and each vintage could build the full potential of
+  its site again. They now share one land region per site and quality tier
+  (`"<land_region> EGS Q<q>"`). Multi-period runs with EGS can build less EGS.
+  With a single investment period the EGS rows keep the same per-tier land
+  region; before, all quality tiers at a bus shared the bus as land region and
+  were capped together at the largest tier's potential, so single-period runs
+  with several `renewable: EGS: quality` tiers can build more EGS.
+- **The statistics tables of a myopic run report each period's own capacity.** Each myopic solve
+  overwrites `p_nom_opt` of earlier rows (economic and forced retirement), and
+  the per-period network files `plot_statistics` looked for were never
+  written, so Optimal Capacity, Capital Expenditure, Capacity Factor and
+  Curtailment of every period came from the end-of-horizon capacity.
+  `solve_network` now records `p_nom_opt_<year>` (`s_nom_opt_<year>` on lines,
+  `e_nom_opt_<year>` on stores) after each period, and `plot_statistics`
+  recomputes those statistics per period from them. The capacity plots and
+  maps still use the end-of-horizon capacity. The "existing" capacity
+  baseline reads `p_nom_initial`, and the disaggregated curtailment no longer
+  fails on a multi-period network. Rows not active in a horizon carry NaN in
+  its column.
+- **The multi-period curtailment correction reaches the summary statistics
+  table.** The curtailment recomputed over the generators active in each
+  period was indexed by carrier while the table is indexed by the carrier's
+  nice name, so for every carrier with a nice name the summary table kept
+  PyPSA's uncorrected value. The
+  `statistics_summary` Curtailment of multi-period runs changes accordingly.
+- **A zero national CO2 cap that cannot be met fails before the solve.** With
+  `REM`, a horizon whose `all` limit is 0 is checked for active emitting
+  generators that cannot shed capacity and must produce (`p_min_pu > 0` in a
+  solved snapshot, not committable); the solve raises naming them instead of
+  failing as infeasible at that horizon. An active negative-emission
+  generator switches the check off only if it can produce (standing capacity
+  or room to build, and `p_max_pu > 0`).
+- **A network without links solves again.** `add_bidirectional_link_constraints` used `.str` on
+  the link index, which is not a string index when the network has no links, so every solve of
+  such a network (for example ERCOT alone) failed with an `AttributeError` before reaching the
+  solver.
+- **A myopic run with custom global constraints solves past its first period.**
+  With `assign_all_duals` (the default), pypsa keeps the dual of each custom
+  `GlobalConstraint-<name>` constraint (`REM` regional CO2 limits, `TCT`
+  targets, RPS and CES, `ERM` reserve margins) in a global constraint whose bus
+  is None, and the next period's solve stopped on a `ConsistencyError` naming
+  them. `solve_network` now gives those rows an empty bus after each period;
+  their shadow prices are kept.
+
+## v1.1.0 (2026-12-05)
+
+v1.1.0 adds a hydrogen sector, gas-plant retrofits, ReEDS renewable resources and regional
+costs, and moves the cost inputs to the 2025 NREL ATB, AEO2026 and PUDL `v2026.10.0`. It
+also fixes a large set of bugs found since v1.0.0, several of which change results. If you
+are migrating a configuration from v1.0.0, start with the breaking changes below: a few
+values that v1.0.0 accepted now fail schema validation when the config is parsed.
+
+### Breaking changes
+
+- **`costs: atb: model_case` takes the 2025 ATB cases.** Valid values are `R&D`,
+  `R&D + TC`, `Exp` and `Exp + TC` (`TC` = with tax credits). `Market` is no longer
+  published and now fails validation. The default is `R&D + TC`. See {doc}`data-costs`.
+- **`costs: aeo: scenario` takes AEO2026 case names.** `reference` is kept (it maps to the
+  AEO2026 Counterfactual Baseline); `high` and `low` are replaced by the AEO2026 cases, such
+  as `high_oil_and_gas_supply` and `low_oil_and_gas_supply`.
+- **Tax credits come from the ATB case by default.** The shipped `itc_modifier` and
+  `ptc_modifier` tables (30% ITC, 27.50 USD/MWh PTC) are gone; both default to `null`, and a
+  `+ TC` case carries ATB's ITC and levelized PTC. Either key can still be set per carrier,
+  now as one number or as `{build year: value}` per vintage. A positive value you set
+  replaces the ATB credits for that carrier.
+- **`hydrogen_ct` is replaced by `OCHT` and `CCHT`** (hydrogen-fired combustion turbine and
+  combined cycle). Rename it in `electricity: extendable_carriers: Generator` and in
+  `costs: min_year`.
+- **ReEDS RPS and CES files must be in long format.** The bundled
+  `policy_constraints/reeds/` files are updated to ReEDS release `2026.09.21`. A custom
+  `rps_fraction.csv` or `ces_fraction.csv` in the old wide layout (`st, 2010, ..., 2050`)
+  now raises an error; convert it to the `t,st,...` layout of the bundled files.
+- **`sector: service_sector: water_heating` (`simple_storage`, `n_hours`) was removed.**
+  Storage water heaters are now always modelled as a heater charging a tank sized by the
+  unit's energy-to-power ratio. Delete the block.
+
+### New features
+
+- **Hydrogen sector (`H` in the `sector` wildcard: `E-H`, `E-G-H`).** State hydrogen buses
+  with EER ADP 2024 non-power demand (`sector: hydrogen: demand_scenario`), electrolysis and
+  SMR with and without CCS, new underground storage and pipelines between states, and
+  optional retrofits of gas pipelines and storage to hydrogen
+  (`sector: natural_gas: retrofit`). See {doc}`data-hydrogen`.
+- **Gas-plant retrofits** (`electricity: retrofit`): existing OCGT to OCHT, CCGT to CCHT or
+  to 90% carbon capture (`CCGT-90CCS`). Off by default.
+- **ReEDS renewable resources** (`renewable: dataset: reeds`): onshore wind, offshore wind
+  and solar from the ReEDS supply curves and hourly capacity factors, for one weather year in
+  2007-2013 or 2016-2023. The land-access variant follows `renewable_land_access`.
+- **Regional capital costs from ReEDS** (`costs: regional_multipliers`, on by default):
+  new generators and storage take the ReEDS county overnight-capex multipliers. The optional
+  `renewable_interconnection` switch prices wind and solar grid connection per site; it is
+  off by default until the supply curves are binned (issue #849).
+- **Regional transmission costs** (`lines: regional_costs`, on by default): new AC lines and
+  HVDC links are priced by the ReEDS county-pair route cost instead of one national cost per
+  km. `lines: voltage_factor` optionally scales AC costs by voltage class.
+- **A base grid built from HIFLD** (`model_topology: transmission_network: hifld`): a
+  power-flow grid like `tamu`, built from HIFLD's surveyed transmission lines instead of the
+  synthetic TAMU corridors. It is not calibrated to the ReEDS interface capacities. See
+  {doc}`data-transmission`.
+- **Biomass with 95% carbon capture** (`biomass-95CCS`).
+- **One dollar year for all costs** (`costs: dollar_year: 2023`). Inputs in other dollar
+  years or currencies are converted on the way in.
+
+### Data updates
+
+- **2025 NREL ATB and PUDL `v2026.10.0`** for candidate-resource costs; nuclear, SMR and
+  biomass fuel costs now come from the ATB as well.
+- **AEO2026 fuel prices for every gas, coal and oil plant**, existing and new, per
+  investment period (replacing the plant-level EIA-923 fuel costs, unless
+  `conventional: dynamic_fuel_price` is on). Gas production is priced at the AEO2026 Lower 48
+  supply price.
+- **Natural gas supply chain**: production and pipeline losses, fixed O&M, optional
+  economic retirement (`sector: natural_gas: economic_retirement`), underground storage sized
+  from EIA-191 reservoir capacities, and linepack sized per pipeline class (new
+  `sector: natural_gas: linepack` settings). See {doc}`data-naturalgas`.
+- **EFS demand profiles are downloaded from the Zenodo archive** of the NREL EFS data,
+  because the NREL data catalog is offline. Extraction no longer needs `unzip` or `tar`.
+- **ReEDS state policy inputs** updated to release `2026.09.21`.
+
+### Correctness fixes
+
+These change results for the runs they affect.
+
+- **`eia` and `ferc` demand growth was double-counted.** The AEO scaler summed two AEO
+  editions; demand growth from 2022 to 2050 falls from 2.70x to 1.22x.
+- **States split across interconnects now get only their share of demand**, instead of the
+  whole state's demand in each interconnect.
+- **RPS and CES constraints are weighted by `snapshot_weightings`**, so they hold for
+  energy under time aggregation, and a zone's RPS and CES in one year are now separate
+  constraints instead of colliding. When several standards were collapsed together, one
+  could overwrite another's requirement (a CA RPS could take a TX CES requirement); each
+  now keeps its own.
+- **CO2 and fuel supply limits apply per investment period** in multi-period runs, not to
+  all periods combined. This also fixes a `REM` `KeyError` in multi-period runs.
+- **Existing batteries retire.** Clustered storage units now keep their build year and
+  lifetime, and new batteries and later generator vintages use technical lifetimes rather
+  than cost-recovery periods.
+- **Investment period weightings survive `average_every_nhours`** (the `Nh` option), so
+  discounting is correct in resampled multi-period runs.
+- **Merged renewables are no longer frozen by clustering.** Generators without a ramp
+  limit got a ramp limit of 0 when merged, which fixed their output; a missing limit now
+  counts as unlimited in the capacity-weighted mean.
+- **Renewables without resource sites are no longer offered at every bus** with unlimited
+  potential; nuclear is no longer offered twice at buses with an existing plant.
+- **Transmission costs**: DC link pairs pay the corridor cost once instead of twice, and
+  ReEDS backfill lines are priced per MW.
+- **TAMU transformer impedances** are now on the transformer's own rating.
+- **CEMS heat rates are screened for outliers** before they replace the PUDL heat rates.
+- **Generator VOM is the plant value**, and new builds take ATB parameters.
+- **CCS plants keep their names and capital costs** with CO2 storage, so RPS, CES and
+  capacity targets still count them, and `co2: storage: true` runs under PyPSA 1.x.
+- **Sector models**: the `E-G` build and sector CO2 limits run under PyPSA 1.x and
+  pandas 3; service-sector heating and cooling loads are converted to useful energy; sector
+  demand profiles are aligned in time (UTC); heating, cooling and water-heater costs are
+  corrected; natural gas trade limits are scaled to the modelled hours.
+- **Leap years** are laid onto the model calendar the same way for every input.
+
+### Workflow
+
+- **Clustering no longer needs Gurobi or Ipopt.** Clusters are distributed among regions
+  with a linopy quadratic program, so a `uv` install with HiGHS can cluster.
+- **`{clusters}` equal to the bus count now merges generators** per bus (unless the `a`
+  suffix is used), shrinking the model.
+- **HiGHS runs crossover by default** (`run_crossover: "on"`), fixing `unknown` statuses on
+  sector networks and negative dispatch in the production chart.
+- **Inland footprints build**: an empty offshore region no longer fails clustering or
+  profile building, and `topological_boundaries: state` works with regional constraints and
+  `plot_statistics`.
+- **`demand: profile: eia` builds again** after substation aggregation.
+- **`simpl: county` splits clusters at interconnection seams**, so `usa` runs cluster.
+- **Parse-time warnings for carriers in the wrong `extendable_carriers` list.**
+- **`config.sector.yaml` is seeded by `init_pypsa_usa.sh`** and loaded as a per-user
+  overlay, like `config.api.yaml` and `config.slurm.yaml`.
+- **The Slurm driver is site-agnostic.** `run_slurm.sh` takes ordinary snakemake arguments,
+  and account, partition and mail come from `SBATCH_ACCOUNT`, `SBATCH_PARTITION` and
+  `SBATCH_MAIL_USER`. See "Running on HPC Cluster" in {doc}`about-usage`.
+- Emission charts draw one panel per investment period, and `add_demand` requests far less
+  memory.
+
+### Documentation
+
+- The ERL transmission paper is now the recommended citation.
+- New and restructured pages on electricity demand ({doc}`data-demand`), hydrogen
+  ({doc}`data-hydrogen`), the conventional config section, and AI use in contributions
+  ({doc}`ai-use`).
+
 ## v1.0.0 (2026-10-05)
 
 v1.0.0 restructures the workflow around **early spatial

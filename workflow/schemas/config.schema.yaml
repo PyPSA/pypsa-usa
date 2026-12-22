@@ -91,7 +91,7 @@ properties:
     additionalProperties: false
     required: [transmission_network, topological_boundaries]
     properties:
-      transmission_network: {enum: [reeds, tamu]}
+      transmission_network: {enum: [reeds, tamu, hifld]}
       topological_boundaries: {enum: [county, reeds_zone, state]}
       interface_transmission_limits: {type: boolean}
       include:
@@ -151,7 +151,9 @@ properties:
     additionalProperties: true
     required: [dataset]
     properties:
-      dataset: {enum: [atlite, godeeep]}
+      # reeds also needs one renewable_weather_years entry from
+      # constants.REEDS_VRE_WEATHER_YEARS (checked in rules/build_electricity.smk)
+      dataset: {enum: [atlite, godeeep, reeds]}
       # capacity = availability-weighted per substation, then p_nom_max-weighted
       # across the cluster's substations (default). NOT master's weighting, which
       # uses existing p_nom with a plain-mean fallback — see hot-fix HF-25.
@@ -160,10 +162,10 @@ properties:
 
   renewable_land_access:
     description: >
-      NREL exclusion-overlay variant. MUST be non-null when
-      renewable.dataset == godeeep - build_renewable_profiles raises otherwise,
-      and the conditional below enforces it at config-load time. Null is only
-      valid with dataset: atlite (the legacy availability path).
+      NREL reV land-access scenario. MUST be non-null when
+      renewable.dataset is godeeep (exclusion overlay) or reeds (supply-curve
+      and CF-table variant) - the conditional below enforces it at config-load
+      time. Null is only valid with dataset: atlite (the legacy availability path).
     enum: [reference, limited, open, null]
 
   apply_cec_basescreen: {type: boolean}
@@ -185,6 +187,7 @@ properties:
     additionalProperties: true
     properties:
       copy_local: {type: boolean}
+      local_root: {type: [string, "null"]}
       sources:
         type: array
         items:
@@ -363,6 +366,8 @@ properties:
       s_nom_max: {type: number}
       max_extension: {type: number}
       length_factor: {type: number}
+      regional_costs: {type: boolean}
+      voltage_factor: {type: boolean}
       types: {type: object}
 
   links:
@@ -430,17 +435,26 @@ properties:
     required: [atb, aeo, dollar_year]
     properties:
       dollar_year: {type: integer}
-      regional_multipliers:
+      regional:
         type: object
         additionalProperties: false
         properties:
-          enable: {type: boolean}
-          renewable_interconnection: {type: boolean}
-          column_to_tech:
-            type: [object, "null"]
-            additionalProperties:
-              type: array
-              items: {type: string}
+          capex_multipliers:
+            type: object
+            additionalProperties: false
+            properties:
+              source: {enum: [reeds_county, eia_state, none]}
+              column_to_tech:
+                type: [object, "null"]
+                additionalProperties:
+                  type: array
+                  items: {type: string}
+          renewable_interconnection_costs:
+            type: object
+            additionalProperties: false
+            properties:
+              enable: {type: boolean}
+              reinforcement_component: {enum: [auto, true, false]}
       atb:
         type: object
         additionalProperties: false
@@ -472,6 +486,8 @@ properties:
           type: [number, object, "null"]
           minimum: 0
           additionalProperties: {type: [number, "null"], minimum: 0}
+      # tax rate of the PTC gross-up 1 / (1 - rate), for every carrier in ptc_modifier
+      ptc_tax_rate: {type: number, minimum: 0, exclusiveMaximum: 1}
       itc_modifier:
         type: [object, "null"]
         additionalProperties:
@@ -609,13 +625,14 @@ allOf:
         properties:
           solver_options: {type: object, minProperties: 1}
 
-# GODEEEP needs an NREL land-access overlay: the key must be declared and
-# non-null (null is only valid with dataset: atlite).
+# GODEEEP needs an NREL land-access overlay and ReEDS picks its supply-curve
+# variant by it: the key must be declared and non-null (null is only valid with
+# dataset: atlite).
 - if:
     properties:
       renewable:
         properties:
-          dataset: {const: godeeep}
+          dataset: {enum: [godeeep, reeds]}
         required: [dataset]
     required: [renewable]
   then:
