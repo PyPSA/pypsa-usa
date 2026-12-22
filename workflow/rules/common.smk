@@ -13,6 +13,7 @@ path = workflow.source_path("../scripts/_helpers.py")
 workflow.source_path("../scripts/constants.py")
 workflow.source_path("../scripts/godeeep_cf_registry.py")
 workflow.source_path("../scripts/simpl_weighting_config.py")
+workflow.source_path("../scripts/regional_cost.py")  # reinforcement resolver
 workflow.source_path("../scripts/tax_credits.py")  # imported by _helpers
 sys.path.insert(0, os.path.dirname(path))
 

@@ -1,9 +1,9 @@
 ---
-name: submit
-description: Write a Slurm job script from workflow/job_template.sbatch for one piece of work (tests, lint, a config build or solve, a script), size it from the last comparable job, check it against the site profile's submit ceiling, submit it and report the job id. Use when the user types /submit or asks to run something as a Slurm job.
+name: hpc-submit
+description: Write a Slurm job script from workflow/job_template.sbatch for one piece of work (tests, lint, a config build or solve, a script), size it from the last comparable job, check it against the site profile's submit ceiling, submit it and report the job id. Use when the user types /hpc-submit or asks to run something as a Slurm job.
 ---
 
-# /submit: one piece of work as one Slurm job
+# /hpc-submit: one piece of work as one Slurm job
 
 One job, one script, one `sbatch`. The script is the record of what ran: write
 it to a file, check it with `bash -n`, keep it, and never replace it with a
@@ -11,9 +11,9 @@ long `srun ... bash -c` one-liner. Background: `docs/source/about-slurm.md`.
 
 ## Arguments
 
-`/submit <what>`, for example `/submit tests`, `/submit lint`,
-`/submit tutorial data_model`, `/submit config/config.my_scenario.yaml all`,
-`/submit workflow/scripts/foo.py`.
+`/hpc-submit <what>`, for example `/hpc-submit tests`, `/hpc-submit lint`,
+`/hpc-submit tutorial data_model`, `/hpc-submit config/config.my_scenario.yaml all`,
+`/hpc-submit workflow/scripts/foo.py`.
 
 ## Step 1: Read the site
 
@@ -29,7 +29,7 @@ hostname; echo "job: ${SLURM_JOB_ID:-none}"
 - If `PYPSAUSA_SITE_POLICY` names a file, read it before anything else. It wins
   over this skill.
 - No profile: there is no ceiling, so every submission is shown to the user
-  and confirmed (step 4). Suggest `/setup`.
+  and confirmed (step 4). Suggest `/hpc-setup`.
 
 ## Step 2: Turn `<what>` into a work block
 
@@ -122,6 +122,6 @@ until the job ends, the checkout it reads is read-only.
 - one `squeue --me -j <id>` line.
 
 After that, wait at least 60 seconds between scheduler checks and never poll in
-a loop. If the job fails, diagnose it with `/job-status <id>` before submitting
+a loop. If the job fails, diagnose it with `/hpc-status <id>` before submitting
 anything again; never resubmit a failed job without knowing why it failed, and
 never submit a duplicate of a pending job.

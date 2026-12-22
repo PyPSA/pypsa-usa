@@ -35,8 +35,10 @@ from regional_cost import (
     BRANCH_CAPEX_COL,
     build_bus_multipliers,
     carrier_multiplier,
+    check_profile_reinforcement,
     great_circle_km,
     regional_capital_cost,
+    regional_cost_config,
     renewable_interconnection_capital_cost,
     renewable_interconnection_enabled,
 )
@@ -158,6 +160,49 @@ def update_capital_costs(
 
     # overwrite network generator dataframe with updated values
     n.generators.loc[gen.index] = gen
+
+
+def apply_capex_multipliers(
+    n: pypsa.Network,
+    costs: pd.DataFrame,
+    costs_cfg: dict,
+    inputs,
+    interconnection_carriers=frozenset(),
+) -> None:
+    """Regionalize generator capital costs as ``costs: regional: capex_multipliers: source`` says.
+
+    ``reeds_county``: the carriers of ``column_to_tech`` get the ReEDS county
+    overnight-capex multiplier (FOM untouched), every other carrier of
+    :data:`constants.CAPEX_LOCATIONAL_MULTIPLIER` the EIA state multiplier.
+    ``eia_state``: the EIA state multipliers only. ``none``: neither.
+
+    ``interconnection_carriers`` (wind/solar priced with the ReEDS per-site
+    interconnection cost) never take the EIA state multiplier: they take their
+    regional differentiation from that cost, as in ReEDS, and the multiplier would
+    rebuild ``capital_cost`` from the uniform ATB value and drop it. ``inputs`` are
+    the rule's inputs (``reg_cap_cost_diff``, ``county_shapes`` and one
+    ``gen_cost_mult_<table>`` per EIA table).
+    """
+    bus_multipliers = build_bus_multipliers(
+        n,
+        costs_cfg,
+        inputs.get("reg_cap_cost_diff"),
+        inputs.get("county_shapes"),
+    )
+    reeds_carriers = apply_regional_multipliers(n, costs, bus_multipliers)
+
+    if regional_cost_config(costs_cfg).capex_source == "none":
+        logger.info("costs.regional.capex_multipliers.source is none; no regional capex multipliers.")
+        return
+    for carrier, table in const.CAPEX_LOCATIONAL_MULTIPLIER.items():
+        if carrier in interconnection_carriers:
+            logger.info("%s carries the ReEDS interconnection cost; skipping its EIA state multiplier.", carrier)
+            continue
+        if carrier in reeds_carriers or n.generators.query(f"carrier == '{carrier}'").empty:
+            continue
+        df_multiplier = pd.read_csv(inputs[f"gen_cost_mult_{table}"])
+        df_multiplier = clean_locational_multiplier(df_multiplier)
+        update_capital_costs(n, carrier, costs, df_multiplier)
 
 
 def apply_dynamic_pricing(
@@ -867,17 +912,20 @@ def attach_wind_and_solar(
     carriers: list[str],
     extendable_carriers: dict[str, list[str]],
     config: dict,
+    interconnection_reinforcement: bool = False,
 ) -> set[str]:
     """Attach wind/solar generators from the per-bus profiles.
 
-    With ``costs: regional_multipliers: renewable_interconnection`` the profile's
+    With ``costs: regional: renewable_interconnection_costs: enable`` the profile's
     ReEDS interconnection cost replaces the ATB grid connection in
     ``capital_cost`` and is kept in the :data:`RENEWABLE_INTERCONNECTION_COL`
     column, so ``add_extra_components`` can price every vintage with that year's
-    costs. Returns the carriers priced this way.
+    costs. Returns the carriers priced this way. ``interconnection_reinforcement``
+    is the resolved reinforcement setting; a profile built with the other one is
+    stale and raises.
     """
     add_missing_carriers(n, carriers)
-    use_interconnection = renewable_interconnection_enabled(config["costs"].get("regional_multipliers"))
+    use_interconnection = renewable_interconnection_enabled(config["costs"])
     interconnection_carriers = set()
 
     # Check if we're using horizon-specific profiles
@@ -933,6 +981,12 @@ def attach_wind_and_solar(
                         )
                         if RENEWABLE_INTERCONNECTION_COL in ds:
                             interconnection_bus = ds[RENEWABLE_INTERCONNECTION_COL].to_pandas().rename(index=str)
+                            if use_interconnection:
+                                check_profile_reinforcement(
+                                    ds[RENEWABLE_INTERCONNECTION_COL].attrs,
+                                    interconnection_reinforcement,
+                                    getattr(input_profiles, profile_attr),
+                                )
 
                     # Get profile for this horizon — index already at bus level
                     horizon_profile = ds["profile"].transpose("time", "bus").to_pandas()
@@ -990,6 +1044,12 @@ def attach_wind_and_solar(
                 bus_profiles = broadcast_investment_horizons_index(n, bus_profiles)
                 if RENEWABLE_INTERCONNECTION_COL in ds:
                     interconnection_bus = ds[RENEWABLE_INTERCONNECTION_COL].to_pandas().rename(index=str)
+                    if use_interconnection:
+                        check_profile_reinforcement(
+                            ds[RENEWABLE_INTERCONNECTION_COL].attrs,
+                            interconnection_reinforcement,
+                            getattr(input_profiles, "profile_" + car),
+                        )
 
         if use_interconnection and interconnection_bus is not None:
             interconnection_bus = interconnection_bus.reindex(pd.Index(bus_list))
@@ -2335,6 +2395,7 @@ def main(snakemake):
         renewable_carriers,
         extendable_carriers,
         snakemake.config,
+        interconnection_reinforcement=snakemake.params.interconnection_reinforcement,
     )
     renewable_carriers = list(
         set(snakemake.config["electricity"]["renewable_carriers"]).intersection(
@@ -2397,30 +2458,7 @@ def main(snakemake):
 
     update_p_nom_max(n)
 
-    # Regional capital costs. Carriers mapped in costs.regional_multipliers get the
-    # ReEDS county overnight-capex multiplier (FOM untouched); every other carrier
-    # keeps the EIA state-level locational multiplier below.
-    bus_multipliers = build_bus_multipliers(
-        n,
-        params.costs.get("regional_multipliers"),
-        snakemake.input.get("reg_cap_cost_diff"),
-        snakemake.input.get("county_shapes"),
-    )
-    reeds_carriers = apply_regional_multipliers(n, costs, bus_multipliers)
-
-    # Wind/solar priced with the ReEDS per-site interconnection cost take their
-    # regional differentiation from it, as in ReEDS; the EIA state multiplier would
-    # also rebuild capital_cost from the uniform ATB value and drop that cost.
-    for carrier, multiplier_data in const.CAPEX_LOCATIONAL_MULTIPLIER.items():
-        if carrier in interconnection_carriers:
-            logger.info("%s carries the ReEDS interconnection cost; skipping its EIA state multiplier.", carrier)
-            continue
-        if carrier in reeds_carriers or n.generators.query(f"carrier == '{carrier}'").empty:
-            continue
-        multiplier_file = snakemake.input[f"gen_cost_mult_{multiplier_data}"]
-        df_multiplier = pd.read_csv(multiplier_file)
-        df_multiplier = clean_locational_multiplier(df_multiplier)
-        update_capital_costs(n, carrier, costs, df_multiplier)
+    apply_capex_multipliers(n, costs, params.costs, snakemake.input, interconnection_carriers)
 
     if params.conventional["dynamic_fuel_price"].get("enable", False):
         logger.info("Applying dynamic fuel pricing to conventional generators")
