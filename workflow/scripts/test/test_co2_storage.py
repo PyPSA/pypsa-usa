@@ -17,6 +17,7 @@ import pytest
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from _helpers import get_multiindex_snapshots
 from add_extra_components import add_co2_network, add_co2_storage, add_dac
+from opts._helpers import get_region_buses
 
 GAS, COAL = 0.2, 0.3  # t CO2 / MWh_th
 COSTS = pd.DataFrame({"co2_emissions": [GAS, COAL]}, index=["gas", "coal"])
@@ -99,6 +100,47 @@ def sector_network():
 
 
 # electricity-only studies
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [
+        {"reeds_state": ["UT", "UT"]},
+        {
+            "reeds_state": ["UT", "CO"],
+            "reeds_zone": ["z1", "z2"],
+            "nerc_reg": ["n1", "n2"],
+            "country": ["US", "US"],
+            "region": ["r1", "r2"],
+        },
+    ],
+    ids=["state-only", "multiple-regions"],
+)
+def test_cc_generators_keep_their_regions(elec_network, storage_csv, regions):
+    """Splitting the plant buses must preserve regional generator membership."""
+    n = elec_network
+    for column, labels in regions.items():
+        n.buses[column] = labels
+    n.buses["interconnect"] = "Western"
+    n.buses["x"] = [-111.0, -109.0]
+    n.buses["y"] = [39.0, 40.0]
+    original = n.generators.bus.copy()
+
+    def members(region):
+        buses = get_region_buses(n, [region]).index
+        return set(n.generators.index[n.generators.bus.isin(buses)])
+
+    labels = {label for values in regions.values() for label in values}
+    before = {region: members(region) for region in labels | {"western", "all"}}
+    assert len(before["UT"]) == (3 if regions["reeds_state"][1] == "UT" else 2)
+    add_co2_storage(n, config(), storage_csv, COSTS, sector=False)
+
+    for region, expected in before.items():
+        assert members(region) == expected
+    for plant, node in original.items():
+        assert n.generators.at[plant, "bus"] == plant
+        assert n.buses.at[plant, "carrier"] == n.generators.at[plant, "carrier"]
+        assert n.buses.loc[plant, ["x", "y"]].equals(n.buses.loc[node, ["x", "y"]])
 
 
 def test_cc_generators_vent_and_capture_at_their_node(elec_network, storage_csv):
