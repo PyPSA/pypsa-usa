@@ -477,6 +477,17 @@ def add_ERM_constraints(n, snapshots, config=None, snakemake=None, regional_erm_
         logger.info("No ERM configuration provided. Using default: {'all': 0.15}")
         erm_dict = default_erm
 
+    # A null margin switches a region off. A scenario overlay is merged into the
+    # default config key by key, so `all: null` is the only way for it to drop the
+    # default's system-wide entry when it sets regional margins instead.
+    disabled = [region for region, value in erm_dict.items() if value is None]
+    if disabled:
+        logger.info(f"ERM disabled (null margin) for: {disabled}")
+        erm_dict = {region: value for region, value in erm_dict.items() if value is not None}
+    if not erm_dict:
+        logger.warning("Every ERM margin is null: no ERM constraint is added.")
+        return
+
     # Identify planning horizons where fossil cannot count toward ERM (CO2 limit = 0)
     zero_emission_periods = get_zero_emission_periods(n, config)
     emitting_carriers = set(n.carriers.index[n.carriers.co2_emissions.fillna(0) > 0])
@@ -492,6 +503,7 @@ def add_ERM_constraints(n, snapshots, config=None, snakemake=None, regional_erm_
         region_buses = get_region_buses(n, region_list)
 
         if region_buses.empty:
+            logger.warning(f"ERM region '{region_name}' matches no buses: no ERM constraint is added for it.")
             continue
 
         logger.info(f"Adding ERM constraint for {region_name} with reserve level {erm_value}")

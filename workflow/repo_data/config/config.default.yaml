@@ -203,6 +203,9 @@ electricity:
 
   erm:                                     # Energy Reserve Margin — only consumed when the ERM opt is enabled
     all: 0.15                              # default ERM applied to every region (fraction of annual energy)
+    # Regional margins instead: set `all: null` next to them. Mappings merge, so
+    # leaving `all` out of an overlay keeps this entry AND adds the regional ones.
+    # MISO: 0.183
 
   # ---------------- Policy & emissions ----------------
   # co2base: 2.4e9                       # OPTIONAL: reference CO2 budget (tCO2/yr) scaled by the Co2L<x> opt; required by Co2L<x>
