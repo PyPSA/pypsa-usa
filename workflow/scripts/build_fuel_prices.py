@@ -136,7 +136,7 @@ def build_state_power_prices(
         # wholesale prices; warn loudly here so the empty tables are not a surprise.
         logger.warning(
             "Dynamic fuel pricing is enabled but no EIA API key is configured "
-            "(config api: eia: or $EIA_API_KEY). Writing empty state price tables; "
+            "(EIA_API_KEY in .env or the shell). Writing empty state price tables; "
             "add_electricity will fail if wholesale prices are required.",
         )
         return pd.DataFrame(index=sns), pd.DataFrame(index=sns)

@@ -30,7 +30,6 @@ LAYERS = [
     "config.slurm.yaml",
     "config.common.yaml",
     "config.plotting.yaml",
-    "config.api.yaml",
     "config.sector.yaml",
     "config.default.yaml",
 ]

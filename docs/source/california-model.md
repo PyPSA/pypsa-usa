@@ -5,8 +5,7 @@ PyPSA-USA ships a maintained, runnable California-only configuration at
 `workflow/repo_data/config/config.california.yaml`. It is a sparse overlay on the layered base
 config and is run in place, with `--configfile repo_data/config/config.california.yaml`; it is
 *not* copied into `workflow/config/` by `init_pypsa_usa.sh`, which seeds only the four
-per-user files (`config.default.yaml`, `config.api.yaml`, `config.slurm.yaml`,
-`config.sector.yaml`). This page is
+per-user files (`config.default.yaml`, `config.slurm.yaml`, `config.sector.yaml`) and `.env`. This page is
 the reference for that configuration: what data goes into it, which weather years are
 available for each ingredient, and which simplifications the results carry.
 
@@ -37,7 +36,7 @@ Zenodo. Imports are priced at a **flat `imports: costs: 60` \$/MWh**, so no EIA 
 for import prices; the `wholesale` setting is available but the EIA series it pulls is
 retail-priced ([issue #807](https://github.com/PyPSA/pypsa-usa/issues/807)). Exports are left
 at the base default `exports: costs: wholesale`, which does call the EIA API, so a key in
-`workflow/config/config.api.yaml` (or `$EIA_API_KEY`) is still required unless exports are
+`.env` (or `$EIA_API_KEY`) is still required unless exports are
 given a flat price too.
 
 Scenario settings as shipped: `interconnect: western`, `simpl: 75`, `clusters: 4`,
@@ -56,7 +55,7 @@ Scenario settings as shipped: `interconnect: western`, `simpl: 75`, `clusters: 4
 | **Transmission backbone** | ReEDS/NARIS zonal network | `model_topology: transmission_network: reeds` | `workflow/repo_data/ReEDS_Constraints/transmission/` |
 | **Trade capacity** | NARIS AC flowgate ratings on the footprint boundary | `imports/exports: capacity_limit: true` | `transmission_capacity_init_AC_ba_NARIS2024.csv` (or `..._county_...` at county resolution) |
 | **Trade interface caps** | CPUC RESOLVE aggregate CAISO interface limits | `model_topology: interface_transmission_limits: true` | `config/policy_constraints/transmission_interface_limits.csv` |
-| **Trade prices** | Imports: flat \$60/MWh. Exports: EIA wholesale electricity prices for the weather year (`wholesale` is available for imports too, but is retail-priced — [#807](https://github.com/PyPSA/pypsa-usa/issues/807)) | `imports: costs: 60`; `exports: costs: wholesale` | flat value in the config; EIA API (`config/config.api.yaml`) for exports |
+| **Trade prices** | Imports: flat \$60/MWh. Exports: EIA wholesale electricity prices for the weather year (`wholesale` is available for imports too, but is retail-priced — [#807](https://github.com/PyPSA/pypsa-usa/issues/807)) | `imports: costs: 60`; `exports: costs: wholesale` | flat value in the config; EIA API (`EIA_API_KEY` in `.env`) for exports |
 | **Out-of-state contracts** | CPUC ledger of physically out-of-state units serving California load (75 rows, 11,173 MW) | `electricity: remote_contracted_resources: enable: true` | `workflow/repo_data/CPUC/servm_out_of_state_units.csv` |
 | **Emissions limit** | CARB 2022 Scoping Plan AB 32 trajectory, annual 2025-2050, import emissions factor 0.428 tCO2/MWh | `REM` token in `{opts}`; `electricity: regional_Co2_limits` | `config/policy_constraints/regional_Co2_limits.csv` (`CA_AB32` rows) |
 | **Benchmark reference** | CPUC Baseline Generator List (`BaselineGeneratorList_CAISO.xlsx`), plus the out-of-state exclusion ledger | `run: benchmark_cpuc: true` | `data/cpuc/BaselineGeneratorList_CAISO.xlsx`, `workflow/repo_data/CPUC/servm_benchmark_regions.csv`, `servm_tech_map.csv` |

@@ -51,7 +51,6 @@ import constants
 import numpy as np
 import pandas as pd
 import requests
-import yaml
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
@@ -2076,12 +2075,7 @@ class _ElectricPowerOperationalData(DataExtractor):
 
 
 if __name__ == "__main__":
-    # $EIA_API_KEY wins over the yaml, matching workflow/Snakefile.
     api = os.environ.get("EIA_API_KEY")
-    if not api:
-        with open("./../config/config.api.yaml") as file:
-            yaml_data = yaml.safe_load(file)
-        api = yaml_data["api"]["eia"]
     print(
         ElectricPowerData(
             "electric_power",

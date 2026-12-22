@@ -64,6 +64,7 @@ dependencies:
 - matplotlib==3.9.3
 - plotly==5.17.0
 - pyomo==6.6.1
+- python-dotenv>=1.0.1
 - graphviz
 
 # Keep in conda environment when calling ipython
