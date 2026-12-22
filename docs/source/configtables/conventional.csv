@@ -5,7 +5,7 @@ dynamic_fuel_price,,,
 -- enable,bool,"{true, false}","Use time-varying historical fuel prices for existing conventional generators instead of the annual AEO and ATB prices."
 -- pudl,bool,"{true, false}","Use plant-level monthly fuel costs from PUDL. Only read when ``enable`` is true."
 -- wholesale,bool,"{true, false}","Use state and balancing-area prices for gas and coal plants; needs an EIA API key. Only read when ``enable`` is true."
-ambient_derate,,,
--- enable,bool,{false},"Reserved for ambient-temperature capacity derates of thermal units. Not implemented: setting it to true raises ``NotImplementedError``."
--- source,str,{cpuc_servm},"Source of the derate profiles (reserved)."
--- replaces_seasonal_derate,bool,{true},"The ambient derate is meant to replace the EIA-860 seasonal derate, never to stack on it (reserved)."
+ambient_derate,,,"Temperature-dependent forced outage derate of thermal units: ``p_max_pu(t) = 1 - FOR(T(t))`` at the area-weighted air temperature of the unit's bus region. See :ref:`capacity_derates`."
+-- enable,bool,"{true, false}","On by default. Derate the gas, coal, oil, biomass, waste and nuclear carriers (existing, new and retrofits) by the hourly temperature. Replaces their EIA-860 seasonal derate. Cannot be combined with ``ucap: enable: true``. Builds the bus temperatures (``build_bus_temperature``) from the atlite cutout of the weather year, which is retrieved also with ``renewable: dataset: godeeep``."
+-- source,--,"One of {``murphy2019``, ``cpuc_servm``}","``murphy2019``: forced outage rate by prime mover from Murphy et al. (2019) as ReEDS uses it, interpolated linearly, extrapolated linearly beyond -15 to 35 °C and capped at 0.4. ``cpuc_servm`` (CPUC SERVM unit-specific derates) is reserved and raises ``NotImplementedError``."
+-- replaces_seasonal_derate,bool,true,Must be true: the ambient derate is never stacked on the EIA-860 seasonal derate.

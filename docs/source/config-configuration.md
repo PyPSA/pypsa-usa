@@ -547,7 +547,7 @@ created along the offshore shapes.
 (conventional_cf)=
 ## `conventional`
 
-Options for existing conventional (thermal) generators: unit commitment, must-run minimum loading and time-varying fuel prices. All of them are off by default.
+Options for conventional (thermal) generators: unit commitment, must-run minimum loading, time-varying fuel prices and the ambient-temperature derate. The first three apply to existing units and are off by default; the ambient derate is on by default, applies to new units too, and is described under [Capacity Derates](#capacity_derates).
 
 ```{eval-rst}
 .. literalinclude:: ../../workflow/repo_data/config/config.default.yaml
@@ -746,7 +746,9 @@ Processed cost tables are written to `resources/costs/costs_{year}.csv`.
 The `ucap` section applies an Unforced Capacity (UCAP) derate to conventional generators for
 resource-adequacy accounting: each carrier's capacity is derated by its Forced Outage Rate (FOR),
 implemented as `p_max_pu = 1 - FOR`. Enable it when reserve-margin constraints should be met with
-outage-derated rather than installed capacity. Rates are given in percent per carrier.
+outage-derated rather than installed capacity. Rates are given in percent per carrier. It cannot
+be combined with `conventional: ambient_derate`, the hourly temperature-dependent version of the
+same derate, which is on by default: set its `enable: false` to use `ucap`.
 
 ```{eval-rst}
 .. literalinclude:: ../../workflow/repo_data/config/config.common.yaml

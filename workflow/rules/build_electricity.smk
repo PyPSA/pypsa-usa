@@ -1354,6 +1354,35 @@ def flowgates_for_extra_components(wildcards):
         return "repo_data/ReEDS_Constraints/transmission/transmission_capacity_init_AC_ba_NARIS2024.csv"
 
 
+rule build_bus_temperature:
+    params:
+        snapshots=config["snapshots"],
+        # the weather year need not be the snapshot year (2012 weather on 2019
+        # snapshots, for example); the first one is used, as for the renewables
+        weather_year=config["renewable_weather_years"][0],
+    input:
+        regions_onshore=GEOSPATIAL
+        + "{interconnect}/regions_onshore_s{simpl}_{clusters}.geojson",
+        cutout="cutouts/"
+        + CDIR
+        + "usa_era5_"
+        + str(config["renewable_weather_years"][0])
+        + ".nc",
+    output:
+        temperature=TEMPERATURE + "{interconnect}/temp_air_bus_s{simpl}_c{clusters}.nc",
+    log:
+        LOGS + "{interconnect}/build_bus_temperature_s{simpl}_c{clusters}.log",
+    benchmark:
+        BENCHMARKS + "{interconnect}/build_bus_temperature/s{simpl}_c{clusters}"
+    threads: 1
+    resources:
+        mem_mb=8000,
+    conda:
+        "../envs/environment.yaml"
+    script:
+        "../scripts/build_bus_temperature.py"
+
+
 rule add_extra_components:
     input:
         **{
@@ -1383,6 +1412,18 @@ rule add_extra_components:
         ),
         county_shapes=DATA + "counties/cb_2020_us_county_500k.shp",
         reg_cap_cost_diff=reg_cap_cost_diff_input(),
+        # conventional.ambient_derate: Murphy et al. (2019) forced outage curves
+        # and the area-weighted air temperature of each clustered bus
+        outage_curves=(
+            "repo_data/plants/outage_forced_temperature_murphy2019.csv"
+            if ambient_derate_on()
+            else []
+        ),
+        bus_temperature=(
+            TEMPERATURE + "{interconnect}/temp_air_bus_s{simpl}_c{clusters}.nc"
+            if ambient_derate_on()
+            else []
+        ),
     params:
         retirement=config["electricity"].get("retirement", "technical"),
         demand_response=config["electricity"].get("demand_response", {}),
