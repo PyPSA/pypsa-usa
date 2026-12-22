@@ -423,6 +423,66 @@ def blank_placeholder_constraint_buses(n: pypsa.Network) -> None:
     static["bus"] = bus.where(bus.map(lambda b: isinstance(b, str)), "")
 
 
+def _stash_prior_dispatch(n: pypsa.Network) -> dict:
+    """Take the stored dispatch that pypsa reads as ramp history out of the network.
+
+    Solving one investment period of a multi-period network looks to pypsa like a
+    rolling-horizon window: its ramp constraints then start from the stored
+    dispatch of the snapshot before the window, here the last hour of the previous
+    period, ten years earlier. A unit whose capacity fell between the periods can
+    then not ramp down far enough, and the period is infeasible. With the frame
+    empty, pypsa starts the period from ``p_init`` (unset: no ramp limit on the
+    first snapshot), as it does the first period: every period then starts from
+    the static initial state, so a unit with ``up_time_before`` 0 (set under
+    ``electricity.unit_commitment``) starts each period at zero output. Bus ``p``
+    and ``v_ang``, which pypsa rebuilds for all snapshots from these frames, are
+    kept too.
+
+    Not handled: committable units. pypsa's minimum up and down time constraints
+    still read the stored ``status`` of the previous period, while the ramp and
+    start-up constraints now start from the static initial state. Nor the
+    iterative transmission solve (``skip_iterations: false``): pypsa refills the
+    frames with zeros between its iterations, so the later iterations ramp the period's first snapshot up from zero, which is infeasible
+    for a unit whose ``p_min_pu`` exceeds its ``ramp_limit_up``.
+    """
+    stash = {}
+    for c in n.components:
+        if {"ramp_limit_up", "ramp_limit_down"}.isdisjoint(c.static.columns):
+            continue
+        attr = "p0" if c.name in n.branch_components else "p"
+        df = c.dynamic.get(attr)
+        if df is None or df.empty:
+            continue
+        stash[(c.name, attr)] = df
+        c.dynamic[attr] = df.iloc[:, :0]
+    if stash:
+        for attr in ("p", "v_ang"):
+            stash[("Bus", attr)] = n.components["Bus"].dynamic[attr]
+    return stash
+
+
+def _restore_prior_dispatch(n: pypsa.Network, stash: dict, sns_horizon: pd.Index) -> None:
+    """Put the stashed dispatch back for every snapshot outside ``sns_horizon``.
+
+    Rows of ``sns_horizon`` keep what the solve just wrote; if it wrote nothing
+    (failed solve), the stashed frame comes back unchanged.
+    """
+    for (name, attr), old in stash.items():
+        c = n.components[name]
+        new = c.dynamic[attr]
+        if new.empty:
+            c.dynamic[attr] = old
+            continue
+        if not new.index.equals(n.snapshots):
+            # pypsa writes bus v_ang for the solved snapshots only when no
+            # sub-network has more than one bus (a transport model)
+            new = new.reindex(n.snapshots)
+        outside = ~new.index.isin(sns_horizon)
+        merged = new.copy()
+        merged.loc[outside] = old.reindex(index=new.index, columns=new.columns, fill_value=0.0).loc[outside]
+        c.dynamic[attr] = merged
+
+
 def solve_network(n, config, solving, opts="", **kwargs):
     set_of_options = solving["solver"]["options"]
     cf_solving = solving["options"]
@@ -477,7 +537,11 @@ def solve_network(n, config, solving, opts="", **kwargs):
                 if "REM" in opts and "sector" not in opts:
                     check_zero_emission_feasibility(n, planning_horizon, config, snapshots=sns_horizon)
 
-                run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
+                stash = _stash_prior_dispatch(n) if i > 0 else {}
+                try:
+                    run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs)
+                finally:
+                    _restore_prior_dispatch(n, stash, sns_horizon)
                 record_period_capacity(n, planning_horizon)
 
                 logger.info(f"Preparing brownfield from {planning_horizon}")

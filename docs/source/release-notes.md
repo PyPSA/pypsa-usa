@@ -82,6 +82,17 @@
 
 These change results for the runs they affect.
 
+- **A myopic run no longer ramps the first snapshot of a period from the last snapshot
+  of the previous period.** Solving one investment period of a multi-period network looks
+  to pypsa like a rolling-horizon window, so the ramp limits of the period's first snapshot
+  started from the dispatch stored ten years earlier. A unit whose capacity fell between
+  the periods by more than its ramp limit allows (retired, or handed over at a lower
+  capacity) made the period infeasible. `solve_network` now takes that dispatch out of the
+  network around each later period's solve and puts the earlier periods' rows back
+  afterwards, so every period starts from the static initial state, as the first does.
+  Results of myopic runs with ramp-limited units can change. Not handled: committable
+  units, whose minimum up and down times still read the previous period's status, and
+  `skip_iterations: false`.
 - **The ReEDS wind and solar interconnection cost leaves out network reinforcement on
   county networks** (issue #1015). With
   `costs: regional: renewable_interconnection_costs: enable: true` the per-site cost was
