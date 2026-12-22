@@ -1,7 +1,16 @@
 ,Unit,Value,Description
-simplify_network:,,,"Settings for the kmeans pre-clustering stage at the ``{simpl}`` wildcard. Naming trap: this config block feeds the rule named ``cluster_resources`` — the historical rule name ``simplify_network`` no longer exists."
--- weighting_strategy,str,"{population, demand-capacity}","When building multiple networks, use 'population' if you want to ensure the clusters are assigned constant names."
--- algorithm,str,"{kmeans, modularity}",Clustering algorithm for the pre-clustering stage (HAC has been removed).
+simplify_network:,,,"Settings for the pre-clustering stage at the ``{simpl}`` wildcard. Naming trap: this config block feeds the rule named ``cluster_resources`` — the historical rule name ``simplify_network`` no longer exists."
+-- weighting_strategy,str,"{population, demand-capacity, resource}","``population`` and ``demand-capacity`` both run a k-means weighted by ``load_weight`` at this stage (loads are not attached yet). ``resource`` groups substations by renewable resource quality, see :ref:`simpl-resource-regions`. When building multiple networks, use 'population' if you want to ensure the clusters are assigned constant names."
+-- algorithm,str,"{kmeans, modularity}",Clustering algorithm for the population pre-clustering (HAC has been removed). Ignored by ``resource``.
+-- resource_weighting,,,"Read only when ``weighting_strategy: resource``. The clustering carriers are ``electricity.renewable_carriers`` minus ``hydro``."
+-- resource_weighting --> base_weather_year,--,"int or ``null``","``null`` (default): the GODEEEP capacity-factor file the run already uses (first planning horizon). A year: the historical file of that year, which a ``godeeep_cf_registry`` source must serve."
+-- resource_weighting --> resource_share,p.u.,"[0, 1]","Weight of renewable potential energy against population share; default 0.8."
+-- resource_weighting --> offshore_share,p.u.,"[0, 1)","Share of the resource weight given to the offshore carriers together; onshore carriers split the rest equally. Default 0.1."
+-- resource_weighting --> partition,str,"{hac, kmeans}","``hac``: Ward clustering of daily capacity-factor profiles under a contiguity constraint (default). ``kmeans``: weighted k-means on position plus annual capacity factor (ReEDS transport model only when ``cf_feature_km`` > 0)."
+-- resource_weighting --> cf_resolution,str,"{daily, hourly}","Steps of the capacity-factor profiles clustered by ``hac``; default ``daily``."
+-- resource_weighting --> connectivity,str,"{polygon, grid}","Contiguity of ``hac`` regions: touching substation polygons (default) or lines and links."
+-- resource_weighting --> polygon_buffer_m,m,float,"Polygons within this distance count as touching; default 1000."
+-- resource_weighting --> cf_feature_km,km,float,"``kmeans`` only: km of distance one percentage point of capacity factor is worth; default 10."
 cluster_network:,,,"Settings for the final clustering stage at the ``{clusters}`` wildcard."
 -- weighting_strategy,str,"{population, demand-capacity}","When building multiple networks, use 'population' if you want to ensure the clusters are assigned constant names."
 -- algorithm,str,"{kmeans, modularity}",Clustering algorithm for the final clustering stage (HAC has been removed).

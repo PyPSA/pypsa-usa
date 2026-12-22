@@ -21,6 +21,7 @@ from pathlib import Path
 
 from _helpers import configure_logging, validate_checksum
 from godeeep_cf_registry import CfResolution, cf_filename, load_sources, resolve_cf
+from simpl_weighting_config import cf_request_config
 from zenodo_downloader import ZenodoScenarioDownloader
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,13 @@ def resolve_request(config, scenario: str, cf_file: str) -> CfResolution:
     technology, wind_height, year = parse_cf_file(cf_file)
     requested = cf_filename(technology, wind_height, scenario, year)
 
-    resolution = resolve_cf(config, pypsa_technology(technology), planning_horizon=year)
+    # A pinned resource_weighting.base_weather_year asks for a historical year
+    # the config does not name; that request alone resolves as its own year.
+    resolution = resolve_cf(
+        cf_request_config(config, scenario, year),
+        pypsa_technology(technology),
+        planning_horizon=year,
+    )
 
     if (resolution.scenario, resolution.filename) != (scenario, requested):
         raise ValueError(

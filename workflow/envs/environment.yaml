@@ -59,6 +59,8 @@ dependencies:
 - netcdf4==1.6.4
 - networkx==3.1
 - scipy==1.14.1
+- scikit-learn
+- threadpoolctl
 - shapely==2.0.2
 - progressbar2==4.3.2
 - matplotlib==3.9.3
