@@ -13,10 +13,12 @@ No seeding step: ``workflow/Snakefile`` reads its whole layered base and the
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 WORKFLOW_DIR = Path(__file__).resolve().parents[2] / "workflow"
 
@@ -37,6 +39,22 @@ CALIFORNIA_COUNTY_OVERRIDE = [
 LOCAL_MIRROR_OVERRIDE = ["godeeep_cf_registry={local_root: /path/to/godeeep_mirror}"]
 
 
+# A dry run writes a clustering.resolution stamp file for the block it resolves
+# (one file per block, so it cannot make a finished run stale). The cases below
+# that change the block use their own run name, so nothing of theirs lands in
+# the resources of a real ``test`` run.
+DRYRUN_RUN = "pytest-resolution-dryrun"
+DRYRUN_RUN_OVERRIDE = f"run={{name: {DRYRUN_RUN}}}"
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _remove_dryrun_run_resources():
+    path = WORKFLOW_DIR / "resources" / DRYRUN_RUN
+    shutil.rmtree(path, ignore_errors=True)
+    yield
+    shutil.rmtree(path, ignore_errors=True)
+
+
 @pytest.mark.fast
 @pytest.mark.parametrize(
     "configfile,target,overrides",
@@ -52,6 +70,18 @@ LOCAL_MIRROR_OVERRIDE = ["godeeep_cf_registry={local_root: /path/to/godeeep_mirr
             "repo_data/config/config.california.yaml",
             "cluster_network",
             CALIFORNIA_COUNTY_OVERRIDE + LOCAL_MIRROR_OVERRIDE,
+        ),
+        # clustering.resolution: a numeric {clusters} with a non-default block,
+        # and a deprecated letter (translated into its block, with a warning).
+        (
+            "repo_data/config/config.test.yaml",
+            "cluster_network",
+            ["clustering={resolution: {existing: {thermal: base, storage: base}}}", DRYRUN_RUN_OVERRIDE],
+        ),
+        (
+            "repo_data/config/config.test.yaml",
+            "cluster_network",
+            ["scenario={clusters: ['4a']}", DRYRUN_RUN_OVERRIDE],
         ),
     ],
     ids=lambda v: "+".join(v) if isinstance(v, list) else v,
@@ -116,6 +146,164 @@ def test_mirror_only_year_without_local_root_fails_at_parse_time():
     assert "2019" in output
     assert "config/config.site.yaml" in output
     assert "GODEEEP_LOCAL_ROOT" in output
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        (["clustering={resolution: {new_build: {thermal: base}}}"], "clustering.resolution.new_build.thermal"),
+        (
+            ["scenario={clusters: ['4m']}", "clustering={resolution: {existing: {thermal: resource_region}}}"],
+            "set either the suffix or",
+        ),
+    ],
+)
+def test_bad_resolution_block_fails_at_parse_time(overrides, message):
+    result = subprocess.run(
+        ["snakemake", "-n", "--configfile", "repo_data/config/config.test.yaml", "--quiet", "--config", *overrides],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert message in result.stdout + result.stderr
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize("target", ["docs_figures", "docs_simpl_resolutions"])
+def test_docs_figure_targets_resolve_with_the_tutorial_block(target):
+    """The docs figures ask for lettered ``{clusters}`` networks (``4m``, ``4c``, ``4a``) while
+    ``config.tutorial.yaml`` carries its own ``clustering.resolution`` block. A lettered target
+    outside ``scenario.clusters`` takes the block of its letter, so the DAG resolves.
+    """
+    result = subprocess.run(
+        [
+            "snakemake",
+            "-n",
+            target,
+            "--configfile",
+            "repo_data/config/config.tutorial.yaml",
+            "--quiet",
+            "--config",
+            DRYRUN_RUN_OVERRIDE,
+        ],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr + "\n".join(result.stdout.splitlines()[-50:])
+    assert re.search(rf"^{target}\s+1$", result.stdout, re.MULTILINE)
+    assert re.search(r"^cluster_network\s+[2-9]$", result.stdout, re.MULTILINE)
+
+
+STAMP_RUN = "pytest-resolution-stamp"
+
+
+@pytest.fixture
+def stamp_dir():
+    """The run's resources folder, removed before and after (a dry run leaves stamp files there)."""
+    path = WORKFLOW_DIR / "resources" / STAMP_RUN
+    shutil.rmtree(path, ignore_errors=True)
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _dryrun_cluster_network(block, mode="-n"):
+    overrides = [f"run={{name: {STAMP_RUN}}}"]
+    if block:
+        overrides.append(f"clustering={{resolution: {block}}}")
+    result = subprocess.run(
+        [
+            "snakemake",
+            mode,
+            "--configfile",
+            "repo_data/config/config.test.yaml",
+            "--until",
+            "cluster_network",
+            "--rerun-triggers",
+            "mtime",
+            "--config",
+            *overrides,
+        ],
+        cwd=WORKFLOW_DIR,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr + "\n".join(result.stdout.splitlines()[-50:])
+    return result.stdout
+
+
+def _stamp_input(out):
+    """The stamp file among the inputs of cluster_network in a dry-run listing."""
+    match = re.search(r"^rule cluster_network:\n\s*input: (.*)$", out, re.MULTILINE)
+    assert match, out[-2000:]
+    stamps = re.findall(rf"resources/{STAMP_RUN}/networks/\S+\.resolution_stamp\.[0-9a-f]{{10}}\.yaml", match.group(1))
+    assert len(stamps) == 1, match.group(1)
+    return WORKFLOW_DIR / stamps[0]
+
+
+def _state(path):
+    return path.read_text(), path.stat().st_mtime_ns
+
+
+def _age(*paths):
+    for path in paths:
+        old = path.stat().st_mtime_ns - 10**10
+        os.utime(path, ns=(old, old))
+
+
+@pytest.mark.fast
+def test_resolution_stamp_follows_the_block_the_network_was_built_with(stamp_dir):
+    """cluster_network reads a stamp of the resolved block and records, next to its network, the
+    block it clustered with. The stamp of a block is written anew (so cluster_network is due, also
+    under ``--rerun-triggers mtime``) unless the record holds that block. Each block has its own
+    stamp file, so planning with another block (``-n``, ``--d3dag`` ...) leaves a finished run as it is.
+    """
+    other = "{existing: {thermal: base}}"
+
+    # never built: a stamp for the block, no record
+    stamp_a = _stamp_input(_dryrun_cluster_network(None))
+    record = stamp_a.with_name(stamp_a.name.split(".resolution_stamp.")[0] + ".resolution.yaml")
+    assert not record.exists()
+    default = yaml.safe_load(stamp_a.read_text())
+    assert default["existing"] == {
+        "hydro": "base",
+        "renewable": "resource_region",
+        "storage": "cluster",
+        "thermal": "cluster",
+    }
+    assert default["source"] == "config"
+
+    # what cluster_network leaves: the record of the block, written after the stamp
+    record.write_text(stamp_a.read_text())
+    _age(stamp_a, record)
+    built = _state(stamp_a), _state(record)
+
+    # the same block again: the same stamp, untouched
+    assert _stamp_input(_dryrun_cluster_network(None)) == stamp_a
+    assert (_state(stamp_a), _state(record)) == built
+
+    # another block: its own, new stamp; the built run is as it was, whatever the mode
+    stamp_b = _stamp_input(_dryrun_cluster_network(other))
+    assert stamp_b != stamp_a
+    assert yaml.safe_load(stamp_b.read_text())["existing"]["thermal"] == "base"
+    _dryrun_cluster_network(other, mode="--d3dag")
+    _dryrun_cluster_network(other, mode="--summary")
+    assert (_state(stamp_a), _state(record)) == built
+    assert _stamp_input(_dryrun_cluster_network(None)) == stamp_a
+    assert (_state(stamp_a), _state(record)) == built
+
+    # the network rebuilt with the other block: going back to the first block is due again
+    record.write_text(stamp_b.read_text())
+    _age(stamp_b)
+    assert _stamp_input(_dryrun_cluster_network(other)) == stamp_b
+    assert stamp_b.stat().st_mtime_ns < record.stat().st_mtime_ns
+    assert _stamp_input(_dryrun_cluster_network(None)) == stamp_a
+    assert stamp_a.stat().st_mtime_ns > record.stat().st_mtime_ns
 
 
 @pytest.mark.fast

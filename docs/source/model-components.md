@@ -35,15 +35,15 @@ space at two configurable levels:
    `{simpl}` zones early in the pipeline. Renewable profiles, demand, and the
    generator fleet are all built at this resolution ({doc}`model-workflow`).
 2. **`{clusters}` — the transmission resolution.** The final clustering step reduces
-   the network to `{clusters}` zones, which is what the optimization sees. A letter
-   suffix on the wildcard controls which *generator carriers* are aggregated into the
-   cluster buses: a plain integer aggregates all of them (one generator per carrier and
-   bus); `m` aggregates only the conventional carriers, so renewable generators move
-   onto the cluster bus but keep their distinct `{simpl}`-level resource zones; `c`
-   aggregates everything *except* the conventional carriers; and `a` aggregates none, so
-   every generator keeps its `{simpl}`-level resolution. Carriers listed under
-   `clustering: cluster_network: exclude_carriers` are never aggregated. See
-   {ref}`the clusters wildcard <clusters>`.
+   the network to `{clusters}` zones, which is what the optimization sees. Which assets
+   are merged onto the cluster buses is set per asset class by the
+   `clustering: resolution` block: each of existing thermal, renewable, hydro and storage
+   is kept per unit (`base`), merged per `{simpl}` region (`resource_region`) or merged per
+   cluster bus (`cluster`). The default merges existing thermal plants and storage per
+   cluster bus, keeps hydro plants, and keeps renewable generators on the cluster bus with
+   their distinct `{simpl}`-level resource zones. The suffix letters `m`/`s`/`c`/`a` that
+   used to encode this are deprecated and stand for fixed blocks (`m` is the default).
+   See {ref}`clustering-resolution`.
 
 :::{figure} _static/generated/network_aggregation.png
 :width: 100%
@@ -65,10 +65,13 @@ is one generator, coloured by whether its carrier is conventional or renewable/o
 sized by `p_nom`. An aggregated carrier has one generator per cluster bus and is drawn
 there; a carrier that was not aggregated keeps one generator per `{simpl}` resource zone
 (its `land_region`) and is drawn at that zone, even though it is electrically attached to
-the cluster bus. With a plain integer (left) every carrier collapses onto the four buses.
-With `m` the renewables stay spread over their 74 `{simpl}` zones while the conventional
-plants collapse; `c` is the mirror image; `a` aggregates nothing and both groups keep
-`{simpl}` resolution. Regenerate with `snakemake docs_figures`.
+the cluster bus. The panels are the plain integer, which takes the
+`clustering.resolution` block of the config (the tutorial's merges every asset class per
+cluster bus), and the blocks of the deprecated letters `m`, `c` and `a`, which
+`docs_figures` builds whatever the configured block is. `m` is the default block: the
+renewables stay spread over their 74 `{simpl}` zones while the conventional plants
+collapse; `c` is the mirror image; `a` keeps every generator below the cluster bus.
+Regenerate with `snakemake docs_figures`.
 :::
 
 :::{figure} _static/generated/simpl_resolutions.png
@@ -93,6 +96,17 @@ cluster crosses a boundary of that type. This is what lets
 state-level policies (RPS, emissions caps) and zonal interface limits stay well-defined
 on the clustered network: every bus belongs unambiguously to a state, REeDS zone, and
 balancing authority, recorded as bus attributes ({doc}`model-network-schema`).
+
+Every generator and storage unit also says where it sits below its cluster bus, in three
+string columns (`workflow/scripts/resource_region.py`). `resource_region` is the `{simpl}`
+bus id of the region the row keeps (empty when the row was merged per cluster bus, is a
+cluster-level candidate, or sits behind the model boundary); `region_level` is `simpl`,
+`cluster` or `external` (import generators and remote contracted units); `cf_source`
+(generators only) names the capacity-factor rows its `p_max_pu` comes from — its own
+`{simpl}` bus for a weather carrier, the borrowed bus (or `__mean__`) for a remote VRE unit,
+empty otherwise. The ids are opaque `{simpl}` bus names. The columns only describe the rows;
+no constraint, cost or aggregation reads them, and they are separate from `land_region`,
+which groups land-use limits.
 
 ## Temporal structure
 
