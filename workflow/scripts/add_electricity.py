@@ -2197,10 +2197,10 @@ def attach_hydro(
     Eastern interconnection these plants are the 96 on PreREISE's
     ``hps_plants_eastern`` list, which give no shape. Elsewhere, sites closer to
     an EIA pumped storage plant than to any conventional hydro plant give no shape.
-    Breakthrough spread each Western state's hydro energy over all of the state's
-    hydro Pmax, pumped storage included, so the shapes of a Western state are scaled
-    up by the state's Breakthrough Pmax over that Pmax less the state's EIA-860 2016
-    pumped storage capacity.
+    Breakthrough normalized each Western state's hydro profile by the state's EIA-860
+    2016 hydro capacity, pumped storage included, so the shapes of a Western state are
+    scaled up by that capacity over the same capacity less the state's EIA-860 2016
+    pumped storage.
     """
     add_missing_carriers(n, ["hydro"])
 
@@ -2229,16 +2229,15 @@ def attach_hydro(
         interconnect=("interconnect", "first"),
         state=("state", "first"),
     )
-    # Breakthrough spread each Western state's hydro energy over all of the state's
-    # hydro Pmax, pumped storage included; take that pumped storage (EIA-860 2016,
-    # the year of Breakthrough's Pmax) back out
-    total = sites[sites["interconnect"].ne("Eastern")].groupby("state")["Pmax"].sum()
-    ps_2016 = pd.read_csv(fn_eia_pumped_storage_2016, index_col="state")["ps_mw_2016"]
-    pumped_mw = ps_2016.reindex(total.index, fill_value=0.0)
-    undiluted = (total / (total - pumped_mw))[total > pumped_mw]
+    # Breakthrough normalized each Western state's hydro profile by the state's EIA-860
+    # 2016 hydro capacity, pumped storage included; take that pumped storage back out
+    western = sites.loc[sites["interconnect"].ne("Eastern"), "state"].unique()
+    eia_2016 = pd.read_csv(fn_eia_pumped_storage_2016, index_col="state").reindex(western)
+    total = eia_2016["hy_mw_2016"] + eia_2016["ps_mw_2016"]
+    undiluted = (total / (total - eia_2016["ps_mw_2016"])).dropna()
     logger.info(
-        f"Hydro shapes scaled up for pumped storage in the template Pmax: {undiluted[undiluted > 1].round(3).to_dict()}"
-    )
+        f"Hydro shapes scaled up for pumped storage in the 2016 hydro capacity: {undiluted[undiluted > 1].round(3).to_dict()}"
+    )a
     if not sites.empty and not pumped_storage.empty:
         to_pumped, _ = _nearest_km(sites, pumped_storage)
         to_conventional, _ = _nearest_km(sites, units)
