@@ -10,6 +10,7 @@ import os
 
 import constants as const
 import dill as pickle
+import duckdb
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -2169,6 +2170,38 @@ def _breakthrough_hydro_plants(
     )
 
 
+def _eia860_2016_hydro_capacity_by_state(pudl_path: str) -> pd.DataFrame:
+    """Operable conventional (``HY``) and pumped storage (``PS``) hydro nameplate in MW, by state name.
+
+    EIA-860 2016 as published by PUDL (``out_eia__yearly_generators``, generators reported
+    as existing in 2016), the year of Breakthrough's hydro profiles.
+    """
+    con = duckdb.connect(database=":memory:")
+    if pudl_path.startswith(("s3://", "http://", "https://")):
+        con.execute("INSTALL httpfs; LOAD httpfs;")
+    capacity = con.execute(
+        f"""
+        SELECT state, prime_mover_code, SUM(capacity_mw) AS capacity_mw
+        FROM read_parquet('{pudl_path}/out_eia__yearly_generators.parquet')
+        WHERE report_date = DATE '2016-01-01'
+            AND operational_status = 'existing'
+            AND prime_mover_code IN ('HY', 'PS')
+        GROUP BY state, prime_mover_code
+        """,
+    ).df()
+    capacity = capacity.pivot_table(
+        index="state",
+        columns="prime_mover_code",
+        values="capacity_mw",
+        aggfunc="sum",
+        fill_value=0.0,
+    )
+    capacity = capacity.reindex(columns=["HY", "PS"], fill_value=0.0).astype(float)
+    capacity.index = capacity.index.map(const.CODE_2_STATE)
+    capacity.columns.name = None
+    return capacity[capacity.index.notna()]
+
+
 def attach_hydro(
     n: pypsa.Network,
     plants: pd.DataFrame,
@@ -2179,7 +2212,7 @@ def attach_hydro(
     fn_be_plants: str,
     fn_be_buses: str,
     fn_be_zones: str,
-    fn_eia_pumped_storage_2016: str,
+    eia860_2016_hydro: pd.DataFrame,
 ):
     """Attach the existing conventional hydro fleet: EIA-860 units with Breakthrough hourly shapes.
 
@@ -2200,7 +2233,8 @@ def attach_hydro(
     Breakthrough normalized each Western state's hydro profile by the state's EIA-860
     2016 hydro capacity, pumped storage included, so the shapes of a Western state are
     scaled up by that capacity over the same capacity less the state's EIA-860 2016
-    pumped storage.
+    pumped storage. ``eia860_2016_hydro`` holds both capacities by state name, in
+    columns ``HY`` and ``PS`` (:func:`_eia860_2016_hydro_capacity_by_state`).
     """
     add_missing_carriers(n, ["hydro"])
 
@@ -2229,15 +2263,6 @@ def attach_hydro(
         interconnect=("interconnect", "first"),
         state=("state", "first"),
     )
-    # Breakthrough normalized each Western state's hydro profile by the state's EIA-860
-    # 2016 hydro capacity, pumped storage included; take that pumped storage back out
-    western = sites.loc[sites["interconnect"].ne("Eastern"), "state"].unique()
-    eia_2016 = pd.read_csv(fn_eia_pumped_storage_2016, index_col="state").reindex(western)
-    total = eia_2016["hy_mw_2016"] + eia_2016["ps_mw_2016"]
-    undiluted = (total / (total - eia_2016["ps_mw_2016"])).dropna()
-    logger.info(
-        f"Hydro shapes scaled up for pumped storage in the 2016 hydro capacity: {undiluted[undiluted > 1].round(3).to_dict()}"
-    )
     if not sites.empty and not pumped_storage.empty:
         to_pumped, _ = _nearest_km(sites, pumped_storage)
         to_conventional, _ = _nearest_km(sites, units)
@@ -2258,7 +2283,12 @@ def attach_hydro(
     time_col = pd.read_csv(fn_profiles_breakthrough, nrows=0).columns[0]
     profiles = pd.read_csv(fn_profiles_breakthrough, index_col=0, usecols=[time_col, *be_plants.index])
     profiles = profiles.T.groupby(be_plants["sub_id"]).sum().T
-    shapes = profiles.div(sites["Pmax"]).mul(sites["state"].map(undiluted).astype(float).fillna(1.0)).clip(upper=1.0)
+    hy, ps = eia860_2016_hydro["HY"], eia860_2016_hydro["PS"]
+    by_state = ((hy + ps) / hy)[hy > 0]  # states without conventional hydro keep their shapes
+    factor = sites["state"].map(by_state).where(sites["interconnect"].ne("Eastern")).astype(float).fillna(1.0)
+    applied = factor[factor > 1].groupby(sites["state"]).first().round(3).to_dict()
+    logger.info(f"Hydro shapes scaled up for pumped storage in the 2016 hydro capacity: {applied}")
+    shapes = profiles.div(sites["Pmax"]).mul(factor).clip(upper=1.0)
 
     distance, position = _nearest_km(units, sites)
     units["site"] = sites.index[position]
@@ -2497,7 +2527,7 @@ def main(snakemake):
         snakemake.input["be_plants_for_state"],
         snakemake.input["be_buses_for_state"],
         snakemake.input["be_zones_for_state"],
-        snakemake.input["eia_pumped_storage_2016"],
+        _eia860_2016_hydro_capacity_by_state(snakemake.params.pudl_path),
     )
 
     # Runs last among the attach_* steps: remote VRE contracts copy the

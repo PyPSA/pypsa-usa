@@ -22,11 +22,25 @@ import pytest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
-from add_electricity import attach_hydro
+from add_electricity import _eia860_2016_hydro_capacity_by_state, attach_hydro
 
 pytestmark = pytest.mark.fast
 
 HOURS = pd.date_range("2016-01-01", periods=4, freq="h", name="UTC")
+
+
+def write_eia860(paths, rows, other=()):
+    """Write a PUDL ``out_eia__yearly_generators.parquet`` into ``paths["pudl"]``.
+
+    ``rows`` are (state code, prime mover, nameplate MW) of generators existing in 2016;
+    ``other`` adds (state code, prime mover, MW, operational status, year) rows.
+    """
+    rows = [(*row, "existing", 2016) for row in rows] + list(other)
+    frame = pd.DataFrame(rows, columns=["state", "prime_mover_code", "capacity_mw", "operational_status", "year"])
+    frame["report_date"] = pd.to_datetime(frame.pop("year").astype(str) + "-01-01")
+    frame["capacity_mw"] = frame["capacity_mw"].astype(float)
+    paths["pudl"].mkdir(exist_ok=True)
+    frame.to_parquet(paths["pudl"] / "out_eia__yearly_generators.parquet", index=False)
 
 
 @pytest.fixture
@@ -64,16 +78,15 @@ def breakthrough(tmp_path):
     # Breakthrough's own bus -> zone -> state tables: site 20 is in California, the rest in Oregon
     buses = pd.DataFrame({"zone_id": [1, 1, 2, 1, 1, 1]}, index=pd.Index([101, 102, 103, 104, 105, 999], name="bus_id"))
     zones = pd.DataFrame({"state": ["Oregon", "California"]}, index=pd.Index([1, 2], name="zone_id"))
-    paths = {
-        name: tmp_path / f"{name}.csv" for name in ["plant", "hydro", "bus2sub", "ps_list", "bus", "zone", "ps_2016"]
-    }
+    paths = {name: tmp_path / f"{name}.csv" for name in ["plant", "hydro", "bus2sub", "ps_list", "bus", "zone"]}
+    paths["pudl"] = tmp_path / "pudl"
     plants.to_csv(paths["plant"])
     profiles.to_csv(paths["hydro"])
     bus2sub.to_csv(paths["bus2sub"], index=False)
     pd.DataFrame({"PlantIDs": []}).to_csv(paths["ps_list"], index=False)
     buses.to_csv(paths["bus"])
     zones.to_csv(paths["zone"])
-    pd.DataFrame({"state": [], "ps_mw_2016": []}).to_csv(paths["ps_2016"], index=False)
+    write_eia860(paths, [("OR", "HY", 300.0)])  # no pumped storage: no shape is scaled
     return paths
 
 
@@ -115,7 +128,7 @@ def attach(n, plants, paths):
         str(paths["plant"]),
         str(paths["bus"]),
         str(paths["zone"]),
-        str(paths["ps_2016"]),
+        _eia860_2016_hydro_capacity_by_state(str(paths["pudl"])),
     )
     return n.generators[n.generators.carrier == "hydro"]
 
@@ -151,23 +164,53 @@ def test_sites_at_pumped_storage_give_no_shape(network, plants, breakthrough):
     np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.25, 0.5, 0.75, 1.0])
 
 
-def test_shapes_are_scaled_up_for_pumped_storage_in_the_state_pmax(network, plants, breakthrough):
-    # Oregon's Breakthrough Pmax is sites 10 and 30, 300 MW; with 100 MW of 2016
-    # pumped storage in it, the shapes are scaled by 300 / 200 = 1.5, then clipped at 1
-    pd.DataFrame({"state": ["Oregon"], "ps_mw_2016": [100.0]}).to_csv(breakthrough["ps_2016"], index=False)
+def test_shapes_are_scaled_up_for_pumped_storage_in_the_2016_hydro_capacity(network, plants, breakthrough):
+    # Oregon's 2016 EIA hydro is 200 + 100 MW conventional and 100 MW pumped storage,
+    # so its shapes are scaled by 400 / 300, then clipped at 1. (Oregon's Breakthrough
+    # Pmax, 300 MW, would give 300 / 200 instead.)
+    write_eia860(breakthrough, [("OR", "HY", 200.0), ("OR", "HY", 100.0), ("OR", "PS", 100.0)])
     attach(network, plants, breakthrough)
 
-    # B takes site 30: 0.25, 0.5, 0.75, 1.0 times 1.5
-    np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.375, 0.75, 1.0, 1.0])
+    # B takes site 30: 0.25, 0.5, 0.75, 1.0 times 4 / 3
+    np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [1 / 3, 2 / 3, 1.0, 1.0])
 
 
-def test_eastern_shapes_are_not_scaled(network, plants, breakthrough):
-    # Eastern pumped storage has its own template, so Eastern conventional shapes stay as they are
-    make_eastern(breakthrough, eastern=[1, 2, 4])
-    pd.DataFrame({"state": ["Oregon"], "ps_mw_2016": [100.0]}).to_csv(breakthrough["ps_2016"], index=False)
+def test_eastern_site_in_a_scaled_state_is_not_scaled(network, plants, breakthrough):
+    # Oregon has a Western site (30) and here an Eastern one (10): only site 30 is scaled
+    make_eastern(breakthrough, eastern=[1, 2])
+    write_eia860(breakthrough, [("OR", "HY", 300.0), ("OR", "PS", 100.0)])
+    attach(network, plants, breakthrough)
+
+    site_10 = np.array([0.5, 1.0, 0.0, 1.0])  # 1.5 clipped at 1, not scaled
+    site_30 = np.array([1 / 3, 2 / 3, 1.0, 1.0])  # 0.25 ... 1.0 times 4 / 3, clipped at 1
+    np.testing.assert_allclose(network.generators_t.p_max_pu["1 hydro"], 0.25 * site_10 + 0.75 * site_30)
+
+
+def test_state_without_conventional_hydro_is_not_scaled(network, plants, breakthrough):
+    # only pumped storage in Oregon's 2016 EIA hydro: no finite factor, so no scaling
+    write_eia860(breakthrough, [("OR", "PS", 100.0)])
     attach(network, plants, breakthrough)
 
     np.testing.assert_allclose(network.generators_t.p_max_pu["2 hydro"], [0.25, 0.5, 0.75, 1.0])
+
+
+def test_eia860_2016_capacity_counts_only_generators_existing_in_2016(breakthrough):
+    # other prime movers, other years, retired and proposed units are not counted
+    write_eia860(
+        breakthrough,
+        [("OR", "HY", 200.0), ("OR", "PS", 100.0), ("OR", "WT", 50.0), ("CA", "HY", 80.5)],
+        other=[
+            ("OR", "PS", 1000.0, "retired", 2016),
+            ("OR", "HY", 7.0, "proposed", 2016),
+            ("OR", "HY", 9.0, "existing", 2017),
+        ],
+    )
+    capacity = _eia860_2016_hydro_capacity_by_state(str(breakthrough["pudl"]))
+
+    assert list(capacity.columns) == ["HY", "PS"]
+    assert capacity.loc["Oregon"].tolist() == [200.0, 100.0]
+    assert capacity.loc["California"].tolist() == [80.5, 0.0]
+    assert len(capacity) == 2
 
 
 def make_eastern(paths, eastern, listed=()):

@@ -1092,6 +1092,7 @@ rule add_electricity:
             "electricity", "imports", "representation", default="store"
         ),
         interconnection_reinforcement=interconnection_reinforcement,
+        pudl_path=config_provider("pudl_path"),
     input:
         unpack(dynamic_fuel_price_files),
         unpack(remote_contracted_resource_files),
@@ -1144,7 +1145,6 @@ rule add_electricity:
         be_zones_for_state=DATA + "breakthrough_network/base_grid/zone.csv",
         hydro_breakthrough=DATA + "breakthrough_network/base_grid/hydro.csv",
         breakthrough_pumped_storage="repo_data/plants/hps_plants_eastern.csv",
-        eia_pumped_storage_2016="repo_data/plants/eia860_2016_pumped_storage_by_state.csv",
         bus2sub=BUSMAPS + "{interconnect}/bus2sub.csv",
         busmap_s=BUSMAPS + "{interconnect}/busmap_s{simpl}.csv",
         reg_cap_cost_diff=reg_cap_cost_diff_input(),

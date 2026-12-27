@@ -176,9 +176,13 @@ The hourly availability (`p_max_pu`) comes from the 2016 [Breakthrough Energy hy
 Each EIA unit takes the profile of the nearest Breakthrough site (the Breakthrough
 plants on one substation) divided by the site's capacity and capped at 1, and the bus takes
 the capacity-weighted mean. Breakthrough lists pumped storage plants as hydro, with a generic
-profile, so sites closer to an EIA pumped storage plant than to any conventional hydro plant
-are not used. The 2016 profile is used for every weather year, laid on the model calendar as
-the other weather-year inputs are.
+profile. In the Eastern interconnection, the plants on PreREISE's `hps_plants_eastern` list are
+not used; elsewhere, sites closer to an EIA pumped storage plant than to any conventional hydro
+plant are not used. Breakthrough normalized each Western state's profile by the state's
+EIA-860 2016 hydro capacity, pumped storage included, so outside the Eastern interconnection the
+shapes are scaled by that capacity over the conventional (`HY`) part of it, both from
+EIA-860 2016 as published by PUDL. The 2016 profile is used for every weather year, laid on the
+model calendar as the other weather-year inputs are.
 
 
 ## Data
