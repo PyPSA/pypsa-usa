@@ -64,6 +64,7 @@ from opts.reserves import (
     store_ERM_duals,
 )
 from opts.retrofit import add_retrofit_constraints, retrofitted
+from opts.scaling import log_large_bounds
 from opts.sector import (
     add_cooling_heat_pump_constraints,
     add_demand_response_constraint,
@@ -255,6 +256,10 @@ def extra_functionality(n, snapshots):
 
         # Fossil generation constraints
         add_fossil_generation_constraint(n, config)
+
+    threshold = config.get("solving", {}).get("options", {}).get("report_bounds_above")
+    if threshold is not None:
+        log_large_bounds(n.model, threshold)
 
 
 def run_optimize(n, rolling_horizon, skip_iterations, cf_solving, **kwargs):

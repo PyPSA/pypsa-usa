@@ -801,6 +801,21 @@ networks.
    :file: configtables/solving.csv
 ```
 
+### Tracing large solver bounds
+
+If HiGHS reports large bounds, set `solving.options.report_bounds_above` to
+`1000000` in the scenario overlay and inspect the solve log. For each variable
+lower or upper bound and constraint right-hand side (RHS) that meets the
+threshold in absolute value, the log gives the group count and the signed
+value and coordinates of its largest example. For instance, an entry for
+`Generator-fix-p-upper` points to a dispatch limit, whereas `Generator-p_nom`
+is a capacity variable. Check the units and the underlying data before
+changing the formulation. A large value alone does not establish a problem.
+
+The scan runs after the scenario constraints are added, before solver
+presolve. It ignores unbounded and masked entries and changes neither
+the model nor solver tolerances. Omit the option to skip the scan.
+
 (solver_blocks)=
 ### Choosing a solver options block
 
