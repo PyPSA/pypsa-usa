@@ -545,6 +545,7 @@ properties:
           load_shedding: {type: boolean}
           clip_p_max_pu: {type: number}
           noisy_costs: {type: boolean}
+          report_bounds_above: {type: number, exclusiveMinimum: 0}
           skip_iterations: {type: boolean}
           rolling_horizon: {type: boolean}
           seed: {type: integer}

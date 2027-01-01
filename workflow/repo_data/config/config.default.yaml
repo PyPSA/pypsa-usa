@@ -492,6 +492,7 @@ solving:
     load_shedding: false                   # true = add slack generators at very high cost (debug infeasibility)
     clip_p_max_pu: 1.e-2                   # threshold below which renewable p_max_pu is set to 0
     noisy_costs: true                      # add small random noise to costs to break LP degeneracies
+    # report_bounds_above: 1000000         # OPTIONAL: trace large finite bounds to model components before solving
     skip_iterations: true                  # skip line-iteration loop (typically true for capacity expansion)
     rolling_horizon: false                 # true = solve in time-overlapping windows
     seed: 123                              # RNG seed for noisy_costs
